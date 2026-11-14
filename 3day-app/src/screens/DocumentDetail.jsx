@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { deleteDocument, fetchDocument } from '../lib/api.js'
+import { ADMIN_ONLY_NOTE, deleteDocument, fetchDocument } from '../lib/api.js'
 import { fmtDateTime, isObj, str } from '../lib/admin.js'
 import {
   DASH, DOC_STATUS_LABEL, canDeleteDocument, deleteDocumentPrompt, docTypeLabel, isReading, money,
@@ -127,9 +127,10 @@ function Totals({ totals }) {
 }
 
 // Body (exported so it can be rendered with fixture data).
-export function DocumentDetailBody({ d, onDelete, deleting, deleteNote }) {
+export function DocumentDetailBody({ d, onDelete, deleting, deleteNote, isAdmin = null }) {
   const r = isObj(d.result) ? d.result : null
   const canDelete = canDeleteDocument(d)
+  const notAdmin = isAdmin === false
   return (
     <div className="admin-detail">
       <div className="admin-col">
@@ -146,10 +147,12 @@ export function DocumentDetailBody({ d, onDelete, deleting, deleteNote }) {
           <p className="admin-note">
             Removes this document (the PDF and what was read from it) from this app.
           </p>
-          <button className="btn btn-danger" disabled={!canDelete || deleting} onClick={onDelete}>
+          <button className="btn btn-danger" disabled={!canDelete || deleting || notAdmin}
+            onClick={onDelete}>
             {deleting ? 'Deleting…' : 'Delete document'}
           </button>
-          {!canDelete && (
+          {notAdmin && <p className="admin-note">{ADMIN_ONLY_NOTE}</p>}
+          {!notAdmin && !canDelete && (
             <p className="admin-note">It is still being read. Wait until it is done or failed.</p>
           )}
           {deleteNote && <p className="admin-note is-error">{deleteNote}</p>}
@@ -160,7 +163,7 @@ export function DocumentDetailBody({ d, onDelete, deleting, deleteNote }) {
 }
 
 // One vendor document: header, checks (warnings first), lines, totals, Delete.
-export default function DocumentDetail({ docId, onBack, onDeleted }) {
+export default function DocumentDetail({ docId, onBack, onDeleted, isAdmin = null }) {
   const [d, setD] = useState(null)
   const [error, setError] = useState(null)
   const [deleting, setDeleting] = useState(false)
@@ -197,7 +200,7 @@ export default function DocumentDetail({ docId, onBack, onDeleted }) {
   }, [reading, d, deleting, load, tick])
 
   const onDelete = async () => {
-    if (!d) return
+    if (!d || isAdmin === false) return
     const ok = window.confirm(deleteDocumentPrompt(str(d.filename), str(d.customer_name)))
     if (!ok) return
     setDeleting(true)
@@ -238,7 +241,8 @@ export default function DocumentDetail({ docId, onBack, onDeleted }) {
         )}
         {!error && !d && <div className="state loading">Loading…</div>}
         {!error && d && (
-          <DocumentDetailBody d={d} onDelete={onDelete} deleting={deleting} deleteNote={deleteNote} />
+          <DocumentDetailBody d={d} onDelete={onDelete} deleting={deleting} deleteNote={deleteNote}
+            isAdmin={isAdmin} />
         )}
       </div>
     </section>

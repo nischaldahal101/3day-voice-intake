@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useUser } from '@clerk/clerk-react'
 import {
-  deleteAdminConsultation, fetchAdminAudioUrl, fetchAdminConsultation, requestAdminSend,
+  ADMIN_ONLY_NOTE, deleteAdminConsultation, fetchAdminAudioUrl, fetchAdminConsultation, requestAdminSend,
 } from '../lib/api.js'
 import {
   FP_LABEL, JOB_STATUS_LABEL, MODE_LABEL, SOURCE_LABEL, STEP_NAME, WRITE_STATUS_LABEL,
@@ -240,19 +240,21 @@ function WriteStep({ w, held, matched }) {
   )
 }
 
-function SendControls({ d, onSend, sending, sendNote }) {
+function SendControls({ d, onSend, sending, sendNote, isAdmin }) {
   const fp = d.fieldpulse_status
   const retry = fp === 'failed' || fp === 'partial'
+  const notAdmin = isAdmin === false
   return (
     <div className="admin-send">
       <button
         className="btn btn-primary"
-        disabled={!d.can_send || sending}
+        disabled={!d.can_send || sending || notAdmin}
         onClick={onSend}
       >
         {sending ? 'Sending…' : retry ? 'Retry FieldPulse send' : 'Send to FieldPulse'}
       </button>
-      {!d.can_send && (
+      {notAdmin && <p className="admin-note">{ADMIN_ONLY_NOTE}</p>}
+      {!notAdmin && !d.can_send && (
         <p className="admin-note">Only a finished consultation with extracted details can be sent.</p>
       )}
       {sendNote && <p className={`admin-note ${sendNote.kind === 'error' ? 'is-error' : ''}`}>{sendNote.text}</p>}
@@ -280,7 +282,7 @@ function ManualSends({ sends: raw }) {
   )
 }
 
-function FieldPulseSection({ d, onSend, sending, sendNote }) {
+function FieldPulseSection({ d, onSend, sending, sendNote, isAdmin }) {
   const sync = isObj(d.fieldpulse_sync) ? d.fieldpulse_sync : null
   const writes = Array.isArray(d.fieldpulse_writes) ? d.fieldpulse_writes.filter(isObj) : []
   const heldSteps = new Set(
@@ -311,7 +313,7 @@ function FieldPulseSection({ d, onSend, sending, sendNote }) {
           {sync.manual ? ' · manual send' : ''}
         </p>
       )}
-      <SendControls d={d} onSend={onSend} sending={sending} sendNote={sendNote} />
+      <SendControls d={d} onSend={onSend} sending={sending} sendNote={sendNote} isAdmin={isAdmin} />
       {writes.length === 0 && !legacy && (
         <p className="admin-note">No FieldPulse steps were recorded for this consultation.</p>
       )}
@@ -448,8 +450,9 @@ function TranscriptSection({ d }) {
 
 const BUSY = new Set(['queued', 'processing'])
 
-function DeleteSection({ d, onDelete, deleting, deleteNote, sending }) {
+function DeleteSection({ d, onDelete, deleting, deleteNote, sending, isAdmin }) {
   const busy = BUSY.has(d.status)
+  const notAdmin = isAdmin === false
   return (
     <div className="admin-card admin-delete">
       <h3 className="admin-card-title">Delete</h3>
@@ -459,12 +462,13 @@ function DeleteSection({ d, onDelete, deleting, deleteNote, sending }) {
       </p>
       <button
         className="btn btn-danger"
-        disabled={busy || deleting || sending}
+        disabled={busy || deleting || sending || notAdmin}
         onClick={onDelete}
       >
         {deleting ? 'Deleting…' : 'Delete consultation'}
       </button>
-      {busy && (
+      {notAdmin && <p className="admin-note">{ADMIN_ONLY_NOTE}</p>}
+      {!notAdmin && busy && (
         <p className="admin-note">It is still being processed. Wait until it is done or failed.</p>
       )}
       {deleteNote && <p className="admin-note is-error">{deleteNote}</p>}
@@ -477,7 +481,9 @@ function DeleteSection({ d, onDelete, deleting, deleteNote, sending }) {
 // "Details for troubleshooting" (folded): every FieldPulse step with the exact
 // request/response, Send/Retry, all extracted fields with AI flags, raw row, Delete.
 
-export function AdminDetailBody({ d, onSend, sending, sendNote, onDelete, deleting, deleteNote }) {
+export function AdminDetailBody({
+  d, onSend, sending, sendNote, onDelete, deleting, deleteNote, isAdmin = null,
+}) {
   return (
     <div className="admin-detail">
       <div className="admin-col">
@@ -493,7 +499,8 @@ export function AdminDetailBody({ d, onSend, sending, sendNote, onDelete, deleti
           <div className="admin-detail">
             <div className="admin-col">
               <RecordInfo d={d} />
-              <FieldPulseSection d={d} onSend={onSend} sending={sending} sendNote={sendNote} />
+              <FieldPulseSection d={d} onSend={onSend} sending={sending} sendNote={sendNote}
+                isAdmin={isAdmin} />
             </div>
             <div className="admin-col">
               <ExtractionSection
@@ -509,7 +516,7 @@ export function AdminDetailBody({ d, onSend, sending, sendNote, onDelete, deleti
               </div>
               {onDelete && (
                 <DeleteSection d={d} onDelete={onDelete} deleting={deleting}
-                  deleteNote={deleteNote} sending={sending} />
+                  deleteNote={deleteNote} sending={sending} isAdmin={isAdmin} />
               )}
             </div>
           </div>
@@ -521,7 +528,7 @@ export function AdminDetailBody({ d, onSend, sending, sendNote, onDelete, deleti
 
 // ---- Screen -----------------------------------------------------------------------
 
-export default function AdminDetail({ jobId, onBack, onDeleted }) {
+export default function AdminDetail({ jobId, onBack, onDeleted, isAdmin = null }) {
   const { user } = useUser()
   const [d, setD] = useState(null)
   const [error, setError] = useState(null)
@@ -596,6 +603,7 @@ export default function AdminDetail({ jobId, onBack, onDeleted }) {
   }, [load])
 
   const onSend = async () => {
+    if (isAdmin === false) return
     const ok = window.confirm(
       'Send this consultation to FieldPulse?\n\n' +
       'The worker\'s write mode decides: in dry run nothing is sent, and in test-customer ' +
@@ -616,7 +624,7 @@ export default function AdminDetail({ jobId, onBack, onDeleted }) {
   }
 
   const onDelete = async () => {
-    if (!d) return
+    if (!d || isAdmin === false) return
     const ok = window.confirm(
       'Delete this consultation?\n\n' +
       `Customer: ${str(d.customer_name) || 'No customer linked'}\n` +
@@ -663,7 +671,8 @@ export default function AdminDetail({ jobId, onBack, onDeleted }) {
         {!error && !d && <div className="state loading">Loading…</div>}
         {!error && d && (
           <AdminDetailBody d={d} onSend={onSend} sending={sending} sendNote={sendNote}
-            onDelete={onDeleted ? onDelete : null} deleting={deleting} deleteNote={deleteNote} />
+            onDelete={onDeleted ? onDelete : null} deleting={deleting} deleteNote={deleteNote}
+            isAdmin={isAdmin} />
         )}
       </div>
     </section>

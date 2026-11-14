@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { deleteDocument, fetchDocumentCustomer, requestVendorListSend } from '../lib/api.js'
+import {
+  ADMIN_ONLY_NOTE, deleteDocument, fetchDocumentCustomer, requestVendorListSend,
+} from '../lib/api.js'
 import { fmtDateTime, isObj, str } from '../lib/admin.js'
 import {
   DASH, DOC_STATUS_LABEL, canDeleteDocument, count, customerPageNeedsRefresh, deleteDocumentPrompt,
@@ -15,8 +17,9 @@ function cssToken(s) {
   return String(s || '').replace(/[^a-z_]/g, '')
 }
 
-function FieldPulseCard({ fp, onSend, onRefresh, sending, sendNote }) {
+function FieldPulseCard({ fp, onSend, onRefresh, sending, sendNote, isAdmin }) {
   const f = isObj(fp) ? fp : {}
+  const notAdmin = isAdmin === false
   const attention = f.status === 'attention'
   return (
     <div className="admin-card">
@@ -38,17 +41,18 @@ function FieldPulseCard({ fp, onSend, onRefresh, sending, sendNote }) {
         </div>
       )}
       <div className="doc-cust-actions">
-        <button className="btn btn-primary" onClick={onSend} disabled={sending}>
+        <button className="btn btn-primary" onClick={onSend} disabled={sending || notAdmin}>
           {sending ? 'Sending…' : attention ? 'Retry' : 'Send to FieldPulse'}
         </button>
         <button className="btn btn-tertiary" onClick={onRefresh}>Refresh</button>
       </div>
+      {notAdmin && <p className="admin-note">{ADMIN_ONLY_NOTE}</p>}
       {sendNote && <p className="admin-note">{sendNote}</p>}
     </div>
   )
 }
 
-function Documents({ docs, onOpen, onDelete, deletingId, rowErrors }) {
+function Documents({ docs, onOpen, onDelete, deletingId, rowErrors, isAdmin }) {
   const list = Array.isArray(docs) ? docs.filter((d) => isObj(d) && typeof d.id === 'string') : []
   const errs = isObj(rowErrors) ? rowErrors : {}
   return (
@@ -68,7 +72,8 @@ function Documents({ docs, onOpen, onDelete, deletingId, rowErrors }) {
           {list.map((d) => {
             const warns = count(d.warn_count) || 0
             const lines = count(d.line_count)
-            const canDelete = canDeleteDocument(d)
+            const notAdmin = isAdmin === false
+            const canDelete = canDeleteDocument(d) && !notAdmin
             const isDeleting = deletingId === d.id
             // A focusable row (not a <button>: the Delete button sits inside it).
             const open = () => onOpen(d.id)
@@ -97,7 +102,8 @@ function Documents({ docs, onOpen, onDelete, deletingId, rowErrors }) {
                 <span className="admin-td doc-td-delete" role="cell">
                   <button type="button" className="btn btn-danger btn-row-delete"
                     disabled={!canDelete || !!deletingId}
-                    title={canDelete ? undefined : 'Still being read. Wait until it is done or failed.'}
+                    title={notAdmin ? ADMIN_ONLY_NOTE
+                      : canDelete ? undefined : 'Still being read. Wait until it is done or failed.'}
                     aria-label={`Delete ${str(d.filename) || 'document'}`}
                     onClick={(e) => { e.stopPropagation(); onDelete(d) }}
                     onKeyDown={(e) => e.stopPropagation()}>
@@ -204,7 +210,7 @@ function Troubleshooting({ fp }) {
 // Body (exported so it can be rendered with fixture data).
 export function DocumentCustomerBody({
   d, onOpenDocument, onUpload, onSend, onRefresh, sending, sendNote, onDeleteDocument, deletingId,
-  rowErrors,
+  rowErrors, isAdmin = null,
 }) {
   return (
     <div className="admin-detail">
@@ -220,11 +226,11 @@ export function DocumentCustomerBody({
       </div>
       <div className="admin-col">
         <FieldPulseCard fp={d.fieldpulse} onSend={onSend} onRefresh={onRefresh} sending={sending}
-          sendNote={sendNote} />
+          sendNote={sendNote} isAdmin={isAdmin} />
       </div>
       <div className="admin-col admin-col-full">
         <Documents docs={d.documents} onOpen={onOpenDocument} onDelete={onDeleteDocument}
-          deletingId={deletingId} rowErrors={rowErrors} />
+          deletingId={deletingId} rowErrors={rowErrors} isAdmin={isAdmin} />
         <Preview preview={d.preview} />
         <Troubleshooting fp={d.fieldpulse} />
       </div>
@@ -234,7 +240,9 @@ export function DocumentCustomerBody({
 
 // One customer's vendor documents: who, FieldPulse list status + Send/Retry,
 // upload for this customer, documents, the combined list preview.
-export default function DocumentCustomer({ customerId, onBack, onOpenDocument, onUpload }) {
+export default function DocumentCustomer({
+  customerId, onBack, onOpenDocument, onUpload, isAdmin = null,
+}) {
   const [d, setD] = useState(null)
   const [error, setError] = useState(null)
   const [tick, setTick] = useState(0)
@@ -324,7 +332,7 @@ export default function DocumentCustomer({ customerId, onBack, onOpenDocument, o
   }, [d, gone, reading, waiting, load, onLoadError, tick])
 
   const onDeleteDocument = async (doc) => {
-    if (!d || deletingId || !isObj(doc) || !canDeleteDocument(doc)) return
+    if (!d || deletingId || isAdmin === false || !isObj(doc) || !canDeleteDocument(doc)) return
     if (!window.confirm(deleteDocumentPrompt(str(doc.filename), str(d.customer_name)))) return
     setDeletingId(doc.id)
     setRowErrors((m) => ({ ...m, [doc.id]: null }))
@@ -353,7 +361,7 @@ export default function DocumentCustomer({ customerId, onBack, onOpenDocument, o
   }
 
   const onSend = async () => {
-    if (!d || sending) return
+    if (!d || sending || isAdmin === false) return
     const ok = window.confirm(
       'Send the combined vendor material list to FieldPulse?\n\n' +
       `Customer: ${str(d.customer_name) || customerId}\n` +
@@ -411,6 +419,7 @@ export default function DocumentCustomer({ customerId, onBack, onOpenDocument, o
           <DocumentCustomerBody d={d} onOpenDocument={onOpenDocument}
             onUpload={() => onUpload(d.customer)} onSend={onSend} sending={sending} sendNote={sendNote}
             onDeleteDocument={onDeleteDocument} deletingId={deletingId} rowErrors={rowErrors}
+            isAdmin={isAdmin}
             onRefresh={() => load().catch(onLoadError)} />
         )}
       </div>

@@ -1244,7 +1244,8 @@ class TestRound2Identity(Base):
 
     def test_paste_path_rejects_invalid_ids_before_any_work(self):
         import orchestrator
-        with mock.patch.object(orchestrator, "_handle_consultation") as h:
+        with mock.patch.object(orchestrator, "_handle_consultation") as h, \
+                mock.patch.object(orchestrator.auth, "admin_problem", return_value=None):  # S1
             for raw in ("abc", True, {"id": 1}, "1" * 21):
                 with self.subTest(raw=raw):
                     r = self.client.post("/process-consultation",

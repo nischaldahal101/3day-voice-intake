@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   baseContentType,
+  fetchMe,
   fetchJobStatus,
   filenameForBlob,
   putToR2,
@@ -99,6 +100,15 @@ export default function App() {
   // Customer page that the upload / document detail screens return to (null = the customers list).
   const [docReturn, setDocReturn] = useState(null)
   const [cartId, setCartId] = useState(null)            // open Ferguson cart (#carts/<id>)
+  // S1: Delete / Send to FieldPulse are admin-only (server-enforced). null = not known
+  // (loading, or /me failed): buttons stay enabled and a 403 is shown as a note.
+  const [isAdmin, setIsAdmin] = useState(null)
+
+  useEffect(() => {
+    let live = true
+    fetchMe().then((me) => { if (live) setIsAdmin(me.is_admin) }).catch(() => { /* unknown */ })
+    return () => { live = false }
+  }, [])
 
   const pollTimerRef = useRef(null)
   const screenRef = useRef(screen)
@@ -447,7 +457,8 @@ export default function App() {
         <AdminList onBack={leaveAdmin} onOpen={openAdminDetail} initial={adminListState} />
       )}
       {screen === 'admin-detail' && adminJobId && (
-        <AdminDetail key={adminJobId} jobId={adminJobId} onBack={openAdmin} onDeleted={onAdminDeleted} />
+        <AdminDetail key={adminJobId} jobId={adminJobId} onBack={openAdmin} onDeleted={onAdminDeleted}
+          isAdmin={isAdmin} />
       )}
       {screen === 'documents' && (
         <DocumentCustomers onBack={leaveAdmin} onOpenCustomer={openDocumentCustomer}
@@ -455,6 +466,7 @@ export default function App() {
       )}
       {screen === 'documents-customer' && docCustomerId && (
         <DocumentCustomer key={docCustomerId} customerId={docCustomerId} onBack={openDocuments}
+          isAdmin={isAdmin}
           onOpenDocument={(id) => { setDocReturn(docCustomerId); openDocument(id) }}
           onUpload={(c) => {
             // Upload for this customer: skip the picker.
@@ -482,7 +494,8 @@ export default function App() {
         <CartDetail key={cartId} cartId={cartId} onBack={openCarts} onDeleted={onCartDeleted} />
       )}
       {screen === 'documents-detail' && docId && (
-        <DocumentDetail key={docId} docId={docId} onBack={leaveDocumentDetail} onDeleted={backToDocuments} />
+        <DocumentDetail key={docId} docId={docId} onBack={leaveDocumentDetail} onDeleted={backToDocuments}
+          isAdmin={isAdmin} />
       )}
     </div>
   )

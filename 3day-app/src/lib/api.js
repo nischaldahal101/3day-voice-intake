@@ -54,6 +54,12 @@ async function handleAuthFailure() {
   try { await window.Clerk.signOut() } catch (_) { /* best effort */ }
 }
 
+export const ADMIN_ONLY_NOTE = 'Only an admin can do this.'
+const ADMIN_ERRORS = {
+  admin_only: ADMIN_ONLY_NOTE,
+  admin_not_configured: 'Only an admin can do this, and no admin is set up yet (ADMIN_USER_IDS on the server).',
+}
+
 // Throws a labeled Error on a non-2xx response; also triggers signOut on 401
 // so the app bounces back to the sign-in screen instead of quietly failing.
 async function assertOk(resp, opName) {
@@ -71,11 +77,32 @@ async function assertOk(resp, opName) {
   } catch (_) {
     try { detail = await resp.text() } catch (_) { /* ignore */ }
   }
+  // S1: Delete / Send are admin-only on the server (403 with a fixed code).
+  if (resp.status === 403 && ADMIN_ERRORS[detail]) {
+    const err = new Error(ADMIN_ERRORS[detail])
+    err.status = 403
+    err.adminOnly = true
+    throw err
+  }
   const err = new Error(
     `${opName} failed (HTTP ${resp.status})${detail ? ': ' + detail.slice(0, 200) : ''}`,
   )
   err.status = resp.status
   throw err
+}
+
+// -------------------- Who am I (S1) --------------------
+
+// { is_admin: boolean }. Admins may Delete consultations/documents and Send to FieldPulse;
+// the server enforces it (403), the app only hides/disables the buttons.
+export async function fetchMe() {
+  const resp = await fetch(`${API_BASE}/me`, { headers: await authHeaders() })
+  await assertOk(resp, "Couldn't check your account")
+  const data = await resp.json()
+  if (!isPlainObject(data) || typeof data.is_admin !== 'boolean') {
+    throw new Error("Couldn't check your account: the server sent an unexpected response.")
+  }
+  return { is_admin: data.is_admin }
 }
 
 // -------------------- Customers --------------------

@@ -337,8 +337,8 @@ def request_manual_send(job_id, user_id=None, user_name=None):
                                        "message": "Could not queue the send (the job queue is "
                                                   "unreachable). Nothing was sent. Try again."})
         return 503, {"error": "Could not queue the send. Nothing was sent. Try again shortly."}
-    logger.info("[%s] manual FieldPulse send queued (%s) by %s", job_id, entry["id"],
-                entry["requested_by_user_id"] or "?")
+    # No user id in logs (F-118); who asked is kept in the job's manual-send entry.
+    logger.info("[%s] manual FieldPulse send queued (%s)", job_id, entry["id"])
     return 202, {"request_id": entry["id"], "status": "queued"}
 
 
@@ -403,7 +403,7 @@ def delete_consultation(job_id, user_id=None):
             logger.error("[%s] deleted, but its audio %s was not removed from R2: %s",
                          job_id, key, exc)
             report(exc, "R2 audio delete failed after consultation delete", job_id=job_id)
-    logger.info("[%s] consultation deleted by %s (%d FieldPulse write rows, audio %s)",
-                job_id, _text(user_id, 64) or "?", out["writes_deleted"], audio)
+    logger.info("[%s] consultation deleted (%d FieldPulse write rows, audio %s)",
+                job_id, out["writes_deleted"], audio)          # no user id in logs (F-118)
     return 200, {"deleted": True, "id": job_id, "audio": audio,
                  "fieldpulse_writes_deleted": out["writes_deleted"]}

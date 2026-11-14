@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
@@ -346,7 +347,11 @@ class TestRoutes(unittest.TestCase):
         app = self.orch.app
         hooks = [f for f in app.before_request_funcs.get(None, [])
                  if f.__name__ != "_require_clerk_session"]
-        return mock.patch.dict(app.before_request_funcs, {None: hooks})
+        st = ExitStack()
+        st.enter_context(mock.patch.dict(app.before_request_funcs, {None: hooks}))
+        # S1: the admin-only gate is tested in test_security; here every caller is an admin.
+        st.enter_context(mock.patch.object(self.orch.auth, "admin_problem", return_value=None))
+        return st
 
     def test_list_and_detail_routes(self):
         with self.unauthed(), \

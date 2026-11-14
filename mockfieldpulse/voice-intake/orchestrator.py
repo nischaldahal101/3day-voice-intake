@@ -17,10 +17,10 @@ from pathlib import Path
 from clerk_backend_api import AuthenticateRequestOptions, Clerk
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request
-from flask_cors import CORS
 from psycopg_pool import PoolTimeout
 
 import admin_panel
+import auth
 import carts_panel
 import documents_panel
 import jobs
@@ -61,7 +61,8 @@ PORT = int(os.environ.get("PORT", 5100))
 # Endpoints that must have this on:
 #   /consultation/upload-url, /consultation/submit, /job-status/<id>,
 #   /jobs/recent, /app/customers (GET only), /process-consultation,
-#   /admin/* (admin panel: every signed-in user, deliberately, for now).
+#   /admin/* (admin panel: every signed-in user may read; Delete and Send are
+#   admin-only, see auth.py / @auth.admin_only).
 # Public: /health, and /inbound/cart (own shared secret, see _PUBLIC_PATHS).
 #
 # We used to require x-intake-key on every request. That's retired here —
@@ -101,23 +102,10 @@ if not logger.handlers:
 
 app = Flask(__name__)
 
-# CORS: allow all origins during development so the React app (e.g. on
-# localhost:5173) can hit this orchestrator from a browser. For production,
-# REPLACE origins="*" with the deployed app's actual domain — e.g.
-#   CORS(app, origins=["https://app.example.com"], supports_credentials=True)
-# Authorization must be in allow_headers so the browser is willing to send
-# the Clerk Bearer token on cross-origin requests.
-CORS(
-    app,
-    origins="*",
-    # sentry-trace + baggage: Sentry trace propagation from the React app
-    # (links a browser action to the request and the worker job). Headers only;
-    # origins are unchanged.
-    allow_headers=["Content-Type", "Authorization", "sentry-trace", "baggage"],
-    # DELETE: admin "Delete consultation" (our DB only). Methods only; the
-    # origins lockdown above is still a separate, flagged production step.
-    methods=["GET", "POST", "DELETE", "OPTIONS"],
-)
+# CORS (S2) + admin-only routes (S1) live in auth.py: CORS_ALLOWED_ORIGINS set ->
+# exactly those browser origins, unset -> "*" with a startup warning; ADMIN_USER_IDS
+# unset -> a startup warning and every @auth.admin_only route answers 403.
+auth.init_app(app)
 
 
 # --- A realistic baked-in sample for /test-with-sample ----------------------
@@ -342,6 +330,7 @@ def _db_pool_timeout(exc):
 
 
 @app.post("/process-transcript")
+@auth.admin_only
 def process_transcript():
     body = request.get_json(silent=True) or {}
     transcript = body.get("transcript")
@@ -355,6 +344,7 @@ def process_transcript():
 
 
 @app.post("/test-with-sample")
+@auth.admin_only
 def test_with_sample():
     return _handle(SAMPLE_TRANSCRIPT, "test-with-sample")
 
@@ -428,6 +418,7 @@ def _handle_consultation(transcript, customer_id, source, transcription_seconds=
 
 
 @app.post("/process-consultation")
+@auth.admin_only
 def process_consultation():
     """DEPRECATED — synchronous consultation endpoint. The app no longer
     calls it (paste now goes through /consultation/submit with a
@@ -523,6 +514,7 @@ def process_consultation():
 
 
 @app.post("/test-consultation-sample")
+@auth.admin_only
 def test_consultation_sample():
     """Smoke-test the consultation extract+write wiring with a baked-in transcript."""
     return _handle_consultation(
@@ -816,6 +808,15 @@ def app_customers():
     return jsonify({"customers": customers})
 
 
+# --- Who am I (S1) -------------------------------------------------------------
+# The app hides/disables Delete and Send for non-admins. Only the flag, nothing else
+# (no ids, no list of admins). The admin routes enforce it themselves.
+
+@app.get("/me")
+def me():
+    return jsonify({"is_admin": auth.current_user_is_admin()})
+
+
 # --- Admin panel (stage 3) ---------------------------------------------------
 #
 # Thin routes over admin_panel.py; protected by _require_clerk_session like
@@ -844,6 +845,7 @@ def admin_consultation_audio(job_id):
 
 
 @app.post("/admin/consultations/<job_id>/send")
+@auth.admin_only
 def admin_consultation_send(job_id):
     from flask import g
     body = request.get_json(silent=True) or {}
@@ -854,6 +856,7 @@ def admin_consultation_send(job_id):
 
 
 @app.delete("/admin/consultations/<job_id>")
+@auth.admin_only
 def admin_consultation_delete(job_id):
     from flask import g
     code, out = admin_panel.delete_consultation(
@@ -932,6 +935,7 @@ def documents_customer(customer_id):
 
 
 @app.post("/documents/customers/<customer_id>/send")
+@auth.admin_only
 def documents_customer_send(customer_id):
     from flask import g
     cid, bad = _route_customer_id(customer_id)
@@ -948,6 +952,7 @@ def documents_detail(doc_id):
 
 
 @app.delete("/documents/<doc_id>")
+@auth.admin_only
 def documents_delete(doc_id):
     from flask import g
     code, out = documents_panel.delete_document(
@@ -1042,14 +1047,19 @@ if __name__ == "__main__":
     print(f"    GET  /job-status/<job_id>       (Clerk-protected — poll)")
     print(f"    GET  /jobs/recent               (Clerk-protected — history)")
     print(f"    GET  /app/customers             (Clerk-protected — picker list)")
-    print(f"    GET  /admin/consultations[/<id>[/audio-url]], POST .../<id>/send, DELETE .../<id>  (Clerk-protected — admin)")
-    print(f"    POST /documents/upload-url, POST /documents/submit, GET /documents[/<id>], DELETE /documents/<id>  (Clerk-protected — vendor PDFs)")
-    print(f"    GET  /documents/customers[/<customer_id>], POST /documents/customers/<customer_id>/send  (Clerk-protected — vendor lists)")
+    print(f"    GET  /me                        (Clerk-protected — {{is_admin}})")
+    print(f"    GET  /admin/consultations[/<id>[/audio-url]]  (Clerk-protected)")
+    print(f"    POST /admin/consultations/<id>/send, DELETE /admin/consultations/<id>  (admin only)")
+    print(f"    POST /documents/upload-url, POST /documents/submit, GET /documents[/<id>]  (Clerk-protected — vendor PDFs)")
+    print(f"    DELETE /documents/<id>, POST /documents/customers/<customer_id>/send  (admin only)")
+    print(f"    GET  /documents/customers[/<customer_id>]  (Clerk-protected — vendor lists)")
     print(f"    POST /inbound/cart              (public — X-Inbound-Secret; Cloudflare Email Worker only)")
     print(f"    GET  /carts[/address|/<id>], DELETE /carts/<id>  (Clerk-protected — own Ferguson carts)")
     print(f"    POST /carts/<id>/match, POST /carts/<id>/customer  (Clerk-protected — link a cart to a customer)")
     print(f"    POST /carts/<id>/send           (Clerk-protected — queue the FieldPulse send, 202)")
-    print("  CORS: allow_origins=* (dev only — lock down for prod)")
+    _o = auth.cors_origins()
+    print(f"  CORS:         {_o if _o == '*' else ', '.join(_o) or '(no origin allowed)'}  (CORS_ALLOWED_ORIGINS)")
+    print(f"  Admins:       {'configured' if auth.is_admin_configured() else 'NONE (set ADMIN_USER_IDS)'}")
     print(f"  Auth:         Authorization: Bearer <clerk-session-token>")
     print(f"  Authorized parties: {', '.join(_AUTHORIZED_PARTIES) or '(none — set CLERK_AUTHORIZED_PARTIES)'}")
     print("  Note: mock FieldPulse must be running on http://localhost:5000")

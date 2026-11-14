@@ -139,6 +139,8 @@ test('pageUrl keeps the hash route word only; requestUrl maps our API to templat
   assert.equal(pageUrl(`https://a.example/#%7B%22name%22%3A%22${NAME}%22%7D`), 'https://a.example/')
   assert.equal(pageUrl(`https://a.example/#admin/${NAME} ${PHONE}`), 'https://a.example/#admin/[id]')
   assert.equal(requestUrl('/app/customers?q=1'), '/app/customers')
+  assert.equal(requestUrl('https://api.example/me'), 'https://api.example/me') // S1
+  assert.equal(requestUrl('https://api.example/me/x'), 'https://api.example')
   assert.equal(requestUrl('https://api.example/job-status/job_1a2b?x=1'), 'https://api.example/job-status/[id]')
   assert.equal(requestUrl('https://api.example/admin/consultations/job_1/audio-url'), 'https://api.example/admin/consultations/[id]/audio-url')
   assert.equal(requestUrl(`https://api.example/admin/consultations/${NAME}/x`), 'https://api.example')

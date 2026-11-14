@@ -235,8 +235,7 @@ def delete_document(doc_id, user_id=None):
         return 409, {"error": out["reason"]}
     key = out["document"].get("file_key")
     file_status = _remove_pdf(doc_id, key) if key else "none"
-    logger.info("[%s] vendor document deleted by %s (file %s)", doc_id,
-                (user_id or "?")[:64] if isinstance(user_id, str) else "?", file_status)
+    logger.info("[%s] vendor document deleted (file %s)", doc_id, file_status)  # no user id (F-118)
     # Rebuild the customer's combined list without it (worker; best effort).
     queued = _queue_list(out["document"].get("customer_id"), False,
                          out["document"].get("customer"), doc_id)
@@ -384,6 +383,5 @@ def request_send(customer_id, user_id=None):
         return 404, {"error": f"No vendor documents for customer {customer_id}"}
     if not _queue_list(customer_id, True, None, None):
         return 503, {"error": "Could not queue the send. Try again shortly."}
-    logger.info("[customer %s] manual vendor list send queued by %s", customer_id,
-                (user_id or "?")[:64] if isinstance(user_id, str) else "?")
+    logger.info("[customer %s] manual vendor list send queued", customer_id)  # no user id (F-118)
     return 202, {"status": "queued", "customer_id": customer_id}

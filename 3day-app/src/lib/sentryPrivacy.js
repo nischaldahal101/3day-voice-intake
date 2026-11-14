@@ -70,7 +70,7 @@ export const ID = '[id]'
 const APP_PATH_WORDS = new Set(['index.html'])
 // Our API (lib/api.js): ':id' is one dynamic segment.
 const API_ROUTES = [
-  '/health', '/app/customers', '/consultation/upload-url', '/consultation/submit', '/jobs/recent',
+  '/health', '/me', '/app/customers', '/consultation/upload-url', '/consultation/submit', '/jobs/recent',
   '/job-status/:id', '/admin/consultations', '/admin/consultations/:id',
   '/admin/consultations/:id/send', '/admin/consultations/:id/audio-url',
   // Vendor documents (stage P1b); the fixed words before '/documents/:id'.
