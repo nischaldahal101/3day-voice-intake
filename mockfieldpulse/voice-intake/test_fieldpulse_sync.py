@@ -29,6 +29,12 @@ for _name in list(os.environ):
     if any(w in _name for w in ("CLERK", "ANTHROPIC", "R2_", "DATABASE", "REDIS",
                                 "FIELDPULSE", "AWS_", "DEEPGRAM", "ADMIN_BASE")):
         os.environ.pop(_name)
+# S3: the rate limiter (ratelimit.py) must never reach a developer's local Redis from
+# the route tests: an unreachable port = fail open (test_ratelimit injects a fake).
+os.environ["REDIS_URL"] = "redis://127.0.0.1:9/0"
+# S3: the rate limiter (ratelimit.py) must never reach a developer's local Redis from
+# the route tests: an unreachable port = fail open (test_ratelimit injects a fake).
+os.environ["REDIS_URL"] = "redis://127.0.0.1:9/0"
 os.environ.update(ANTHROPIC_API_KEY="dummy", DEEPGRAM_API_KEY="dummy",
                   CLERK_SECRET_KEY="sk_test_dummy", AWS_EC2_METADATA_DISABLED="true")
 
@@ -88,6 +94,9 @@ for _m, _names in (("jobs", ("create_vendor_document", "get_vendor_document",
     for _n in _names:
         if not hasattr(sys.modules[_m], _n):
             setattr(sys.modules[_m], _n, lambda *a, **k: None)
+# S4: consultation/document submit call storage.check_upload -> (problem, size).
+if not hasattr(sys.modules["storage"], "check_upload"):
+    sys.modules["storage"].check_upload = lambda key, types, max_bytes: (None, 1)
 
 import fieldpulse_sync as fs  # noqa: E402
 
@@ -810,7 +819,7 @@ class TestSubmitPaste(unittest.TestCase):
                                side_effect=lambda **kw: (self.created.append(kw)
                                                          or {"id": "job-1", "status": "queued"}))
         p2 = mock.patch.object(self.orch, "enqueue_consultation")
-        p3 = mock.patch.object(self.orch, "audio_exists", return_value=True)
+        p3 = mock.patch.object(self.orch, "check_upload", return_value=(None, 1))
         self.enq = p2.start()
         p1.start()
         self.exists = p3.start()
@@ -854,7 +863,7 @@ class TestSubmitPaste(unittest.TestCase):
         self.assertEqual(r.status_code, 202)
         self.assertEqual(self.created[-1]["audio_key"], "consultations/abc-123.webm")
         self.assertIsNone(self.created[-1]["transcript"])
-        self.exists.return_value = False
+        self.exists.return_value = ("missing", None)
         self.assertEqual(self.post(audio_key="consultations/abc-123.webm").status_code, 404)
 
 

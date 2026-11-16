@@ -73,6 +73,29 @@ mock service over HTTPS once deployed.
 | `SENTRY_ENVIRONMENT` | *Optional.* Default `production` on Render (Render sets `RENDER`), `development` elsewhere. |
 | `SENTRY_RELEASE` | *Optional.* Default `RENDER_GIT_COMMIT` (Render sets it), so no need to set it on Render. |
 
+> **Rate limits + upload limits (security chunk B = S3 + S4, 2026-11-14): nothing new to set.**
+> No new env var, no new dependency. The orchestrator's rate limiter (`ratelimit.py`) uses the
+> SAME `REDIS_URL` as the queue (Render Key Value, internal URL) with its own 0.5 s timeouts; if
+> Redis is down it lets every request through (one warning a minute). Limits per signed-in user
+> per route per clock hour (IP when there is no user): uploads/submits 60, FieldPulse Send/Retry
+> + cart match/link 60, deletes 120; `/inbound/cart` 300 per IP (the secret/config check runs
+> first, so only right-secret requests count; 401/503 never turn into 429). Over → 429 `{"error":"rate_limited","retry_after":s}` + `Retry-After`; the app
+> shows "Too many requests. Wait ... and try again." Reads, polling and `/health` are never
+> limited. Client IP = the LAST `X-Forwarded-For` entry (ProxyFix `x_for=1`, one proxy hop =
+> Render's); UNVERIFIED on Render whether that hop is the real client or a Cloudflare edge, which
+> only matters for `/inbound/cart` (generous limit). Upload limits: presigned PUT URLs expire in
+> 15 min (the app asks right before it uploads); audio Content-Type must be on the allowlist in
+> `orchestrator.AUDIO_CONTENT_TYPES` (recorder types + .m4a/.mp3/.wav/.aac/.ogg/.webm/... from
+> the file picker; a file with an empty/generic type is labelled from its extension by the app;
+> anything else → 400 before any upload); on submit the object must exist, be
+> non-empty, carry an allowed type (audio) / `application/pdf` (documents) and be ≤ 500 MB
+> (audio) / ≤ 20 MB (PDF), else 413/400, the object is deleted (best effort) and no row is made.
+> Deploy orchestrator + static site together (the app sends the audio `size` so a >500 MB file
+> is refused before uploading; an old app still works, it is just refused on submit instead).
+> **After deploying, before the demo:** record a short test consultation and upload one PDF on
+> the deployed app (both must reach "queued"), because the Content-Type check relies on R2
+> returning the signed Content-Type on HEAD (true for S3; not tested against real R2 here).
+
 > **Schema (automatic, additive):** on boot, `jobs.py` runs
 > `ALTER TABLE consultation_jobs ADD COLUMN IF NOT EXISTS customer JSONB` and
 > `CREATE TABLE IF NOT EXISTS customer_links (...)` (real FieldPulse id -> mock customer id).

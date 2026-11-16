@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  baseContentType,
+  audioUploadType,
   fetchMe,
   fetchJobStatus,
   filenameForBlob,
@@ -363,12 +363,14 @@ export default function App() {
     try {
       let input
       if (audioBlob) {
-        const contentType = baseContentType(audioBlob.type)
+        // F-119: same value for the presign and the PUT (also on Retry: same File).
+        const contentType = audioUploadType(audioBlob)
         const filename = filenameForBlob(audioBlob)
         const { upload_url, audio_key } = await requestUploadUrl({
           filename,
           contentType,
           customerId: customer && customer.id,
+          size: audioBlob.size,
         })
         await putToR2(upload_url, audioBlob, contentType, (pct) => setUploadPct(pct))
         setPhase('submitting')

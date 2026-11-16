@@ -1,3 +1,10 @@
+import { rateLimitMessage } from './format.js'
+import { audioUploadType } from './audioType.js'
+
+// F-119: the ONE Content-Type an audio upload is signed + PUT with (empty / generic file
+// types resolved from the extension). Use it for requestUploadUrl AND putToR2.
+export { audioUploadType }
+
 // API base URL.
 //
 //  - Production builds: set VITE_API_BASE_URL (Vite bakes it in at build
@@ -76,6 +83,17 @@ async function assertOk(resp, opName) {
     detail = data && data.error ? data.error : ''
   } catch (_) {
     try { detail = await resp.text() } catch (_) { /* ignore */ }
+  }
+  // S3: rate limited (429 {"error":"rate_limited","retry_after":<s>} + Retry-After).
+  // A short friendly note; never a sign-out.
+  if (resp.status === 429) {
+    let retryAfter = null
+    try { retryAfter = (await resp.clone().json()).retry_after } catch (_) { /* ignore */ }
+    if (retryAfter == null) retryAfter = resp.headers.get('Retry-After')
+    const err = new Error(rateLimitMessage(retryAfter))
+    err.status = 429
+    err.rateLimited = true
+    throw err
   }
   // S1: Delete / Send are admin-only on the server (403 with a fixed code).
   if (resp.status === 403 && ADMIN_ERRORS[detail]) {
@@ -189,7 +207,8 @@ export function filenameForBlob(blob, fallbackExt) {
   return `consultation.${ext}`
 }
 
-export async function requestUploadUrl({ filename, contentType, customerId }) {
+// `size` (bytes, optional): the server refuses > 500 MB (413) before anything is uploaded.
+export async function requestUploadUrl({ filename, contentType, customerId, size }) {
   const resp = await fetch(`${API_BASE}/consultation/upload-url`, {
     method: 'POST',
     headers: await authHeaders({ 'Content-Type': 'application/json' }),
@@ -197,6 +216,7 @@ export async function requestUploadUrl({ filename, contentType, customerId }) {
       filename,
       content_type: contentType,
       customer_id: customerId || null,
+      ...(Number.isInteger(size) && size > 0 ? { size } : {}),
     }),
   })
   await assertOk(resp, 'upload-url')

@@ -6,6 +6,7 @@ and returns the combined result. Intended to be reached by an iPhone Shortcut
 (via ngrok) that POSTs transcripts. Audio→text happens elsewhere.
 """
 
+import functools
 import logging
 import os
 import re
@@ -24,6 +25,7 @@ import auth
 import carts_panel
 import documents_panel
 import jobs
+import ratelimit
 from consultation_writer import WriterError as ConsultWriterError
 from customer_source import CustomerSourceError, list_customers
 from extractor import ExtractionError, extract_intake
@@ -34,7 +36,7 @@ from pipeline import run_from_transcript as _run_consult_from_transcript
 from queue_setup import enqueue_consultation
 from storage import (
     StorageError,
-    audio_exists,
+    check_upload,
     generate_consultation_key,
     generate_upload_url,
 )
@@ -106,6 +108,9 @@ app = Flask(__name__)
 # exactly those browser origins, unset -> "*" with a startup warning; ADMIN_USER_IDS
 # unset -> a startup warning and every @auth.admin_only route answers 403.
 auth.init_app(app)
+# S3: client IP from exactly one proxy hop (Render) for the per-IP limits; the limits
+# themselves are the @ratelimit.limit(...) lines on the writing routes below.
+ratelimit.init_app(app)
 
 
 # --- A realistic baked-in sample for /test-with-sample ----------------------
@@ -531,9 +536,22 @@ def test_consultation_sample():
 #                                         job_id and HTTP 202
 #   4. GET  /job-status/<job_id>       -> polled until status=='done'|'failed'
 
-# Anything under audio/* is accepted; `video/webm` is included because
-# browser MediaRecorder often labels audio-only WebM as video/webm.
-_ALLOWED_CONTENT_TYPE_EXTRAS = {"video/webm"}
+# S4: the audio Content-Types we sign into an upload URL (compared without codec
+# params, lower case). The app's recorder makes audio/webm (Chrome/Android), audio/mp4
+# (Safari/iPhone) or audio/ogg (Firefox); the file picker reports what the OS says
+# (iPhone Voice Memos .m4a = audio/x-m4a or audio/mp4, .mp3 = audio/mpeg, ...).
+# `video/webm`: browsers often label audio-only WebM files that way.
+AUDIO_CONTENT_TYPES = frozenset({
+    "audio/webm", "audio/ogg", "audio/opus",
+    "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/aac", "audio/x-aac", "audio/aacp",
+    "audio/mpeg", "audio/mp3", "audio/x-mp3", "audio/mpeg3",
+    "audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave",
+    "audio/flac", "audio/x-flac", "audio/3gpp", "audio/3gpp2", "audio/amr", "audio/x-caf",
+    "video/webm",
+})
+# S4: a 2-hour recording at the browser's default ~128 kbit/s is ~115 MB; 500 MB leaves
+# room for higher-bitrate files (a 2-hour 16-bit mono 16 kHz WAV is ~230 MB).
+MAX_AUDIO_BYTES = 500 * 1024 * 1024
 # Mock ids look like "cust_ab12cd34"; real FieldPulse ids are integers (they
 # reach us as JSON numbers from the picker, or as digit strings).
 _CUSTOMER_ID_RE = re.compile(r"^(cust_[A-Za-z0-9]+|[0-9]{1,20})$")
@@ -609,7 +627,10 @@ def _is_allowed_content_type(ct):
         return False
     # Strip codec params, e.g. "audio/webm;codecs=opus" -> "audio/webm"
     base = ct.split(";", 1)[0].strip().lower()
-    return base.startswith("audio/") or base in _ALLOWED_CONTENT_TYPE_EXTRAS
+    return base in AUDIO_CONTENT_TYPES
+
+
+_TOO_BIG_AUDIO = "The recording is larger than 500 MB, so it can't be uploaded."
 
 
 def _bad_request(message, code=400):
@@ -617,9 +638,11 @@ def _bad_request(message, code=400):
 
 
 @app.post("/consultation/upload-url")
+@ratelimit.limit(ratelimit.UPLOAD)
 def consultation_upload_url():
     """Step 1 of the async flow. Body:
-        { "filename": "...", "content_type": "audio/...", "customer_id"?: "cust_..." | 12345 }
+        { "filename": "...", "content_type": "audio/...", "customer_id"?: "cust_..." | 12345,
+          "size"?: <bytes> }   (optional; > 500 MB -> 413 before anything is uploaded)
 
     Returns { "upload_url", "audio_key" }. The app then PUTs the audio
     directly to `upload_url`, sending the SAME `Content-Type` header it
@@ -641,9 +664,15 @@ def consultation_upload_url():
         return _bad_request("'content_type' is required")
     if not _is_allowed_content_type(content_type):
         return _bad_request(
-            f"content_type '{content_type}' is not an allowed audio type "
-            f"(accepted: audio/*, video/webm)"
+            f"That file type ({content_type[:60]}) can't be uploaded. Use an audio "
+            f"recording such as .m4a, .mp3, .wav, .webm or .ogg."
         )
+    size = body.get("size")
+    if size is not None:
+        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+            return _bad_request("'size' must be the file size in bytes")
+        if size > MAX_AUDIO_BYTES:
+            return _bad_request(_TOO_BIG_AUDIO, code=413)
     if customer_id_error:
         return _bad_request(customer_id_error)
 
@@ -666,6 +695,7 @@ def consultation_upload_url():
 
 
 @app.post("/consultation/submit")
+@ratelimit.limit(ratelimit.UPLOAD)
 def consultation_submit():
     """Step 2 of the async flow. Body, with EXACTLY ONE input:
         { "audio_key": "consultations/..."      (recorded/uploaded audio in R2)
@@ -673,7 +703,9 @@ def consultation_submit():
           "customer_id"?: "...", "source"?: "...",
           "customer"?: {id, display_name, first_name, last_name, phone, email} }
 
-    Audio: verifies the R2 object exists (the client PUT succeeded). Then
+    Audio: verifies the R2 object exists (the client PUT succeeded), is not empty,
+    has an allowed audio Content-Type and is <= 500 MB (S4; otherwise it is deleted
+    and no job row is created). Then
     creates a consultation_jobs row, enqueues it for the worker, and returns
     { "job_id", "status": "queued" } with HTTP 202. No extraction or
     FieldPulse work happens here.
@@ -725,18 +757,25 @@ def consultation_submit():
 
     if audio_key:
         try:
-            exists = audio_exists(audio_key)
+            problem, _size = check_upload(audio_key, AUDIO_CONTENT_TYPES, MAX_AUDIO_BYTES)
         except StorageError as exc:
             logger.error("Failed to verify R2 key: %s", exc)
             report(exc, "R2 HEAD check on submit failed")
             return jsonify({"error": f"Could not verify R2 upload: {exc}"}), 502
 
-        if not exists:
+        if problem == "missing":
             return _bad_request(
                 f"audio_key '{audio_key}' does not exist in R2 — the upload may "
                 f"have failed. Request a fresh upload URL and try again.",
                 code=404,
             )
+        if problem == "too_large":
+            return _bad_request(_TOO_BIG_AUDIO, code=413)
+        if problem == "empty":
+            return _bad_request("The uploaded recording is empty. Record or choose it again.")
+        if problem is not None:      # wrong_type (or anything unexpected)
+            return _bad_request("The uploaded file is not an allowed audio type. "
+                                "Upload the recording again.")
 
     job = create_job(
         audio_key=audio_key or None, transcript=transcript,
@@ -845,6 +884,7 @@ def admin_consultation_audio(job_id):
 
 
 @app.post("/admin/consultations/<job_id>/send")
+@ratelimit.limit(ratelimit.FIELDPULSE)
 @auth.admin_only
 def admin_consultation_send(job_id):
     from flask import g
@@ -856,6 +896,7 @@ def admin_consultation_send(job_id):
 
 
 @app.delete("/admin/consultations/<job_id>")
+@ratelimit.limit(ratelimit.DELETE)
 @auth.admin_only
 def admin_consultation_delete(job_id):
     from flask import g
@@ -876,6 +917,7 @@ def _json_body():
 
 
 @app.post("/documents/upload-url")
+@ratelimit.limit(ratelimit.UPLOAD)
 def documents_upload_url():
     body = _json_body()
     code, out = documents_panel.upload_url(body.get("filename"), body.get("size"))
@@ -883,6 +925,7 @@ def documents_upload_url():
 
 
 @app.post("/documents/submit")
+@ratelimit.limit(ratelimit.UPLOAD)
 def documents_submit():
     body = _json_body()
     raw = body.get("customer")
@@ -935,6 +978,7 @@ def documents_customer(customer_id):
 
 
 @app.post("/documents/customers/<customer_id>/send")
+@ratelimit.limit(ratelimit.FIELDPULSE)
 @auth.admin_only
 def documents_customer_send(customer_id):
     from flask import g
@@ -952,6 +996,7 @@ def documents_detail(doc_id):
 
 
 @app.delete("/documents/<doc_id>")
+@ratelimit.limit(ratelimit.DELETE)
 @auth.admin_only
 def documents_delete(doc_id):
     from flask import g
@@ -971,7 +1016,24 @@ def _user_id():
     return getattr(g, "clerk_user_id", None)
 
 
+def _inbound_guard(view):
+    """F-120: the webhook's config/secret check runs BEFORE the rate limiter, so an
+    unset config stays 503 and a wrong secret stays 401 whatever the counter says, and
+    only requests with the right secret ever reach (and use up) the budget."""
+    @functools.wraps(view)
+    def wrapper(*args, **kwargs):
+        refused = carts_panel.inbound_guard(request.headers.get("X-Inbound-Secret"))
+        if refused:
+            return jsonify(refused[1]), refused[0]
+        return view(*args, **kwargs)
+    return wrapper
+
+
 @app.post("/inbound/cart")
+@_inbound_guard
+# S3: per IP (the Email Worker's Cloudflare egress), checked after the secret, before
+# the body is read or stored.
+@ratelimit.limit(ratelimit.INBOUND, by="ip")
 def inbound_cart():
     code, out = carts_panel.receive_inbound(
         request.headers.get("X-Inbound-Secret"), request.content_length,
@@ -1000,6 +1062,7 @@ def carts_detail(cart_id):
 
 
 @app.delete("/carts/<cart_id>")
+@ratelimit.limit(ratelimit.DELETE)
 def carts_delete(cart_id):
     code, out = carts_panel.delete_cart(_user_id(), cart_id)
     return jsonify(out), code
@@ -1009,6 +1072,7 @@ def carts_delete(cart_id):
 # auto-match; /customer checks the id with the read-only customer list (bounded,
 # like /app/customers). Neither writes to FieldPulse.
 @app.post("/carts/<cart_id>/match")
+@ratelimit.limit(ratelimit.FIELDPULSE)
 def carts_match(cart_id):
     code, out = carts_panel.request_match(_user_id(), cart_id)
     return jsonify(out), code
@@ -1016,12 +1080,14 @@ def carts_match(cart_id):
 
 # Stage E4: Send/Retry only queues the worker (fieldpulse_sync.sync_cart, mode-gated).
 @app.post("/carts/<cart_id>/send")
+@ratelimit.limit(ratelimit.FIELDPULSE)
 def carts_send(cart_id):
     code, out = carts_panel.request_send(_user_id(), cart_id)
     return jsonify(out), code
 
 
 @app.post("/carts/<cart_id>/customer")
+@ratelimit.limit(ratelimit.FIELDPULSE)
 def carts_link_customer(cart_id):
     code, out = carts_panel.link_customer(_user_id(), cart_id,
                                           request.get_json(silent=True))

@@ -9,6 +9,7 @@ link request to check the picked customer exists (same bounded read as /app/cust
 Entry points, each returning (http_status, json_body) so the routes in
 orchestrator.py stay one-liners:
 
+    inbound_guard(secret)                               config + secret check (route runs it before the limiter)
     receive_inbound(secret, content_length, read_body)   POST /inbound/cart (public)
     cart_address(user_id)                                GET  /carts/address
     list_carts(user_id, offset, limit)                   GET  /carts
@@ -385,10 +386,10 @@ def accepted_sender(user_id, envelope_sender, headers):
     return None, "sender_not_allowed"
 
 
-def receive_inbound(secret, content_length, read_body):
-    """POST /inbound/cart, called only by our Cloudflare Email Worker (E5).
-    `read_body()` returns the request body bytes (called only after the secret
-    and size checks)."""
+def inbound_guard(secret):
+    """The webhook's config + shared-secret check: None when it passes, else
+    (503, not configured) | (401, unauthorized). The route runs it BEFORE the rate
+    limiter (F-120), and receive_inbound runs it again first thing."""
     expected = _env("INBOUND_EMAIL_SECRET")
     if not expected:
         return 503, {"error": "Inbound email is not configured."}
@@ -396,6 +397,16 @@ def receive_inbound(secret, content_length, read_body):
             secret.encode("utf-8"), expected.encode("utf-8")):
         logger.warning("Inbound cart email refused: bad secret")
         return 401, {"error": "unauthorized"}
+    return None
+
+
+def receive_inbound(secret, content_length, read_body):
+    """POST /inbound/cart, called only by our Cloudflare Email Worker (E5).
+    `read_body()` returns the request body bytes (called only after the secret
+    and size checks)."""
+    refused = inbound_guard(secret)
+    if refused:
+        return refused
     if content_length is None:
         return 411, {"error": "Content-Length is required."}
     if content_length > MAX_BODY_BYTES:

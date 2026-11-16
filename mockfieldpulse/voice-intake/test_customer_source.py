@@ -35,6 +35,9 @@ for _name in list(os.environ):
     if any(w in _name for w in ("CLERK", "ANTHROPIC", "R2_", "DATABASE", "REDIS",
                                 "FIELDPULSE", "AWS_", "DEEPGRAM")):
         os.environ.pop(_name)
+# S3: the rate limiter (ratelimit.py) must never reach a developer's local Redis from
+# the route tests: an unreachable port = fail open (test_ratelimit injects a fake).
+os.environ["REDIS_URL"] = "redis://127.0.0.1:9/0"
 os.environ.update(
     ANTHROPIC_API_KEY="dummy", DEEPGRAM_API_KEY="dummy", CLERK_SECRET_KEY="sk_test_dummy",
     AWS_EC2_METADATA_DISABLED="true",
@@ -97,6 +100,9 @@ for _m, _names in (("jobs", ("create_vendor_document", "get_vendor_document",
     for _n in _names:
         if not hasattr(sys.modules[_m], _n):
             setattr(sys.modules[_m], _n, lambda *a, **k: None)
+# S4: consultation/document submit call storage.check_upload -> (problem, size).
+if not hasattr(sys.modules["storage"], "check_upload"):
+    sys.modules["storage"].check_upload = lambda key, types, max_bytes: (None, 1)
 
 import customer_source as cs  # noqa: E402
 from customer_source import CustomerSourceError, list_customers  # noqa: E402

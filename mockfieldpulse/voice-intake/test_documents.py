@@ -250,12 +250,18 @@ class TestSubmit(RouteBase):
         self.db = FakeDocsDB()
         self.queued = []
         self.size = len(PDF)
+        self.ctype = "application/pdf"
         self.removed = []
 
+    def head(self, key):
+        return None if self.size is None else {"size": self.size, "content_type": self.ctype}
+
     def post(self, body, enqueue=None):
+        # S4: the REAL storage.check_upload, over a fake HEAD + delete.
         with self.unauthed(), self.db.patched(), \
-                mock.patch.object(dp.storage, "object_size", lambda k: self.size), \
-                mock.patch.object(dp.storage, "delete_audio", self.removed.append), \
+                mock.patch.object(dp.storage, "check_upload", real_storage.check_upload), \
+                mock.patch.object(real_storage, "object_head", self.head), \
+                mock.patch.object(real_storage, "delete_audio", self.removed.append), \
                 mock.patch.object(dp.queue_setup, "enqueue_vendor_document",
                                   enqueue or self.queued.append), \
                 mock.patch("requests.request", side_effect=AssertionError("no HTTP")), \
@@ -307,17 +313,35 @@ class TestSubmit(RouteBase):
         self.assertEqual(self.post(self.body()).status_code, 404)
         self.size = 0
         self.assertEqual(self.post(self.body()).status_code, 400)
+        self.assertEqual(self.removed, [KEY])                 # empty upload removed
+        self.removed.clear()
         self.size = 20 * 1024 * 1024 + 1
         self.assertEqual(self.post(self.body()).status_code, 413)
         self.assertEqual(self.removed, [KEY])                 # oversized upload removed
+        self.assertEqual(self.db.docs, {})
+        self.removed.clear()
         self.size = 20 * 1024 * 1024
         self.assertEqual(self.post(self.body()).status_code, 202)
         self.assertEqual(len(self.db.docs), 1)
 
+    def test_s4_wrong_content_type_rejected_and_deleted(self):
+        for ctype in ("text/html", "application/octet-stream", "", "audio/webm"):
+            with self.subTest(ctype=ctype):
+                self.removed.clear()
+                self.ctype = ctype
+                r = self.post(self.body())
+                self.assertEqual(r.status_code, 400, r.get_json())
+                self.assertIn("not a PDF", r.get_json()["error"])
+                self.assertEqual(self.removed, [KEY])
+        self.assertEqual(self.db.docs, {})
+        self.assertEqual(self.queued, [])
+        self.ctype = "Application/PDF; charset=binary"        # params / case ignored
+        self.assertEqual(self.post(self.body()).status_code, 202)
+
     def test_head_failure_is_502(self):
-        def boom(k):
+        def boom(k, *a):
             raise dp.storage.StorageError("Failed to check r2://bucket/key: detail")
-        with self.unauthed(), mock.patch.object(dp.storage, "object_size", boom):
+        with self.unauthed(), mock.patch.object(dp.storage, "check_upload", boom):
             r = self.client.post("/documents/submit", json=self.body())
         self.assertEqual(r.status_code, 502)
         self.assertNotIn("bucket", r.get_data(as_text=True))

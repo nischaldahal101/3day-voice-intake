@@ -21,7 +21,7 @@ helpers as /consultation/submit):
     request_send(customer_id)                 queue the manual send -> 202
 
 Hidden in here: filename/size/key rules (PDF only, <= 20 MB, our vendor-docs/
-prefix), the R2 size check, one row per upload, the compact list shape,
+prefix), the R2 size + content-type check (storage.check_upload), one row per upload, the compact list shape,
 scrubbing every response (admin_panel.scrub) and the delete order (row first,
 then the PDF, best effort).
 """
@@ -118,18 +118,24 @@ def submit(file_key, filename, customer_id, customer):
     if not customer_id or not isinstance(customer, dict):
         return 400, {"error": "'customer' is required (pick the customer first)."}
     try:
-        size = storage.object_size(file_key)
+        # S4: there, non-empty, stored as application/pdf (what the URL signed), <= 20 MB;
+        # a rejected object is deleted by check_upload (best effort), no row is created.
+        problem, size = storage.check_upload(file_key, {storage.VENDOR_DOC_CONTENT_TYPE},
+                                             MAX_PDF_BYTES)
     except storage.StorageError as exc:
         logger.error("Vendor document HEAD check failed: %s", exc)
         report(exc, "R2 HEAD check on vendor document submit failed")
         return 502, {"error": "Could not check the upload right now. Try again shortly."}
-    if size is None:
+    if problem == "missing":
         return 404, {"error": "The upload was not found. Upload the PDF again."}
-    if size == 0:
+    if problem == "empty":
         return 400, {"error": "The uploaded file is empty."}
-    if size > MAX_PDF_BYTES:
-        _remove_pdf(None, file_key)
+    if problem == "wrong_type":
+        return 400, {"error": "The upload is not a PDF (wrong file type). Upload the PDF again."}
+    if problem == "too_large":
         return _too_big()
+    if problem is not None:
+        return 400, {"error": "The upload could not be accepted. Upload the PDF again."}
     try:
         doc = jobs.create_vendor_document(file_key, filename=name, file_size=size,
                                           customer_id=customer_id, customer=customer)

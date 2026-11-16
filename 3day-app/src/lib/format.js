@@ -12,3 +12,12 @@ export function formatCustomerDate(createdAt) {
   if (Number.isNaN(d.getTime())) return null
   return d.toLocaleDateString(undefined, DATE_FORMAT)
 }
+
+// S3: what the app shows for a 429 {"error":"rate_limited","retry_after":<s>} answer.
+// Never signs out; the user just waits. `retryAfter` = seconds (number or string) or nothing.
+export function rateLimitMessage(retryAfter) {
+  const s = Number(retryAfter)
+  if (!Number.isFinite(s) || s <= 60) return 'Too many requests. Wait a minute and try again.'
+  const min = Math.min(60, Math.ceil(s / 60))
+  return `Too many requests. Wait ${min} minutes and try again.`
+}

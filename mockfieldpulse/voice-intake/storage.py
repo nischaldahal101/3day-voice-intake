@@ -177,12 +177,16 @@ def generate_consultation_key(filename: str) -> str:
     return f"consultations/{uuid.uuid4()}.{ext}"
 
 
-def generate_upload_url(key: str, content_type: str, expires_in: int = 3600) -> str:
+def generate_upload_url(key: str, content_type: str, expires_in: int = 900) -> str:
     """Return a presigned PUT URL for direct-to-R2 uploads.
 
     The client MUST send the exact same `Content-Type` header at PUT time
     that was passed here — boto3 bakes it into the SigV4 signature, and R2
     returns 403 SignatureDoesNotMatch on any mismatch.
+
+    15 minutes by default (S4): the app asks for the URL right before it PUTs
+    (after a recording has ended, and again on Retry), so the URL is only used
+    once, immediately.
     """
     _ensure_configured()
     logger.info(
@@ -215,14 +219,22 @@ def audio_exists(key: str) -> bool:
 
 def object_size(key: str) -> int | None:
     """Size in bytes of an R2 object (HEAD), or None if the key doesn't exist.
-    Any other error (auth, network, wrong bucket) is wrapped in StorageError.
-    Same client as before audio_exists was built on this (consultation
-    submit unchanged)."""
+    Any other error (auth, network, wrong bucket) is wrapped in StorageError."""
+    head = object_head(key)
+    return None if head is None else head["size"]
+
+
+def object_head(key: str) -> dict | None:
+    """HEAD of an R2 object: {"size": int, "content_type": str} or None if the key
+    doesn't exist. Any other error (auth, network, wrong bucket) is wrapped in
+    StorageError. Same client as before (consultation submit unchanged)."""
     _ensure_configured()
     try:
         head = _client.head_object(Bucket=R2_BUCKET_NAME, Key=key)
         size = head.get("ContentLength")
-        return int(size) if isinstance(size, int) and not isinstance(size, bool) else 0
+        ctype = head.get("ContentType")
+        return {"size": int(size) if isinstance(size, int) and not isinstance(size, bool) else 0,
+                "content_type": ctype if isinstance(ctype, str) else ""}
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code", "")
         # head_object reports a missing key as "404" or "NoSuchKey" depending
@@ -236,6 +248,38 @@ def object_size(key: str) -> int | None:
         raise StorageError(
             f"Failed to check r2://{R2_BUCKET_NAME}/{key}: {exc}"
         )
+
+
+def base_content_type(ct) -> str:
+    """"audio/webm;codecs=opus" -> "audio/webm" (lower case); "" for anything else."""
+    return ct.split(";", 1)[0].strip().lower() if isinstance(ct, str) else ""
+
+
+def check_upload(key: str, allowed_types, max_bytes: int):
+    """After a browser PUT (S4): is the object at `key` there, non-empty, of an allowed
+    Content-Type (compared without codec params) and <= `max_bytes`?
+    Returns (problem, size): problem None (fine) | "missing" | "empty" | "wrong_type" |
+    "too_large". A rejected object (anything but missing) is deleted, best effort (a
+    failed delete is logged; the answer stays the same). The Content-Type is the one R2
+    stored, i.e. the one signed into the presigned URL, so a URL we signed can only
+    produce allowed types. Raises StorageError when the HEAD itself fails."""
+    head = object_head(key)
+    if head is None:
+        return "missing", None
+    size = head["size"]
+    if size <= 0:
+        problem = "empty"
+    elif base_content_type(head["content_type"]) not in allowed_types:
+        problem = "wrong_type"
+    elif size > max_bytes:
+        problem = "too_large"
+    else:
+        return None, size
+    try:
+        delete_audio(key)
+    except StorageError:
+        logger.error("Could not delete a rejected upload (%s)", problem)
+    return problem, size
 
 
 def generate_download_url(key: str, expires_in: int = 900) -> str:

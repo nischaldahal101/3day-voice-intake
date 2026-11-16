@@ -239,6 +239,8 @@ const SAFE_PREFIXES = [
   // api.js assertOk(opName): fixed op names + status; the server's `error` text is dropped.
   /^(?:Couldn't load customers|upload-url|submit|job-status|Couldn't load consultations|Couldn't load the consultation|Send to FieldPulse|Couldn't get the audio link|Delete|Couldn't load documents|Couldn't load the document|Upload document|Submit document|Delete document|Couldn't load vendor document customers|Couldn't load the customer's documents|Send vendor list|Couldn't load your cart address|Couldn't load carts|Couldn't load the cart|Delete cart|Link customer|Match cart|Send cart) failed \(HTTP \d{3}\)/,
   /^R2 upload failed \(HTTP \d{1,3}\)/,
+  // S3: api.js assertOk on 429 (format.rateLimitMessage); fixed text, a number at most.
+  /^Too many requests\. Wait (?:a minute|\d{1,2} minutes) and try again\.$/,
   /^Minified React error #\d+/,
   /^Objects are not valid as a React child/,
   /^Missing VITE_CLERK_PUBLISHABLE_KEY/,

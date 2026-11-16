@@ -202,7 +202,12 @@ class TestAdminRoutes(Base):
             for method in rule.methods & {"POST", "DELETE", "PUT", "PATCH"}:
                 view = self.orch.app.view_functions[rule.endpoint]
                 key = (method, rule.rule)
-                (admin_rules if view.__code__ is wrapper_code else other_writes).add(key)
+                # S3: @ratelimit.limit may wrap @auth.admin_only; walk the wraps chain.
+                chain = []
+                while view is not None:
+                    chain.append(view.__code__)
+                    view = getattr(view, "__wrapped__", None)
+                (admin_rules if wrapper_code in chain else other_writes).add(key)
         self.assertEqual(admin_rules, {
             ("POST", "/admin/consultations/<job_id>/send"),
             ("DELETE", "/admin/consultations/<job_id>"),
@@ -255,7 +260,8 @@ class TestPublicServerToServer(Base):
         for env in (IDS_ENV, None):
             with self.subTest(env=env), \
                     mock.patch.dict(self.orch.app.before_request_funcs, real_gate), \
-                    mock.patch.dict(os.environ, {"ADMIN_USER_IDS": env or ""}), \
+                    mock.patch.dict(os.environ, {"ADMIN_USER_IDS": env or "",
+                                                 "INBOUND_EMAIL_SECRET": "s"}), \
                     mock.patch.object(self.orch.jobs, "db_ping", return_value=True, create=True), \
                     mock.patch.object(_mod("carts_panel"), "receive_inbound",
                                       return_value=(202, {"status": "dropped"})) as inbound:
