@@ -372,7 +372,7 @@ def queue_cart_send(user_id, cart_id, manual=False):
 @traced_job
 def send_cart_to_fieldpulse(user_id, cart_id, manual=False):
     """Stage E4: send one linked Ferguson cart as a DRAFT estimate + a material list
-    (fieldpulse_sync.sync_cart; never raises, FIELDPULSE_WRITE_MODE-gated). A run that
+    (fieldpulse_sync.sync_cart; never raises, gated by FIELDPULSE_CART_WRITE_MODE, else FIELDPULSE_WRITE_MODE). A run that
     found the project's slot busy is picked up here as ONE follow-up run for the newest
     cart that asked (its request stays flagged in the DB until a run claims it)."""
     import carts_panel   # here, not at import: the worker boots without the cart chain

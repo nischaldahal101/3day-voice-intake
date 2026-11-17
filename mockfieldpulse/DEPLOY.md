@@ -143,6 +143,7 @@ Only the worker calls `fieldpulse_sync.py`. **Do not put any of these on the orc
 | Name | Notes |
 |---|---|
 | `FIELDPULSE_WRITE_MODE` | `dry_run` (default when unset, and for any unknown value: records the requests, sends nothing) · `off` · `test_customer_only` · `live`. **Stage 2: leave unset or `dry_run`.** Changing it is a production change: Nick's go only. |
+| `FIELDPULSE_CART_WRITE_MODE` | Optional, **worker only**, Ferguson carts only (2026-11-17). Same values as `FIELDPULSE_WRITE_MODE`; overrides it for cart estimates + material lists (`sync_cart`). Unset/empty = carts follow `FIELDPULSE_WRITE_MODE` exactly; unknown value = `dry_run` + a warning. Consultations and vendor lists never read it. To put carts live while the rest stays on `test_customer_only`: deploy, then set `FIELDPULSE_CART_WRITE_MODE=live` on the worker (Nick's go, 2026-11-17). |
 | `FIELDPULSE_WRITE_BASE_URL` | Real FieldPulse base URL (doc §1). Not needed for dry_run. Never the mock URL. |
 | `FIELDPULSE_WRITE_API_KEY` | Mike's FieldPulse key for writes. Secret. Not needed for dry_run. |
 | `FIELDPULSE_TEST_CUSTOMER_ID` | Integer id of the test customer. `test_customer_only` sends for this customer and nothing else. |

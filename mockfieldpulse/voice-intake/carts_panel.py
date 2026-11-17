@@ -821,7 +821,7 @@ def link_customer(user_id, cart_id, body):
 # --- send to FieldPulse (stage E4; the worker does the sending, never a request) --------
 #
 # fieldpulse_sync.sync_cart writes ONE draft estimate + ONE material list per (user,
-# customer, project) through the FIELDPULSE_WRITE_MODE gate. Here: queue it (after a link,
+# customer, project) through the write-mode gate (FIELDPULSE_CART_WRITE_MODE, else FIELDPULSE_WRITE_MODE). Here: queue it (after a link,
 # and on Send/Retry) and show its record. A 'sent' cart (a request went out) can't be
 # relinked: the estimate and list would stay on the first customer.
 

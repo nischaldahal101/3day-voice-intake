@@ -103,7 +103,7 @@ def enqueue_cart_match(user_id: str, cart_id: str):
 def enqueue_cart_send(user_id: str, cart_id: str, manual: bool = False):
     """Queue sending one LINKED Ferguson cart to FieldPulse as a draft estimate + a
     material list (worker.send_cart_to_fieldpulse -> fieldpulse_sync.sync_cart; the
-    FIELDPULSE_WRITE_MODE gate decides). Queued after a cart becomes linked and by the
+    FIELDPULSE_CART_WRITE_MODE, else FIELDPULSE_WRITE_MODE, gate decides). Queued after a cart becomes linked and by the
     manual Send/Retry. 300 s: two targets x (PUT + GET + POST, 20 s each) + DB."""
     rq_job = consultation_queue.enqueue("worker.send_cart_to_fieldpulse", user_id, cart_id,
                                         manual, job_timeout=300)

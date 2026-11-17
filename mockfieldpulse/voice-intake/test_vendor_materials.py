@@ -306,6 +306,16 @@ class TestSyncGates(SyncBase):
                 self.assertEqual(self.store.row["last_request"]["mode"], "dry_run")
         self.assertEqual(self.sent, [])
 
+    def test_cart_write_mode_never_changes_vendor_lists(self):
+        # 2026-11-17: FIELDPULSE_CART_WRITE_MODE is for Ferguson carts only.
+        with mock.patch.dict(os.environ, {"FIELDPULSE_WRITE_MODE": "test_customer_only",
+                                          "FIELDPULSE_TEST_CUSTOMER_ID": "424242",
+                                          "FIELDPULSE_CART_WRITE_MODE": "live"}):
+            out = self.sync(manual=True)
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("not the test customer", out["message"])
+        self.assertEqual(self.sent, [])
+
     def test_test_customer_only(self):
         with mock.patch.dict(os.environ, {"FIELDPULSE_WRITE_MODE": "test_customer_only",
                                           "FIELDPULSE_TEST_CUSTOMER_ID": "424242"}):

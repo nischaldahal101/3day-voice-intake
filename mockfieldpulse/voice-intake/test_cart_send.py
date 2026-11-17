@@ -162,6 +162,85 @@ class TestGates(Base):
         self.assertEqual(self.sends, [])
 
 
+class TestCartWriteMode(Base):
+    """FIELDPULSE_CART_WRITE_MODE (2026-11-17): carts only; absent/empty = the main mode."""
+
+    def test_absent_or_empty_follows_main_mode(self):
+        for cart_value in (None, "", "  "):
+            for main in ("dry_run", "test_customer_only", "live"):
+                with self.subTest(cart=cart_value, main=main), \
+                        mock.patch.dict(os.environ, {"FIELDPULSE_WRITE_MODE": main}):
+                    os.environ.pop("FIELDPULSE_CART_WRITE_MODE", None)
+                    if cart_value is not None:
+                        os.environ["FIELDPULSE_CART_WRITE_MODE"] = cart_value
+                    self.assertEqual(fs._config(cart=True)["mode"], main)
+                    self.assertEqual(fs._config()["mode"], main)
+        os.environ.pop("FIELDPULSE_CART_WRITE_MODE", None)
+
+    def test_absent_follows_main_test_customer_only_end_to_end(self):
+        with mock.patch.dict(os.environ, {"FIELDPULSE_WRITE_MODE": "test_customer_only",
+                                          "FIELDPULSE_TEST_CUSTOMER_ID": "424242"}):
+            out = self.sync(manual=True)
+        self.assertEqual(out["status"], "skipped")
+        self.assertIn("not the test customer", out["message"])
+        self.assertEqual(self.cart()["fieldpulse"]["mode"], "test_customer_only")
+        self.assertEqual(self.sent, [])
+
+    def test_cart_live_overrides_main_test_customer_only(self):
+        self.responses = [ok(7001), ok(7002)]
+        with mock.patch.dict(os.environ, {"FIELDPULSE_WRITE_MODE": "test_customer_only",
+                                          "FIELDPULSE_TEST_CUSTOMER_ID": "424242",
+                                          "FIELDPULSE_CART_WRITE_MODE": "live"}):
+            out = self.sync()
+            # the main mode is untouched for everything else
+            self.assertEqual(fs._config()["mode"], "test_customer_only")
+        self.assertEqual(out["status"], "sent")
+        self.assertEqual(out["mode"], "live")
+        self.assertEqual(self.methods(), [("POST", "/estimates"), ("POST", "/material-lists")])
+        rec = self.cart()["fieldpulse"]
+        self.assertEqual(rec["mode"], "live")
+        self.assertEqual(self.cart()["status"], "sent")
+
+    def test_cart_dry_run_overrides_main_live(self):
+        with mock.patch.dict(os.environ, {"FIELDPULSE_WRITE_MODE": "live",
+                                          "FIELDPULSE_CART_WRITE_MODE": "dry_run"}):
+            out = self.sync(manual=True)
+        self.assertEqual(out["status"], "dry_run")
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.cart()["fieldpulse"]["mode"], "dry_run")
+        self.assertEqual(self.cart()["status"], "linked")
+        self.assertTrue(self.slot()["held"])
+
+    def test_cart_off_overrides_main_live(self):
+        with mock.patch.dict(os.environ, {"FIELDPULSE_CART_WRITE_MODE": "OFF"}):
+            self.assertEqual(self.sync()["status"], "off")
+        self.assertEqual(self.sent, [])
+
+    def test_unknown_cart_value_is_dry_run_with_warning(self):
+        with mock.patch.dict(os.environ, {"FIELDPULSE_WRITE_MODE": "live",
+                                          "FIELDPULSE_CART_WRITE_MODE": "Live!"}), \
+                self.assertLogs(fs.logger, "WARNING") as logs:
+            out = self.sync(manual=True)
+        self.assertEqual(out["status"], "dry_run")
+        self.assertEqual(self.sent, [])
+        self.assertTrue(any("FIELDPULSE_CART_WRITE_MODE" in m and "dry_run" in m
+                            for m in logs.output))
+
+    def test_writer_never_reads_read_vars(self):
+        with open(os.path.abspath(fs.__file__), encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("FIELDPULSE_READ", src.replace("FIELDPULSE_READ_*", ""))
+        self.assertNotIn('environ.get("FIELDPULSE_READ', src)
+        with mock.patch.dict(os.environ, {"FIELDPULSE_CART_WRITE_MODE": "live",
+                                          "FIELDPULSE_WRITE_BASE_URL": "",
+                                          "FIELDPULSE_WRITE_API_KEY": "",
+                                          "FIELDPULSE_READ_BASE_URL": "https://real.invalid",
+                                          "FIELDPULSE_READ_API_KEY": "r"}):
+            out = self.sync(manual=True)
+        self.assertEqual(out["status"], "skipped")
+        self.assertEqual(self.sent, [])
+
+
 class TestSend(Base):
     def test_first_send_posts_both(self):
         self.responses = [ok(5001), ok(6001)]

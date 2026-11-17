@@ -35,7 +35,9 @@ Plan (Nick's decisions, stage 2):
                    extraction without a `materials` key -> `skipped`.
   No pipeline moves, no custom fields, no consultation job.
 
-Mode (env FIELDPULSE_WRITE_MODE, read on every call):
+Mode (env FIELDPULSE_WRITE_MODE, read on every call; Ferguson carts only
+(sync_cart): FIELDPULSE_CART_WRITE_MODE overrides it when set, same values and
+fallback, 2026-11-17; consultations and vendor lists never read it):
   dry_run             DEFAULT, and the fallback for any unknown value. Builds and
                       records the exact requests (status `planned`). Sends nothing.
   off                 Does nothing at all (no rows, no requests).
@@ -149,14 +151,28 @@ _DAY_PARTS = {"morning": (9, 12), "afternoon": (12, 15), "evening": (15, 17)}
 
 # --- Config -------------------------------------------------------------------
 
-def _config():
+def _read_mode(var):
+    """The mode set in env `var` (lower-cased), None when absent/empty, DEFAULT_MODE
+    (+ a warning) for an unknown value."""
+    raw_mode = (os.environ.get(var) or "").strip().lower()
+    if not raw_mode:
+        return None
+    if raw_mode not in MODES:
+        logger.warning("Unknown %s %r -> %s", var, raw_mode, DEFAULT_MODE)
+        return DEFAULT_MODE
+    return raw_mode
+
+
+def _config(cart=False):
     """Read env on every call (so a Render env change + restart is all it takes,
     and tests can patch os.environ). Never reads FIELDPULSE_READ_* or the mock's
-    FIELDPULSE_BASE_URL / FIELDPULSE_API_KEY."""
-    raw_mode = (os.environ.get("FIELDPULSE_WRITE_MODE") or "").strip().lower()
-    mode = raw_mode if raw_mode in MODES else DEFAULT_MODE
-    if raw_mode and raw_mode not in MODES:
-        logger.warning("Unknown FIELDPULSE_WRITE_MODE %r -> %s", raw_mode, DEFAULT_MODE)
+    FIELDPULSE_BASE_URL / FIELDPULSE_API_KEY.
+    cart=True (sync_cart only): FIELDPULSE_CART_WRITE_MODE, when set, replaces
+    FIELDPULSE_WRITE_MODE; absent/empty -> the main mode exactly. Everything else
+    (base URL, key, test customer, item id) is shared."""
+    mode = _read_mode("FIELDPULSE_WRITE_MODE") or DEFAULT_MODE
+    if cart:
+        mode = _read_mode("FIELDPULSE_CART_WRITE_MODE") or mode
     tz_name = (os.environ.get("FIELDPULSE_TIMEZONE") or "").strip() or DEFAULT_TIMEZONE
     try:
         tz = ZoneInfo(tz_name)
@@ -1744,7 +1760,7 @@ def _cart_record(status, message, mode, manual, error=None, **extra):
 
 def _sync_cart(user_id, cart_id, manual):
     import ferguson_cart
-    cfg = _config()
+    cfg = _config(cart=True)
     mode = cfg["mode"]
     base = {"cart_id": cart_id, "mode": mode}
     if mode == "off":

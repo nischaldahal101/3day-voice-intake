@@ -535,6 +535,16 @@ class TestModes(Base):
         rows = self.store.list_fieldpulse_writes("job_abc")
         self.assertTrue(all(r["status"] == "skipped" for r in rows))
 
+    def test_cart_write_mode_never_changes_consultations(self):
+        # 2026-11-17: FIELDPULSE_CART_WRITE_MODE is for Ferguson carts only.
+        self.sendable(test_id="999")
+        self.setenv(FIELDPULSE_CART_WRITE_MODE="live")
+        out = self.run_sync()
+        self.assertEqual(out["status"], "blocked")
+        self.assertEqual(out["mode"], "test_customer_only")
+        self.assertIn("not the test customer", out["message"])
+        self.send.assert_not_called()
+
     def test_test_customer_only_needs_test_id_and_write_config(self):
         for drop in ("FIELDPULSE_TEST_CUSTOMER_ID", "FIELDPULSE_WRITE_BASE_URL",
                      "FIELDPULSE_WRITE_API_KEY"):
