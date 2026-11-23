@@ -397,8 +397,94 @@ class TestCartsDB(unittest.TestCase):
     def test_schema_objects_known(self):
         rels, cols = self.jobs._schema_objects()
         for r in ("cart_addresses", "ferguson_carts", "idx_ferguson_carts_user",
-                  "cart_fieldpulse_slots"):
+                  "cart_fieldpulse_slots", "estimate_snapshots", "fill_leases"):
             self.assertIn(r, rels)
+
+
+
+@unittest.skipUnless(_URL, "set VI_TEST_DATABASE_URL to a throwaway Postgres to run")
+class TestEstimateFillDB(unittest.TestCase):
+    """Stage E6: the fill record, the pending merge, snapshots and leases (real SQL)."""
+    setUpClass = TestCartsDB.__dict__["setUpClass"]
+    setUp = TestCartsDB.setUp
+    new = TestCartsDB.new
+
+    def test_fill_record_pending_merge(self):
+        J = self.jobs
+        cart, _ = self.new(self.ua)
+        self.assertTrue(J.set_cart_fill_pending(self.ua, cart["id"],
+                                                {"action": "plan", "at": "2026-11-22T10:00:00+00:00"}))
+        self.assertFalse(J.set_cart_fill_pending(self.ub, cart["id"], None))   # owner only
+        self.assertEqual(J.get_ferguson_cart(self.ua, cart["id"])["estimate_fill"]["pending"]["action"],
+                         "plan")
+        # A job that started BEFORE the click keeps the newer pending (+ the choice).
+        J.set_cart_fill_pending(self.ua, cart["id"], {"action": "plan", "at": "2026-11-22T10:05:00+00:00"},
+                                chosen_estimate_id=903)
+        self.assertTrue(J.set_cart_fill(self.ua, cart["id"],
+                                        {"state": "preview", "pending": None, "chosen_estimate_id": None},
+                                        "2026-11-22T10:01:00+00:00"))
+        rec = J.get_ferguson_cart(self.ua, cart["id"])["estimate_fill"]
+        self.assertEqual((rec["state"], rec["pending"]["at"], rec["chosen_estimate_id"]),
+                         ("preview", "2026-11-22T10:05:00+00:00", 903))
+        # A job that started AFTER it clears it.
+        J.set_cart_fill(self.ua, cart["id"], {"state": "applied", "pending": None},
+                        "2026-11-22T10:06:00+00:00")
+        rec = J.get_ferguson_cart(self.ua, cart["id"])["estimate_fill"]
+        self.assertEqual((rec["state"], rec["pending"]), ("applied", None))
+        self.assertFalse(J.set_cart_fill(self.ub, cart["id"], {"state": "x"}, "z"))
+        page = J.list_ferguson_carts(self.ua)["items"]
+        row = next(r for r in page if r["id"] == cart["id"])
+        self.assertEqual((row["fill_state"], row["fill_pending_at"], row["fill_applied"]),
+                         ("applied", None, False))
+        # F-126: only a write a real check confirmed counts as applied in the list.
+        for status, want in (("unchecked", False), ("sending", False), ("applied", True)):
+            J.set_cart_fill(self.ua, cart["id"], {"state": "preview", "pending": None,
+                                                  "applied": {"status": status}},
+                            "2026-11-22T10:07:00+00:00")
+            row = next(r for r in J.list_ferguson_carts(self.ua)["items"] if r["id"] == cart["id"])
+            self.assertIs(row["fill_applied"], want, status)
+
+    def test_snapshot_round_trip_owner_scoped(self):
+        J = self.jobs
+        est = {"id": 23800001, "total": "18500.00", "line_items": [{"line_components": []}]}
+        sid = J.save_estimate_snapshot(self.ua, "cart_x", 23800001, est, "before_apply")
+        got = J.get_estimate_snapshot(self.ua, sid)
+        self.assertEqual((got["estimate"], got["estimate_id"], got["reason"]),
+                         (est, 23800001, "before_apply"))
+        self.assertIsNone(J.get_estimate_snapshot(self.ub, sid))
+
+    def test_lease_exclusive_renew_release_expire(self):
+        J = self.jobs
+        key = f"est:{uuid.uuid4().int % 10**9}"
+        self.assertTrue(J.claim_fill_lease(key, "h1", 60))
+        self.assertFalse(J.claim_fill_lease(key, "h2", 60))
+        self.assertTrue(J.claim_fill_lease(key, "h1", 60))          # same holder renews
+        J.release_fill_lease(key, "h2")                            # not the holder: no-op
+        self.assertFalse(J.claim_fill_lease(key, "h2", 60))
+        J.release_fill_lease(key, "h1")
+        self.assertTrue(J.claim_fill_lease(key, "h2", 0))           # expires at once
+        self.assertTrue(J.claim_fill_lease(key, "h3", 60))
+
+
+    def test_delete_refused_under_fill_lease_or_unconfirmed_write(self):      # F-132
+        J = self.jobs
+        unresolved = ("sending", "unchecked")
+        cart, _ = self.new(self.ua)
+        key = f"cart:{cart['id']}"
+        self.assertTrue(J.claim_fill_lease(key, "worker", 60))
+        with self.assertRaises(J.CartFillBusy):
+            J.delete_ferguson_cart(self.ua, cart["id"], unresolved=unresolved)
+        J.release_fill_lease(key, "worker")
+        J.set_cart_fill(self.ua, cart["id"], {"state": "attention",
+                                              "applied": {"status": "unchecked"}}, "x")
+        with self.assertRaises(J.CartFillBusy):
+            J.delete_ferguson_cart(self.ua, cart["id"], unresolved=unresolved)
+        self.assertIsNone(J.delete_ferguson_cart(self.ub, cart["id"], unresolved=unresolved))
+        J.set_cart_fill(self.ua, cart["id"], {"state": "preview",
+                                              "applied": {"status": "edited"}}, "x")
+        self.assertIsNotNone(J.delete_ferguson_cart(self.ua, cart["id"], unresolved=unresolved))
+        plain, _ = self.new(self.ua)                       # no fill record at all
+        self.assertIsNotNone(J.delete_ferguson_cart(self.ua, plain["id"], unresolved=unresolved))
 
 
 if __name__ == "__main__":

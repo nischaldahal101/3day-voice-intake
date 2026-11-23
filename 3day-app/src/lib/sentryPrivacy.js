@@ -81,6 +81,8 @@ const API_ROUTES = [
   '/carts', '/carts/address', '/carts/:id',
   // Stage E3: link a cart to a customer / retry the name match.
   '/carts/:id/customer', '/carts/:id/match', '/carts/:id/send',
+  // Stage E6: fill the customer's existing estimate.
+  '/carts/:id/fill', '/carts/:id/fill/estimate', '/carts/:id/fill/apply', '/carts/:id/fill/undo',
 ].map((t) => t.split('/').slice(1))
 // Built bundle files (prod /assets/*) and Vite dev module paths: code, not data.
 const CODE_PATH = /^\/(?:assets\/[\w.-]{1,120}\.(?:m?js|css)|src\/[\w./-]{1,200}\.(?:m?jsx?|tsx?|css)|node_modules\/[\w./@-]{1,200}\.m?js|@vite\/client|@react-refresh)$/
@@ -237,7 +239,7 @@ const TEMPLATES = [
 // Known-safe leading text; whatever follows becomes [redacted].
 const SAFE_PREFIXES = [
   // api.js assertOk(opName): fixed op names + status; the server's `error` text is dropped.
-  /^(?:Couldn't load customers|upload-url|submit|job-status|Couldn't load consultations|Couldn't load the consultation|Send to FieldPulse|Couldn't get the audio link|Delete|Couldn't load documents|Couldn't load the document|Upload document|Submit document|Delete document|Couldn't load vendor document customers|Couldn't load the customer's documents|Send vendor list|Couldn't load your cart address|Couldn't load carts|Couldn't load the cart|Delete cart|Link customer|Match cart|Send cart) failed \(HTTP \d{3}\)/,
+  /^(?:Couldn't load customers|upload-url|submit|job-status|Couldn't load consultations|Couldn't load the consultation|Send to FieldPulse|Couldn't get the audio link|Delete|Couldn't load documents|Couldn't load the document|Upload document|Submit document|Delete document|Couldn't load vendor document customers|Couldn't load the customer's documents|Send vendor list|Couldn't load your cart address|Couldn't load carts|Couldn't load the cart|Delete cart|Link customer|Match cart|Send cart|Check estimate|Choose estimate|Apply estimate|Undo estimate) failed \(HTTP \d{3}\)/,
   /^R2 upload failed \(HTTP \d{1,3}\)/,
   // S3: api.js assertOk on 429 (format.rateLimitMessage); fixed text, a number at most.
   /^Too many requests\. Wait (?:a minute|\d{1,2} minutes) and try again\.$/,

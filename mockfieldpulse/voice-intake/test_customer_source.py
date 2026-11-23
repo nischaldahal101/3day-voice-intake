@@ -71,6 +71,7 @@ _jobs.list_recent_jobs = lambda *a: []
 _jobs.update_job_status = lambda *a, **k: None
 _jobs.save_manual_send = lambda *a, **k: True
 _jobs.JobError = Exception
+_jobs.CartFillBusy = type("CartFillBusy", (Exception,), {})
 sys.modules["jobs"] = _jobs
 _queue = types.ModuleType("queue_setup")
 _queue.enqueue_consultation = lambda job_id: None

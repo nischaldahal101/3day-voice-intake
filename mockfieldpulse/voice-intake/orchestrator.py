@@ -1078,11 +1078,32 @@ def carts_match(cart_id):
     return jsonify(out), code
 
 
-# Stage E4: Send/Retry only queues the worker (fieldpulse_sync.sync_cart, mode-gated).
+# Stage E6: fill the linked customer's EXISTING estimate. Every route only validates against
+# the stored record and queues the worker (fieldpulse_sync.fill_cart_estimate): /fill =
+# "Check again" (read-only preview), /fill/estimate {estimate_id} = the user's pick,
+# /fill/apply {choices} = change only the planned lines (mode-gated), /fill/undo.
+# /send (E4's Send, retired) is an alias of /fill for old app versions: never a write.
 @app.post("/carts/<cart_id>/send")
 @ratelimit.limit(ratelimit.FIELDPULSE)
 def carts_send(cart_id):
     code, out = carts_panel.request_send(_user_id(), cart_id)
+    return jsonify(out), code
+
+
+@app.post("/carts/<cart_id>/fill")
+@ratelimit.limit(ratelimit.FIELDPULSE)
+def carts_fill_plan(cart_id):
+    code, out = carts_panel.request_fill(_user_id(), cart_id, "plan")
+    return jsonify(out), code
+
+
+@app.post("/carts/<cart_id>/fill/<action>")
+@ratelimit.limit(ratelimit.FIELDPULSE)
+def carts_fill_action(cart_id, action):
+    if action not in ("estimate", "apply", "undo"):
+        return jsonify({"error": "Not found."}), 404
+    code, out = carts_panel.request_fill(_user_id(), cart_id, action,
+                                         request.get_json(silent=True))
     return jsonify(out), code
 
 
@@ -1122,7 +1143,7 @@ if __name__ == "__main__":
     print(f"    POST /inbound/cart              (public — X-Inbound-Secret; Cloudflare Email Worker only)")
     print(f"    GET  /carts[/address|/<id>], DELETE /carts/<id>  (Clerk-protected — own Ferguson carts)")
     print(f"    POST /carts/<id>/match, POST /carts/<id>/customer  (Clerk-protected — link a cart to a customer)")
-    print(f"    POST /carts/<id>/send           (Clerk-protected — queue the FieldPulse send, 202)")
+    print(f"    POST /carts/<id>/fill[/estimate|/apply|/undo]  (Clerk-protected — fill the customer's estimate, 202)")
     _o = auth.cors_origins()
     print(f"  CORS:         {_o if _o == '*' else ', '.join(_o) or '(no origin allowed)'}  (CORS_ALLOWED_ORIGINS)")
     print(f"  Admins:       {'configured' if auth.is_admin_configured() else 'NONE (set ADMIN_USER_IDS)'}")

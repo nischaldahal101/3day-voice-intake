@@ -2,10 +2,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  FP_STATE_LABEL, cartBadge, cartMoney, cartStatusLabel, fpBusy, fpStateLabel, sendButtonText, sendCartPrompt, matchPending, matchText, count, deleteCartPrompt, expiryText, groupByRoom, itemTitle, itemTypeView, TYPE_UNKNOWN,
+  FP_STATE_LABEL, cartBadge, cartMoney, cartStatusLabel, fpStateLabel, matchPending, matchText, count, deleteCartPrompt, expiryText, groupByRoom, itemTitle, itemTypeView, TYPE_UNKNOWN,
   lineTotal, parseCartsHash, qtyText, safeLink, toCents,
-  SEND_WAIT_MAX_ERRORS, SEND_WAIT_MAX_POLLS, autoSendExpected, autoSendWait, manualSendWait, sendWaitStep,
-  shouldWaitForSend, waitKey,
+  FILL_STATE_LABEL, fillStateLabel, fillBusy, flagTexts, costChangeText, estimateLabel, productLabel, lineLabel,
+  applyPrompt, undoPrompt, fixByHandText,
+  FILL_WAIT_MAX_ERRORS, FILL_WAIT_MAX_POLLS, autoFillExpected, autoFillWait, fillWait, fillWaitStep,
+  shouldWaitForFill, waitKey,
 } from './carts.js'
 
 test('hashes', () => {
@@ -82,24 +84,38 @@ test('E3: badge, match text, pending', () => {
   assert.equal(matchPending(null), false)
 })
 
-test('E4: FieldPulse state labels, button, busy, prompt', () => {
+test('E4 (history) labels and E6 fill labels, busy, texts, prompts', () => {
   assert.equal(fpStateLabel('sent'), 'Sent')
-  assert.equal(fpStateLabel('attention'), 'Needs attention')
-  assert.equal(fpStateLabel('superseded'), 'Replaced by a newer cart')
   assert.equal(fpStateLabel('bogus'), 'Not sent')
-  assert.equal(fpStateLabel(undefined), 'Not sent')
   for (const k of ['not_sent', 'dry_run', 'sent', 'attention']) assert.ok(FP_STATE_LABEL[k])
-  assert.equal(sendButtonText('attention'), 'Retry')
-  assert.equal(sendButtonText('dry_run'), 'Send to FieldPulse')
-  assert.equal(fpBusy({ state: 'sending' }), true)
-  assert.equal(fpBusy({ state: 'queued' }), true)
-  assert.equal(fpBusy({ state: 'sent' }), false)
-  assert.equal(fpBusy(null), false)
   assert.equal(cartBadge('sent', 'Pat Example'), 'Linked: Pat Example')
   assert.equal(cartStatusLabel('sent'), 'Sent')
-  const p = sendCartPrompt('Testproject', 'Pat Example')
-  assert.ok(p.includes('Testproject') && p.includes('Pat Example') && p.includes("can't be changed"))
-  assert.ok(sendCartPrompt(null, null).includes('unknown'))
+  assert.equal(fillStateLabel('preview'), 'Preview ready')
+  assert.equal(fillStateLabel('applied'), 'Applied')
+  assert.equal(fillStateLabel('attention'), 'Needs attention')
+  assert.equal(fillStateLabel('bogus'), 'Not filled')
+  for (const k of ['not_filled', 'working', 'preview', 'applied', 'attention']) assert.ok(FILL_STATE_LABEL[k])
+  assert.equal(fillBusy({ busy: true }), true)
+  assert.equal(fillBusy({ state: 'working' }), true)
+  assert.equal(fillBusy({ state: 'preview', busy: false }), false)
+  assert.equal(fillBusy(null), false)
+  assert.deepEqual(flagTexts(['no_price', 'odd', 3]), ['No price in the cart, so your cost was not changed', 'odd'])
+  assert.equal(costChangeText('300.00', '412.50', true), '$300.00 → $412.50')
+  assert.equal(costChangeText('300.00', '300.00', false), '$300.00')
+  assert.equal(costChangeText(null, null, false), '—')
+  const est = { id: 23800001, title: 'Bathroom Estimate Template 2026_02_10', status: 'Accepted', total: '18500.00' }
+  assert.equal(estimateLabel(est), 'Bathroom Estimate Template 2026_02_10 (Accepted, $18,500.00)')
+  assert.equal(estimateLabel({ id: 5 }), 'Estimate 5')
+  assert.equal(estimateLabel(null), '—')
+  assert.equal(productLabel({ name: 'Testbrand TB-100', room: 'Master Bath' }), 'Testbrand TB-100 (Master Bath)')
+  assert.equal(lineLabel({ title: 'Faucet - Bathroom', line_title: 'Mechanicals' }), 'Faucet - Bathroom (Mechanicals)')
+  const a = applyPrompt(est, 2)
+  assert.ok(a.includes('2 line(s)') && a.includes('customer price') && a.includes('Undo'))
+  // F-123: Undo names the estimate the change was MADE on (applied), not the current preview.
+  const u = undoPrompt({ estimate_id: 901, estimate: { ...est, id: 901, title: 'Old estimate' }, customer_name: 'Pat Doe' })
+  assert.ok(u.includes('edited it since') && u.includes('Old estimate') && u.includes('Customer: Pat Doe'))
+  assert.ok(undoPrompt({ estimate_id: 901 }).includes('Estimate 901'))
+  assert.ok(undoPrompt(null).includes('Estimate: —'))
 })
 
 test('item type view: not decided / typed / flagged', () => {
@@ -112,94 +128,80 @@ test('item type view: not decided / typed / flagged', () => {
   assert.deepEqual(itemTypeView({ item_type: null }, { source: 'unavailable' }), { text: TYPE_UNKNOWN, flag: true })
 })
 
-test('F-110: a link / queued / sending / not-yet-recorded linked cart waits for the worker', () => {
-  const linkedNoRecord = { status: 'linked', fieldpulse: { state: 'not_sent', raw_status: null, updated_at: null, problem: null } }
-  assert.equal(autoSendExpected(linkedNoRecord), true)
-  assert.equal(autoSendExpected({ status: 'linked' }), true)
-  assert.equal(autoSendExpected({ ...linkedNoRecord, superseded_by: 'cart_0123456789ab' }), false)
-  assert.equal(autoSendExpected({ ...linkedNoRecord, status: 'needs_customer' }), false)
-  assert.equal(autoSendExpected({ ...linkedNoRecord, fieldpulse: { ...linkedNoRecord.fieldpulse, problem: 'Not sent: x' } }), false)
-  // an earlier record (e.g. skipped / dry run) is not an automatic wait by itself
-  assert.equal(autoSendExpected({ status: 'linked', fieldpulse: { state: 'not_sent', raw_status: 'skipped', updated_at: 't1' } }), false)
-  for (const state of ['queued', 'sending']) {
-    assert.equal(shouldWaitForSend({ status: 'linked', fieldpulse: { state, updated_at: 't1' } }), true)
-  }
-  assert.equal(shouldWaitForSend({ status: 'sent', fieldpulse: { state: 'sent', updated_at: 't1' } }), false)
-  assert.equal(shouldWaitForSend(null), false)
+test('F-110: a link / queued / working / not-yet-recorded linked cart waits for the worker', () => {
+  const linkedNoRecord = { status: 'linked', fill: { state: 'not_filled', raw_state: null, updated_at: null, problem: null } }
+  assert.equal(autoFillExpected(linkedNoRecord), true)
+  assert.equal(autoFillExpected({ status: 'linked' }), true)
+  assert.equal(autoFillExpected({ ...linkedNoRecord, status: 'needs_customer' }), false)
+  assert.equal(autoFillExpected({ ...linkedNoRecord, fill: { ...linkedNoRecord.fill, problem: 'x' } }), false)
+  assert.equal(autoFillExpected({ status: 'linked', fill: { state: 'preview', raw_state: 'preview', updated_at: 't1' } }), false)
+  assert.equal(shouldWaitForFill({ status: 'linked', fill: { state: 'working', busy: true, updated_at: 't1' } }), true)
+  assert.equal(shouldWaitForFill({ status: 'linked', fill: { state: 'applied', updated_at: 't1' } }), false)
+  assert.equal(shouldWaitForFill(null), false)
 
-  // one automatic wait per record
-  const w = autoSendWait(linkedNoRecord, null)
-  assert.deepEqual(w, { since: null, polls: 0, errors: 0, auto: true, key: 'not_sent|null' })
-  assert.equal(autoSendWait(linkedNoRecord, w.key), null)
-  const queued = { status: 'linked', fieldpulse: { state: 'queued', updated_at: 't1' } }
-  assert.equal(autoSendWait(queued, w.key).since, 't1')
+  const w = autoFillWait(linkedNoRecord, null)
+  assert.deepEqual(w, { since: null, polls: 0, errors: 0, auto: true, key: 'not_filled|null' })
+  assert.equal(autoFillWait(linkedNoRecord, w.key), null)
+  const working = { status: 'linked', fill: { state: 'working', busy: true, updated_at: 't1' } }
+  assert.equal(autoFillWait(working, w.key).since, 't1')
 
-  // link -> queued -> sending -> sent, no manual refresh
-  let s = sendWaitStep(w, queued)
+  // link -> working -> preview, no manual refresh
+  let s = fillWaitStep(w, { fill: { state: 'working', busy: true, updated_at: null } })
   assert.deepEqual(s, { done: false, polls: 1, errors: 0, note: null })
-  s = sendWaitStep({ ...w, polls: s.polls }, { fieldpulse: { state: 'sending', updated_at: 't2' } })
-  assert.equal(s.done, false)
-  s = sendWaitStep({ ...w, polls: s.polls }, { fieldpulse: { state: 'sent', updated_at: 't3' } })
-  assert.deepEqual(s, { done: true, polls: 3, errors: 0, note: null })
-  // ... or failed
-  assert.equal(sendWaitStep(w, { fieldpulse: { state: 'attention', updated_at: 't3' } }).note,
+  s = fillWaitStep({ ...w, polls: s.polls }, { fill: { state: 'preview', busy: false, updated_at: 't3' } })
+  assert.deepEqual(s, { done: true, polls: 2, errors: 0, note: null })
+  // a changed record that is still busy (pending re-check) keeps waiting
+  assert.equal(fillWaitStep(w, { fill: { state: 'working', busy: true, updated_at: 't3' } }).done, false)
+  assert.equal(fillWaitStep(w, { fill: { state: 'attention', updated_at: 't3' } }).note,
     'Finished with a problem (see above).')
-  // unchanged record: bounded; an automatic wait ends quietly, a manual one says so
-  const stuck = { fieldpulse: { state: 'not_sent', updated_at: null } }
-  assert.deepEqual(sendWaitStep({ ...w, polls: SEND_WAIT_MAX_POLLS - 1 }, stuck), { done: true, polls: SEND_WAIT_MAX_POLLS, errors: 0, note: null })
-  const m = manualSendWait({ fieldpulse: { updated_at: 't0' } })
+  const stuck = { fill: { state: 'not_filled', updated_at: null } }
+  assert.deepEqual(fillWaitStep({ ...w, polls: FILL_WAIT_MAX_POLLS - 1 }, stuck), { done: true, polls: FILL_WAIT_MAX_POLLS, errors: 0, note: null })
+  const m = fillWait({ fill: { updated_at: 't0' } })
   assert.deepEqual(m, { since: 't0', polls: 0, errors: 0, auto: false, key: 'undefined|t0' })
-  assert.match(sendWaitStep({ ...m, polls: SEND_WAIT_MAX_POLLS - 1 }, { fieldpulse: { updated_at: 't0' } }).note, /Still waiting/)
-  // relink of a dry-run cart: the link wait starts from the current record and ends on the new one
-  const relink = manualSendWait({ fieldpulse: { state: 'dry_run', updated_at: 't5' } }, true)
-  assert.equal(sendWaitStep(relink, { fieldpulse: { state: 'dry_run', updated_at: 't5' } }).done, false)
-  assert.equal(sendWaitStep(relink, { fieldpulse: { state: 'dry_run', updated_at: 't6' } }).done, true)
+  assert.match(fillWaitStep({ ...m, polls: FILL_WAIT_MAX_POLLS - 1 }, { fill: { updated_at: 't0' } }).note, /Still waiting/)
+  // Apply on a preview: waits until the record changes (applied / attention)
+  const apply = fillWait({ fill: { state: 'preview', updated_at: 't5' } })
+  assert.equal(fillWaitStep(apply, { fill: { state: 'preview', updated_at: 't5', busy: true } }).done, false)
+  assert.equal(fillWaitStep(apply, { fill: { state: 'applied', updated_at: 't6' } }).done, true)
 })
 
-test('F-112: one polling budget per record (waitKey shared by link/manual/auto waits)', () => {
-  const linked = { status: 'linked', fieldpulse: { state: 'not_sent', updated_at: null } }
-  const link = manualSendWait(linked, true)
+test('F-112: one polling budget per record (waitKey shared by link/button/auto waits)', () => {
+  const linked = { status: 'linked', fill: { state: 'not_filled', updated_at: null } }
+  const link = fillWait(linked, true)
   assert.equal(link.key, waitKey(linked))
-  // after the link wait ends on the unchanged record, no automatic wait restarts for it
-  assert.equal(autoSendWait(linked, link.key), null)
-  // a different record does get its own (bounded) wait
-  const queued = { status: 'linked', fieldpulse: { state: 'queued', updated_at: 't1' } }
-  assert.notEqual(autoSendWait(queued, link.key), null)
-  assert.equal(autoSendWait(queued, waitKey(queued)), null)
-})
-
-test('F-112 R4: every key a wait saw stays consumed (a late older response cannot rearm)', () => {
-  const queued = { status: 'linked', fieldpulse: { state: 'queued', updated_at: 'q' } }
-  const sending = { status: 'sent', fieldpulse: { state: 'sending', updated_at: 's' } }
-  const seen = new Set()
-  const w = autoSendWait(queued, seen)
-  seen.add(w.key)                       // the screen records the start key ...
-  seen.add(waitKey(sending))            // ... and every key a reload during the wait saw
-  assert.equal(autoSendWait(sending, seen), null)
-  assert.equal(autoSendWait(queued, seen), null)   // the old queued record comes back late
-  assert.notEqual(autoSendWait({ status: 'sent', fieldpulse: { state: 'sending', updated_at: 's2' } }, seen), null)
+  assert.equal(autoFillWait(linked, link.key), null)
+  const working = { status: 'linked', fill: { state: 'working', busy: true, updated_at: 't1' } }
+  assert.notEqual(autoFillWait(working, link.key), null)
+  assert.equal(autoFillWait(working, waitKey(working)), null)
+  const seen = new Set([waitKey(working), waitKey(linked)])
+  assert.equal(autoFillWait(working, seen), null)          // a late older response cannot rearm
+  assert.notEqual(autoFillWait({ status: 'linked', fill: { state: 'working', busy: true, updated_at: 't2' } }, seen), null)
 })
 
 test('F-113: a failed reload keeps the wait going, bounded, then stops with a visible note', () => {
-  const m = manualSendWait({ fieldpulse: { state: 'not_sent', updated_at: null } })
+  const m = fillWait({ fill: { state: 'preview', updated_at: 't0' } })
   const err = new Error('HTTP 503')
-  let s = sendWaitStep(m, null, err)
+  let s = fillWaitStep(m, null, err)
   assert.deepEqual(s, { done: false, polls: 1, errors: 1, note: null })
-  // transient error -> success: errors reset, wait continues / finishes normally
-  s = sendWaitStep({ ...m, polls: s.polls, errors: s.errors }, { fieldpulse: { state: 'queued', updated_at: 't1' } })
+  s = fillWaitStep({ ...m, polls: s.polls, errors: s.errors }, { fill: { state: 'working', busy: true, updated_at: 't0' } })
   assert.deepEqual(s, { done: false, polls: 2, errors: 0, note: null })
-  s = sendWaitStep({ ...m, polls: s.polls, errors: s.errors }, { fieldpulse: { state: 'sent', updated_at: 't2' } })
-  assert.equal(s.done, true)
-  // persistent error -> stops after SEND_WAIT_MAX_ERRORS in a row, with the reason
   let w = { ...m }
-  for (let i = 1; i <= SEND_WAIT_MAX_ERRORS; i++) {
-    s = sendWaitStep(w, null, err)
+  for (let i = 1; i <= FILL_WAIT_MAX_ERRORS; i++) {
+    s = fillWaitStep(w, null, err)
     w = { ...w, polls: s.polls, errors: s.errors }
-    assert.equal(s.done, i === SEND_WAIT_MAX_ERRORS)
+    assert.equal(s.done, i === FILL_WAIT_MAX_ERRORS)
   }
-  assert.match(s.note, /Couldn't check the send status \(HTTP 503\)\. Press Refresh/)
-  // automatic waits show it too; the poll cap also bounds errors
-  const a = autoSendWait({ status: 'linked', fieldpulse: null }, null)
-  assert.match(sendWaitStep({ ...a, errors: SEND_WAIT_MAX_ERRORS - 1 }, null, err).note, /Couldn't check/)
-  assert.equal(sendWaitStep({ ...a, polls: SEND_WAIT_MAX_POLLS - 1 }, null, err).done, true)
+  assert.match(s.note, /Couldn't check the estimate status \(HTTP 503\)\. Press Refresh/)
+  const a = autoFillWait({ status: 'linked', fill: null }, null)
+  assert.match(fillWaitStep({ ...a, errors: FILL_WAIT_MAX_ERRORS - 1 }, null, err).note, /Couldn't check/)
+  assert.equal(fillWaitStep({ ...a, polls: FILL_WAIT_MAX_POLLS - 1 }, null, err).done, true)
+})
+
+test('F-134: fixByHandText names the earlier estimate and promises only no automatic Undo', () => {
+  const t = fixByHandText({ estimate_id: 901, estimate: { id: 901, title: 'Bath remodel' } })
+  assert.ok(t.includes('Bath remodel'))
+  assert.ok(t.includes("can't undo its earlier change"))
+  assert.ok(!/won.t change it again/.test(t))
+  assert.ok(fixByHandText({ estimate_id: 901 }).includes('Estimate 901'))
+  assert.ok(fixByHandText(null).includes('the estimate'))
 })

@@ -200,13 +200,15 @@ class SchemaObjectsTests(unittest.TestCase):
             "vendor_documents", "idx_vendor_documents_created_at",
             "idx_vendor_documents_customer", "vendor_material_lists",
             "cart_addresses", "ferguson_carts", "idx_ferguson_carts_user",     # E2
-            "cart_fieldpulse_slots"]))                                         # E4
+            "cart_fieldpulse_slots",                                           # E4
+            "estimate_snapshots", "fill_leases"]))                             # E6
         self.assertEqual(sorted(columns), [("cart_fieldpulse_slots", "writer_cart_id"),  # R4
                                            ("cart_fieldpulse_slots", "writer_received_at"),
                                            ("consultation_jobs", "customer"),
                                            ("consultation_jobs", "transcript"),
                                            ("ferguson_carts", "customer"),          # E3
                                            ("ferguson_carts", "customer_match"),
+                                           ("ferguson_carts", "estimate_fill"),     # E6
                                            ("ferguson_carts", "fieldpulse"),        # E4
                                            ("ferguson_carts", "fieldpulse_history"),
                                            ("ferguson_carts", "superseded_by"),

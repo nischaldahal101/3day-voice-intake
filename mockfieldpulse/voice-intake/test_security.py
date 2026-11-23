@@ -72,6 +72,11 @@ CART_ROUTES = [
     ("post", "/carts/cart_1/match", "request_match"),
     ("post", "/carts/cart_1/send", "request_send"),
     ("post", "/carts/cart_1/customer", "link_customer"),
+    # E6: fill the customer's existing estimate (owner-scoped, not admin-only).
+    ("post", "/carts/cart_1/fill", "request_fill"),
+    ("post", "/carts/cart_1/fill/estimate", "request_fill"),
+    ("post", "/carts/cart_1/fill/apply", "request_fill"),
+    ("post", "/carts/cart_1/fill/undo", "request_fill"),
 ]
 
 

@@ -1,7 +1,8 @@
-"""Ferguson carts (stage E2 + E3 + E4): per-user inbound cart addresses, the inbound email
+"""Ferguson carts (stage E2 + E3 + E6): per-user inbound cart addresses, the inbound email
 webhook, each user's own cart records, (E3) linking a cart to a FieldPulse customer and
-(E4) queueing its send. NO FieldPulse WRITE of any kind here: E4 sending runs in the worker
-(fieldpulse_sync.sync_cart); this module only queues it and shows its record. The only FieldPulse
+(E6) queueing the fill of the customer's EXISTING estimate (plan / choose estimate / apply /
+undo). NO FieldPulse I/O for E6 here: it runs in the worker
+(fieldpulse_sync.fill_cart_estimate); this module only queues it and shows its record. The only FieldPulse
 call is the READ-ONLY customer list through customer_source.list_customers()
 (FIELDPULSE_READ_*, GET only): in the worker for the auto-match, and in the manual
 link request to check the picked customer exists (same bounded read as /app/customers).
@@ -17,7 +18,8 @@ orchestrator.py stay one-liners:
     delete_cart(user_id, cart_id)                        DELETE /carts/<id>
     request_match(user_id, cart_id)                      POST /carts/<id>/match (E3, -> 202)
     link_customer(user_id, cart_id, body)                POST /carts/<id>/customer (E3)
-    request_send(user_id, cart_id)                       POST /carts/<id>/send (E4, -> 202)
+    request_fill(user_id, cart_id, action, body)         POST /carts/<id>/fill[/estimate|/apply|/undo]
+                                                         (E6, -> 202; /send is an alias of /fill)
     match_cart(user_id, cart_id)                         the worker's auto-match (E3)
 
 Customer match (E3): exactly ONE customer whose display name equals the cart's
@@ -509,6 +511,8 @@ def list_carts(user_id, offset=0, limit=DEFAULT_PAGE):
         "customer_name": r.get("customer_name"), "match_state": r.get("match_state"),
         "fieldpulse_state": fp_state(r.get("fieldpulse_status"), r.get("fieldpulse_at"),
                                      r.get("superseded_by")),
+        "fill_state": fill_pill(r.get("fill_state"), r.get("fill_at"), r.get("fill_pending_at"),
+                                bool(r.get("fill_applied"))),
         "superseded_by": r.get("superseded_by"),
     } for r in page["items"]]
     return 200, scrub({"items": items, "total": page["total"], "offset": offset,
@@ -551,6 +555,7 @@ def _detail(cart):
         "relink_note": SENT_NO_RELINK if status == "sent" else None,
         "superseded_by": cart.get("superseded_by"),
         "fieldpulse": _fp_view(cart),
+        "fill": _fill_view(cart),
         "cart": {"pricing_expires": p.get("pricing_expires"), "subtotal": p.get("subtotal"),
                  # item_types: None until the worker decided the types (right before the
                  # first send); then {source: ai|unavailable, at} and each item_type is a
@@ -580,7 +585,20 @@ def delete_cart(user_id, cart_id):
         return 401, {"error": "Not signed in."}
     if not isinstance(cart_id, str) or not _CART_ID_RE.match(cart_id):
         return _not_found()
-    cart = jobs.delete_ferguson_cart(user_id, cart_id)
+    # F-132: never while a fill action is queued/running or a write is unconfirmed (its
+    # recovery record lives on the cart). The view check gives the plain answer; the
+    # delete itself re-checks the job lease + unconfirmed write in the same statement.
+    own = _own_cart(user_id, cart_id)
+    if own is None:
+        return _not_found()
+    blocked = _fill_view(own)["delete_blocked"]
+    if blocked:
+        return 409, {"error": blocked}
+    from fieldpulse_sync import FILL_UNRESOLVED
+    try:
+        cart = jobs.delete_ferguson_cart(user_id, cart_id, unresolved=FILL_UNRESOLVED)
+    except jobs.CartFillBusy:
+        return 409, {"error": FILL_DELETE_BUSY}
     if cart is None:
         return _not_found()
     file_status = _remove_raw(cart_id, cart["raw_key"]) if cart.get("raw_key") else "none"
@@ -692,7 +710,7 @@ def match_cart(user_id, cart_id):
     outcome = "linked" if found else ("search_failed" if state == "error" else "needs_customer")
     logger.info("[%s] cart match: %s", cart_id, outcome)
     if found:
-        _queue_send(user_id, cart_id, manual=False)    # E4: the worker sends (mode-gated)
+        _queue_fill(user_id, cart_id, "plan")          # E6: read-only preview in the worker
     return outcome
 
 
@@ -705,7 +723,8 @@ def _url_slug(url):
 
 
 def ensure_item_types(user_id, cart_id):
-    """The worker's product-type step (E4 layout), run right before every cart send.
+    """The worker's product-type step, run right before every estimate fill job (E6: the type
+    picks the estimate line a product fills; it was E4's "<Type> - <Room>" title).
 
     ONCE per cart: one Claude call (extractor.classify_product_types) with ONLY each line's
     brand, model, finish and product-URL slug (never the project, customer or email text),
@@ -714,19 +733,19 @@ def ensure_item_types(user_id, cart_id):
     conditional write (only while no result is stored), so every later send / PUT reuses
     exactly the same titles. AI failure / no API key / timeout -> every type null,
     source 'unavailable' (titles fall back to the model; the send still goes ahead).
-    Only for a cart that could be sent (linked or sent, readable, not replaced).
+    Only for a cart that could fill an estimate (linked or sent, readable, has items).
     Returns 'stored' | 'exists' | 'skipped'. NEVER raises except DB errors / RQ's deadline."""
     import ferguson_cart
-    from fieldpulse_sync import cart_send_problem
+    from fieldpulse_sync import cart_fill_problem
     cart = jobs.get_ferguson_cart(user_id, cart_id)
-    if cart is None or cart.get("status") not in ("linked", "sent") or cart.get("superseded_by"):
+    if cart is None or cart.get("status") not in ("linked", "sent"):
         return "skipped"
     parsed = cart.get("parsed") if isinstance(cart.get("parsed"), dict) else None
     if parsed is None:
         return "skipped"
     if isinstance(parsed.get("item_types"), dict):
         return "exists"
-    if cart_send_problem(cart):
+    if cart_fill_problem(cart):
         return "skipped"
     items = [it if isinstance(it, dict) else {} for it in parsed.get("items") or []]
     lines = [{"brand": it.get("brand"), "model": it.get("model"), "finish": it.get("finish"),
@@ -814,16 +833,16 @@ def link_customer(user_id, cart_id, body):
         return 409, {"error": SENT_NO_RELINK if now.get("status") == "sent"
                      else "This cart can't be relinked any more."}
     logger.info("[%s] cart linked by hand", cart_id)
-    _queue_send(user_id, cart_id, manual=False)        # E4: the worker sends (mode-gated)
+    _queue_fill(user_id, cart_id, "plan")              # E6: read-only preview in the worker
     return 200, _detail(saved)
 
 
-# --- send to FieldPulse (stage E4; the worker does the sending, never a request) --------
+# --- E4 records (history only since E6) ----------------------------------------------------
 #
-# fieldpulse_sync.sync_cart writes ONE draft estimate + ONE material list per (user,
-# customer, project) through the write-mode gate (FIELDPULSE_CART_WRITE_MODE, else FIELDPULSE_WRITE_MODE). Here: queue it (after a link,
-# and on Send/Retry) and show its record. A 'sent' cart (a request went out) can't be
-# relinked: the estimate and list would stay on the first customer.
+# E4 (2026-11-12..22) sent a linked cart as ONE new draft estimate + ONE material list. Mike
+# rejected it; E6 below replaced it. An E4 cart that really sent ('sent') still can't be
+# relinked (its draft estimate / list stay on the first customer), and its last record stays
+# readable (`fieldpulse` in the detail, list pill fieldpulse_state). Nothing sends it again.
 
 SENT_NO_RELINK = ("This cart was already sent to FieldPulse, so its customer can't be "
                   "changed: the draft estimate and material list would stay on the first "
@@ -848,11 +867,8 @@ def _age_s(iso):
 
 
 def fp_state(raw, at=None, superseded_by=None):
-    """The app's FieldPulse state for a cart: not_sent | queued | sending | dry_run | held |
-    sent | attention | refused | superseded. A 'sending' older than 5 min = the worker
-    died mid-send -> attention. `superseded_by` = the LIVE value (jobs._LIVE_SUPERSEDED):
-    a stored 'superseded' record whose replacement left the slot (relinked, unlinked,
-    deleted) reads as not_sent again, so the cart can be sent (F-109)."""
+    """The E4 record's state: not_sent | queued | sending | dry_run | held | sent | attention |
+    refused | superseded (history only since E6)."""
     if superseded_by:
         return "superseded"
     if raw == "sending":
@@ -865,65 +881,189 @@ def fp_state(raw, at=None, superseded_by=None):
     return "not_sent"
 
 
-# R4 (F-115): what a replaced cart's page says. Final = the newer cart really wrote to
-# FieldPulse (replaced for good, even after that cart is deleted/relinked; jobs._LIVE_SUPERSEDED).
-REPLACED_FINAL_NOTE = ("A newer cart for this project already updated the draft estimate and "
-                       "material list in FieldPulse, so nothing more is sent for this cart. "
-                       "To change the estimate, forward the cart from Ferguson again.")
-REPLACED_LIVE_NOTE = ("A newer cart for this project takes over its draft estimate and "
-                      "material list. Send the newer cart instead.")
-
-
-def _replacement_exists(cart):
-    sb = cart.get("superseded_by")
-    if not sb:
-        return False
-    if not cart.get("superseded_final"):
-        return True                     # the live value already means it exists
-    return jobs.get_ferguson_cart(cart.get("clerk_user_id"), sb) is not None
-
-
 def _fp_view(cart):
-    rec = cart.get("fieldpulse") if isinstance(cart.get("fieldpulse"), dict) else {}
+    """The cart's old E4 send record, read-only (None when it never had one)."""
+    rec = cart.get("fieldpulse") if isinstance(cart.get("fieldpulse"), dict) else None
+    if not rec:
+        return None
     state = fp_state(rec.get("status"), rec.get("at"), cart.get("superseded_by"))
-    stale = rec.get("status") == "superseded" and not cart.get("superseded_by")
     steps = rec.get("steps") if isinstance(rec.get("steps"), dict) else {}
-    problem = None
-    if cart.get("status") in ("linked", "sent"):
-        from fieldpulse_sync import cart_send_problem
-        problem = cart_send_problem(cart)
     return {
         "state": state, "label": FP_LABELS[state], "raw_status": rec.get("status"),
-        # A 'superseded' record whose replacement left the slot: its text no longer applies.
-        "message": None if stale else rec.get("message"),
-        "error": None if stale else rec.get("error"), "mode": rec.get("mode"),
+        "message": rec.get("message"), "error": rec.get("error"), "mode": rec.get("mode"),
         "updated_at": rec.get("at"), "estimate_id": rec.get("estimate_id"),
-        "list_id": rec.get("list_id"), "replaces": rec.get("replaces"),
-        # Link to the replacement only while it exists (a final one may have been deleted).
-        "replaced_by": cart.get("superseded_by") if _replacement_exists(cart) else None,
-        "replaced_note": ((REPLACED_FINAL_NOTE if cart.get("superseded_final")
-                           else REPLACED_LIVE_NOTE) if state == "superseded" else None),
+        "list_id": rec.get("list_id"),
         "steps": {k: v for k, v in steps.items() if isinstance(v, dict)},
         "history": cart.get("fieldpulse_history") or [],
-        "problem": problem,
-        "can_send": (cart.get("status") in ("linked", "sent") and not problem
-                     and not cart.get("superseded_by") and state not in ("sending", "sent")),
     }
 
 
-def _queue_send(user_id, cart_id, manual):
-    """Best effort: a queue failure is logged; the user's Send button recovers."""
+# --- fill the customer's existing estimate (stage E6; the worker does all FieldPulse I/O) ---
+#
+# fieldpulse_sync.fill_cart_estimate: plan (read-only preview) after every link and on "Check
+# again"; the user picks an estimate when the rule can't; Apply changes ONLY the planned lines'
+# description + unit_cost ("my price") through the cart write-mode gate; Undo puts the saved
+# copy back. Here: validate the request against the stored record, mark it pending, queue it.
+
+FILL_ROUTES = {"plan": "plan", "estimate": "plan", "apply": "apply", "undo": "undo"}
+FILL_PILLS = {"not_filled": "Not filled", "working": "Checking…", "preview": "Preview ready",
+              "applied": "Applied", "attention": "Needs attention"}
+_FILL_STALE_S = 300
+_FILL_PREVIEW = ("preview", "dry_run")
+_FILL_ATTENTION = ("needs_estimate", "no_estimate", "attention", "refused", "needs_config",
+                   "failed")
+FILL_BUSY_NOTE = "Another action for this cart is still running. Wait a moment and try again."
+FILL_DELETE_BUSY = ("Can't delete this cart while it is changing your estimate. Wait a minute, "
+                    "then try again.")
+FILL_DELETE_UNRESOLVED = ("Can't delete this cart yet: a change it sent to FieldPulse isn't "
+                          "confirmed. Press Check again first (this cart keeps the saved copy).")
+FILL_REVIEW_NOTE = "This page is out of date. Review the estimate again (Refresh), then press the button again."
+
+
+def _body_str(body, key):
+    v = body.get(key) if isinstance(body, dict) else None
+    return v if isinstance(v, str) and 0 < len(v) <= 64 else None
+
+
+def _body_int(body, key):
+    v = body.get(key) if isinstance(body, dict) else None
+    if isinstance(v, str) and v.strip().isdigit() and len(v.strip()) <= 18:
+        v = int(v.strip())
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
+
+
+def _fresh(iso):
+    age = _age_s(iso)
+    return age is not None and age <= _FILL_STALE_S
+
+
+def fill_pill(state, at=None, pending_at=None, applied=False):
+    """The app's E6 state for a cart: not_filled | working | preview | applied | attention.
+    `applied` = True ONLY for a write a real post-write check confirmed (applied.status
+    "applied", F-126); an unconfirmed one is never shown as Applied."""
+    if pending_at and _fresh(pending_at):
+        return "working"
+    if state == "applying":
+        return "working" if _fresh(at) else "attention"
+    if state in _FILL_PREVIEW:
+        # A re-check after Apply (the change is still in FieldPulse, Undo still offered).
+        return "applied" if applied and state == "preview" else "preview"
+    if state == "applied":
+        return "applied"
+    if state in _FILL_ATTENTION:
+        return "attention"
+    return "not_filled"
+
+
+def _fill_view(cart):
+    rec = cart.get("estimate_fill") if isinstance(cart.get("estimate_fill"), dict) else {}
+    pending = rec.get("pending") if isinstance(rec.get("pending"), dict) else None
+    busy = bool(pending and _fresh(pending.get("at")))
+    state = rec.get("state")
+    applied = rec.get("applied") if isinstance(rec.get("applied"), dict) else None
+    from fieldpulse_sync import FILL_UNRESOLVED
+    unresolved = bool(applied and applied.get("status") in FILL_UNRESOLVED)
+    pill = fill_pill(state, rec.get("at"), pending.get("at") if pending else None,
+                     bool(applied and applied.get("status") == "applied"))
+    if unresolved and pill in ("preview", "applied"):
+        pill = "attention"          # an unconfirmed write is never hidden by a preview
+    plan = rec.get("plan") if isinstance(rec.get("plan"), dict) else None
+    linked = cart.get("status") in ("linked", "sent")
+    from fieldpulse_sync import cart_fill_problem
+    problem = cart_fill_problem(cart) if linked else None
+    working = busy or pill == "working"
+    can_apply = bool(linked and not problem and not working and plan and state in
+                     ("preview", "dry_run", "refused", "failed") and rec.get("preview_id")
+                     and isinstance(rec.get("estimate"), dict) and not unresolved
+                     and (plan.get("change_count") or plan.get("ambiguous")))
+    # R3 (F-127/F-128): after_updated_at exists only after a read-back in the same job as the
+    # app's own write; the worker also re-checks the estimate still has exactly that.
+    can_undo = bool(linked and not working and applied and applied.get("snapshot_id")
+                    and applied.get("after_updated_at"))
+    # No Undo possible for a write that isn't confirmed (or was edited since): Mike fixes it by
+    # hand, with the lines' values from before the change shown.
+    fix_by_hand = bool(applied and not can_undo and not working
+                       and (unresolved or applied.get("edited_since")))
+    return {
+        "state": pill, "label": FILL_PILLS[pill], "raw_state": state,
+        "message": rec.get("message"), "error": rec.get("error"), "mode": rec.get("mode"),
+        "updated_at": rec.get("at"), "busy": working,
+        "pending": pending.get("action") if busy else None,
+        "estimate": rec.get("estimate") if isinstance(rec.get("estimate"), dict) else None,
+        "candidates": ([c for c in rec.get("candidates") or [] if isinstance(c, dict)]
+                       if state == "needs_estimate" else []),
+        "plan": plan,
+        "preview_id": rec.get("preview_id"),
+        # The estimate a write was made on (Undo's target: NOT `estimate` after a relink, F-123).
+        "applied": ({k: applied.get(k) for k in ("estimate_id", "at", "status", "checked",
+                                                  "as_planned", "side_changes", "snapshot_id",
+                                                  "mode", "estimate", "customer_id",
+                                                  "customer_name", "saved_lines")}
+                    if applied else None),
+        "verified": bool(applied and applied.get("status") == "applied"),
+        "problem": problem,
+        "can_check": bool(linked and not problem and not working),
+        "can_choose": bool(linked and not working and state == "needs_estimate"),
+        "can_apply": can_apply,
+        "can_undo": can_undo,
+        "fix_by_hand": fix_by_hand,
+        # F-132: why Delete is refused right now (None = allowed).
+        "delete_blocked": (FILL_DELETE_BUSY if working
+                           else FILL_DELETE_UNRESOLVED if unresolved else None),
+        "last": rec.get("last") if isinstance(rec.get("last"), dict) else None,
+        "history": [h for h in rec.get("history") or [] if isinstance(h, dict)],
+    }
+
+
+def _queue_fill(user_id, cart_id, action, choices=None, expect=None):
+    """Mark the request pending and queue the worker job. Best effort: a queue failure is
+    logged and the pending mark cleared (the user's buttons recover)."""
+    from datetime import datetime, timezone
+    jobs.set_cart_fill_pending(user_id, cart_id,
+                               {"action": action, "at": datetime.now(timezone.utc).isoformat()})
     try:
-        queue_setup.enqueue_cart_send(user_id, cart_id, manual)
+        queue_setup.enqueue_cart_fill(user_id, cart_id, action, choices, expect)
         return True
     except Exception as exc:  # noqa: BLE001 - Redis down etc.
-        logger.error("[%s] could not queue the cart send (%s)", cart_id, type(exc).__name__)
-        report(exc, "Could not queue cart send", job_id=cart_id)
+        logger.error("[%s] could not queue the estimate %s (%s)", cart_id, action,
+                     type(exc).__name__)
+        report(exc, "Could not queue cart estimate fill", job_id=cart_id)
+        jobs.set_cart_fill_pending(user_id, cart_id, None)
         return False
 
 
-def request_send(user_id, cart_id):
-    """POST /carts/<id>/send: queue a manual Send/Retry (202). No FieldPulse I/O here."""
+def _choices(body, plan):
+    """{ref: key | "skip"} from the request, checked against the stored plan's ambiguous
+    products -> (choices, error)."""
+    raw = body.get("choices") if isinstance(body, dict) else None
+    if raw is None:
+        return {}, None
+    if not isinstance(raw, dict) or len(raw) > 200:
+        return None, "'choices' must map each product to a line or \"skip\"."
+    options = {a["product"]["ref"]: {c.get("key") for c in a.get("candidates") or []
+                                     if isinstance(c, dict)}
+               for a in (plan or {}).get("ambiguous") or []
+               if isinstance(a, dict) and isinstance(a.get("product"), dict)}
+    taken = {m.get("key") for m in (plan or {}).get("matched") or [] if isinstance(m, dict)}
+    out = {}
+    for ref, pick in raw.items():
+        if not isinstance(ref, str) or ref not in options:
+            return None, "A line was picked for a product that doesn't need one. Check again."
+        if pick in (None, ""):
+            continue
+        if pick != "skip" and (not isinstance(pick, str) or pick not in options[ref]):
+            return None, "A picked line isn't one of the choices. Check again."
+        if pick != "skip" and pick in taken:
+            return None, "Two products can't fill the same line. Pick a different line or Skip."
+        if pick != "skip":
+            taken.add(pick)
+        out[ref] = pick
+    return out, None
+
+
+def request_fill(user_id, cart_id, action, body=None):
+    """POST /carts/<id>/fill (plan = "Check again"), /fill/estimate {estimate_id},
+    /fill/apply {choices}, /fill/undo -> 202 queued. No FieldPulse I/O here."""
     if not user_id:
         return 401, {"error": "Not signed in."}
     cart = _own_cart(user_id, cart_id)
@@ -931,14 +1071,54 @@ def request_send(user_id, cart_id):
         return _not_found()
     if cart.get("status") not in ("linked", "sent"):
         return 409, {"error": "Link this cart to a FieldPulse customer first."}
-    if cart.get("superseded_by"):
-        return 409, {"error": "This cart was replaced by a newer cart for the same project. "
-                              + (REPLACED_FINAL_NOTE if cart.get("superseded_final")
-                                 else "Send the newer cart instead.")}
-    from fieldpulse_sync import cart_send_problem
-    problem = cart_send_problem(cart)
+    from fieldpulse_sync import cart_fill_problem
+    problem = cart_fill_problem(cart)
     if problem:
         return 409, {"error": problem}
-    if not _queue_send(user_id, cart_id, manual=True):
-        return 503, {"error": "Couldn't queue the send right now. Try again shortly."}
-    return 202, {"status": "queued", "id": cart_id}
+    view = _fill_view(cart)
+    if view["busy"]:
+        return 409, {"error": FILL_BUSY_NOTE}
+    rec = cart.get("estimate_fill") if isinstance(cart.get("estimate_fill"), dict) else {}
+    job, choices, expect = FILL_ROUTES.get(action), None, None
+    if job is None:
+        return _not_found()
+    if action == "estimate":
+        raw = body.get("estimate_id") if isinstance(body, dict) else None
+        ids = {c.get("id") for c in view["candidates"]}
+        if isinstance(raw, str) and raw.strip().isdigit():
+            raw = int(raw.strip())
+        if not view["can_choose"] or isinstance(raw, bool) or not isinstance(raw, int) \
+                or raw not in ids:
+            return 400, {"error": "Pick one of this customer's estimates."}
+        jobs.set_cart_fill_pending(user_id, cart_id, rec.get("pending"), chosen_estimate_id=raw)
+    elif action == "apply":
+        if not view["can_apply"]:
+            return 409, {"error": "Nothing to apply. Press Check again first."}
+        # F-124: the Apply is bound to the preview + estimate on the user's screen; the
+        # worker checks the same pair again under its leases before any write.
+        expect = {"preview_id": _body_str(body, "preview_id"),
+                  "estimate_id": _body_int(body, "estimate_id")}
+        if expect["preview_id"] != view["preview_id"] or \
+                expect["estimate_id"] != (view["estimate"] or {}).get("id"):
+            return 409, {"error": FILL_REVIEW_NOTE}
+        choices, err = _choices(body, view["plan"])
+        if err:
+            return 400, {"error": err}
+    elif action == "undo":
+        if not view["can_undo"]:
+            return 409, {"error": "Nothing to undo."}
+        expect = {"estimate_id": _body_int(body, "estimate_id"),
+                  "snapshot_id": _body_int(body, "snapshot_id")}
+        applied = view["applied"] or {}
+        if expect["estimate_id"] != applied.get("estimate_id") or \
+                expect["snapshot_id"] != applied.get("snapshot_id"):
+            return 409, {"error": FILL_REVIEW_NOTE}
+    if not _queue_fill(user_id, cart_id, job, choices, expect):
+        return 503, {"error": "Couldn't queue it right now. Try again shortly."}
+    return 202, {"status": "queued", "id": cart_id, "action": job}
+
+
+def request_send(user_id, cart_id):
+    """POST /carts/<id>/send (E4's Send, retired): an alias of "Check again" (E6 plan). An
+    old app version pressing Send gets a fresh preview, never a write."""
+    return request_fill(user_id, cart_id, "plan")

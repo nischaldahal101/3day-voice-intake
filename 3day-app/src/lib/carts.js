@@ -145,7 +145,8 @@ export function deleteCartPrompt(projectName) {
     'This removes the cart and the email it came from, from this app. It cannot be undone.'
 }
 
-// E4: the cart's FieldPulse state (server carts_panel.fp_state) -> short label.
+// E4 (retired 2026-11-22): an old cart's last "new draft estimate + material list" record,
+// shown read-only in troubleshooting. carts_panel.fp_state -> short label.
 export const FP_STATE_LABEL = {
   not_sent: 'Not sent',
   queued: 'Queued',
@@ -162,97 +163,175 @@ export function fpStateLabel(key) {
   return (typeof key === 'string' && FP_STATE_LABEL[key]) || FP_STATE_LABEL.not_sent
 }
 
-// Button text: "Retry" after a problem, else "Send to FieldPulse".
-export function sendButtonText(state) {
-  return state === 'attention' ? 'Retry' : 'Send to FieldPulse'
+// ---- E6: fill the customer's existing estimate --------------------------------------------
+// The server's `fill` view (carts_panel._fill_view): state = not_filled | working | preview |
+// applied | attention, plus busy, estimate, candidates, plan, applied, can_* flags.
+
+export const FILL_STATE_LABEL = {
+  not_filled: 'Not filled',
+  working: 'Checking…',
+  preview: 'Preview ready',
+  applied: 'Applied',
+  attention: 'Needs attention',
 }
 
-// The detail keeps reloading while a send is queued or running.
-export function fpBusy(fp) {
-  return !!fp && typeof fp === 'object' && (fp.state === 'sending' || fp.state === 'queued')
+export function fillStateLabel(key) {
+  return (typeof key === 'string' && FILL_STATE_LABEL[key]) || FILL_STATE_LABEL.not_filled
 }
 
-export function sendCartPrompt(projectName, customerName) {
-  const p = typeof projectName === 'string' && projectName.trim() ? projectName : 'unknown'
-  const c = typeof customerName === 'string' && customerName.trim() ? customerName : 'the linked customer'
-  return 'Send this cart to FieldPulse?\n\n' +
-    `Project: ${p}\nCustomer: ${c}\n\n` +
-    'It creates (or replaces) ONE draft estimate and ONE material list "Ferguson cart: ' + p +
-    '". After it is sent, the customer can\'t be changed.'
+export function fillOf(d) {
+  return d && typeof d === 'object' && d.fill && typeof d.fill === 'object' ? d.fill : {}
 }
 
-// F-110: every link (automatic match or manual) queues an automatic send, but the server keeps
-// no "queued" record for it. A linked cart with NO FieldPulse record yet = that send is still
-// to come, so the detail waits for it (bounded, like a manual Send).
-export function autoSendExpected(d) {
-  if (!d || typeof d !== 'object' || d.status !== 'linked' || d.superseded_by) return false
-  const fp = d.fieldpulse && typeof d.fieldpulse === 'object' ? d.fieldpulse : null
-  if (!fp) return true
-  return fp.raw_status == null && fp.updated_at == null && !fp.problem
+// The detail keeps reloading while a fill job is queued or running.
+export function fillBusy(f) {
+  return !!f && typeof f === 'object' && (f.busy === true || f.state === 'working')
 }
 
-// The detail waits on the worker (one bounded wait per FieldPulse record) when a send is
-// queued/running or an automatic send is expected.
-export function shouldWaitForSend(d) {
+// Plain words for the plan's flags.
+export const FLAG_TEXT = {
+  quantity_differs: 'The cart quantity differs from the estimate line (quantity not changed)',
+  kept_text: 'Your text on this line was kept; the product was added below it',
+  no_price: 'No price in the cart, so your cost was not changed',
+  already_filled: 'Already filled in',
+}
+
+export function flagTexts(flags) {
+  return (Array.isArray(flags) ? flags : [])
+    .filter((f) => typeof f === 'string')
+    .map((f) => FLAG_TEXT[f] || f)
+}
+
+// "$300.00 → $412.50", "$300.00" (unchanged) or "—".
+export function costChangeText(oldCost, newCost, changes) {
+  const o = cartMoney(oldCost)
+  const n = cartMoney(newCost)
+  return changes && n !== DASH ? `${o} → ${n}` : o
+}
+
+// "Bathroom Estimate Template 2026_02_10 (Accepted, $18,500.00)".
+export function estimateLabel(est) {
+  if (!est || typeof est !== 'object') return DASH
+  const title = typeof est.title === 'string' && est.title.trim() ? est.title.trim() : `Estimate ${est.id ?? ''}`.trim()
+  const bits = [typeof est.status === 'string' ? est.status : null, est.total != null ? cartMoney(String(est.total)) : null]
+    .filter((b) => b && b !== DASH)
+  return bits.length ? `${title} (${bits.join(', ')})` : title
+}
+
+// "Testbrand TB-100 (Master Bath)".
+export function productLabel(p) {
+  if (!p || typeof p !== 'object') return DASH
+  const name = typeof p.name === 'string' && p.name.trim() ? p.name.trim() : DASH
+  const room = typeof p.room === 'string' && p.room.trim() ? ` (${p.room.trim()})` : ''
+  return name + room
+}
+
+// "Cabinet line" key -> "Faucet - Bathroom (Mechanicals / Subcontracts)".
+export function lineLabel(c) {
+  if (!c || typeof c !== 'object') return DASH
+  const t = typeof c.title === 'string' && c.title.trim() ? c.title.trim() : 'Line'
+  const g = typeof c.line_title === 'string' && c.line_title.trim() ? ` (${c.line_title.trim()})` : ''
+  return t + g
+}
+
+export function applyPrompt(est, count) {
+  const n = typeof count === 'number' && count >= 0 ? count : 0
+  return `Change ${n} line(s) on this estimate in FieldPulse?\n\n` +
+    `Estimate: ${estimateLabel(est)}\n\n` +
+    'Only the line text and your cost ("my price") change. The customer price, quantities and ' +
+    'the total stay the same; the app checks the total afterwards and puts the estimate back ' +
+    'if anything else moved. You can Undo it from this page.'
+}
+
+// applied = d.fill.applied: the estimate the change was made on (after a relink that is NOT
+// d.fill.estimate, F-123), plus the customer it was for.
+export function undoPrompt(applied) {
+  const a = applied && typeof applied === 'object' ? applied : {}
+  const est = a.estimate && typeof a.estimate === 'object' ? a.estimate
+    : (a.estimate_id != null ? { id: a.estimate_id } : null)
+  const who = typeof a.customer_name === 'string' && a.customer_name.trim() ? a.customer_name.trim() : null
+  return 'Undo the change on this estimate?\n\n' +
+    `Estimate: ${estimateLabel(est)}\n` + (who ? `Customer: ${who}\n` : '') + '\n' +
+    'It is put back exactly as it was before Apply. If someone edited it since, the app ' +
+    "won't undo it (do it by hand in FieldPulse)."
+}
+
+// F-134: the "Fix it by hand" view (an earlier write that can't be confirmed or was edited
+// since). Names the estimate that write was on and promises only what is true: no automatic
+// Undo for it. A new preview (maybe another estimate) can still be applied.
+export function fixByHandText(applied) {
+  const a = applied && typeof applied === 'object' ? applied : {}
+  const e = a.estimate && typeof a.estimate === 'object' ? a.estimate : {}
+  const id = e.id ?? a.estimate_id
+  const label = typeof e.title === 'string' && e.title.trim() ? e.title.trim()
+    : (id != null ? `Estimate ${id}` : 'the estimate')
+  return `The app can't undo its earlier change to ${label} automatically. ` +
+    'Fix it by hand in FieldPulse if needed. Before the app changed it, these lines were:'
+}
+
+// F-110 (kept for E6): every link (automatic match or manual) queues a preview, but a linked
+// cart with NO fill record yet = that preview is still to come, so the detail waits for it.
+export function autoFillExpected(d) {
+  if (!d || typeof d !== 'object' || d.status !== 'linked') return false
+  const f = d.fill && typeof d.fill === 'object' ? d.fill : null
+  if (!f) return true
+  return f.raw_state == null && f.updated_at == null && !f.problem
+}
+
+// The detail waits on the worker (one bounded wait per fill record) when a fill job is
+// queued/running or a preview is expected.
+export function shouldWaitForFill(d) {
   if (!d || typeof d !== 'object') return false
-  const fp = d.fieldpulse && typeof d.fieldpulse === 'object' ? d.fieldpulse : null
-  return fpBusy(fp) || autoSendExpected(d)
+  return fillBusy(fillOf(d)) || autoFillExpected(d)
 }
 
-export const SEND_WAIT_MAX_POLLS = 40 // ~2 min at 3 s
-
-function fpOf(d) {
-  return d && typeof d === 'object' && d.fieldpulse && typeof d.fieldpulse === 'object' ? d.fieldpulse : {}
-}
+export const FILL_WAIT_MAX_POLLS = 40 // ~2 min at 3 s
 
 // The record a wait watches (state + updated_at). F-112: ONE polling budget per record: the
-// screen remembers the key of every record any wait has seen (start + each reload) and an
-// automatic wait never starts again for a remembered key.
+// screen remembers the key of every record any wait has seen and an automatic wait never
+// starts again for a remembered key.
 export function waitKey(d) {
-  const fp = fpOf(d)
-  return `${fp.state}|${fp.updated_at}`
+  const f = fillOf(d)
+  return `${f.state}|${f.updated_at}`
 }
 
 // A new automatic wait for this detail, or null. `seen` = every record key any wait has seen
-// (a Set; a single key string is accepted too), so the same record is waited on at most once,
-// even when an older response shows it again (always bounded).
-export function autoSendWait(d, seen) {
-  if (!shouldWaitForSend(d)) return null
+// (a Set; a single key string is accepted too).
+export function autoFillWait(d, seen) {
+  if (!shouldWaitForFill(d)) return null
   const key = waitKey(d)
   const known = seen instanceof Set ? seen.has(key) : key === seen
-  return known ? null : { since: fpOf(d).updated_at ?? null, polls: 0, errors: 0, auto: true, key }
+  return known ? null : { since: fillOf(d).updated_at ?? null, polls: 0, errors: 0, auto: true, key }
 }
 
-// A wait after a manual Send or a link (the caller knows a send was just queued).
-export function manualSendWait(d, auto = false) {
-  return { since: fpOf(d).updated_at ?? null, polls: 0, errors: 0, auto, key: waitKey(d) }
+// A wait after a button press or a link (the caller knows a job was just queued).
+export function fillWait(d, auto = false) {
+  return { since: fillOf(d).updated_at ?? null, polls: 0, errors: 0, auto, key: waitKey(d) }
 }
 
 // F-113: a reload that fails still counts as a poll and the wait goes on; after
-// SEND_WAIT_MAX_ERRORS failures IN A ROW it stops with a visible note (manual Send re-enabled).
-export const SEND_WAIT_MAX_ERRORS = 3
+// FILL_WAIT_MAX_ERRORS failures IN A ROW it stops with a visible note.
+export const FILL_WAIT_MAX_ERRORS = 3
 
-// One reload during a wait -> { done, polls, errors, note }. `error` = the failed reload (data
-// is then ignored). Done when the record changed and is no longer busy, after
-// SEND_WAIT_MAX_POLLS reloads (manual waits then say so), or after SEND_WAIT_MAX_ERRORS failed
-// reloads in a row (always says so).
-export function sendWaitStep(wait, data, error = null) {
+// One reload during a wait -> { done, polls, errors, note }. Done when the record changed and
+// is no longer busy, after FILL_WAIT_MAX_POLLS reloads, or after FILL_WAIT_MAX_ERRORS failed
+// reloads in a row.
+export function fillWaitStep(wait, data, error = null) {
   const polls = (wait && wait.polls ? wait.polls : 0) + 1
   if (error) {
     const errors = (wait && wait.errors ? wait.errors : 0) + 1
-    if (errors >= SEND_WAIT_MAX_ERRORS || polls >= SEND_WAIT_MAX_POLLS) {
+    if (errors >= FILL_WAIT_MAX_ERRORS || polls >= FILL_WAIT_MAX_POLLS) {
       const why = (error && error.message) || String(error)
       return { done: true, polls, errors,
-        note: `Couldn't check the send status (${why}). Press Refresh to see the latest.` }
+        note: `Couldn't check the estimate status (${why}). Press Refresh to see the latest.` }
     }
     return { done: false, polls, errors, note: null }
   }
-  const fp = fpOf(data)
-  if ((fp.updated_at ?? null) !== (wait ? wait.since : null) && !fpBusy(fp)) {
-    const problem = fp.state === 'attention' || fp.state === 'refused'
-    return { done: true, polls, errors: 0, note: problem ? 'Finished with a problem (see above).' : null }
+  const f = fillOf(data)
+  if ((f.updated_at ?? null) !== (wait ? wait.since : null) && !fillBusy(f)) {
+    return { done: true, polls, errors: 0, note: f.state === 'attention' ? 'Finished with a problem (see above).' : null }
   }
-  if (polls >= SEND_WAIT_MAX_POLLS) {
+  if (polls >= FILL_WAIT_MAX_POLLS) {
     return { done: true, polls, errors: 0,
       note: wait && wait.auto ? null : 'Still waiting for the worker. Refresh this page in a minute.' }
   }

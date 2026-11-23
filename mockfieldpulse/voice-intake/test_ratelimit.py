@@ -216,6 +216,7 @@ class TestOrchestratorRoutes(RoutesBase):
             ("POST", "/documents/customers/<customer_id>/send"): F,
             ("POST", "/carts/<cart_id>/send"): F, ("POST", "/carts/<cart_id>/match"): F,
             ("POST", "/carts/<cart_id>/customer"): F,
+            ("POST", "/carts/<cart_id>/fill"): F, ("POST", "/carts/<cart_id>/fill/<action>"): F,
             ("DELETE", "/admin/consultations/<job_id>"): D, ("DELETE", "/documents/<doc_id>"): D,
             ("DELETE", "/carts/<cart_id>"): D,
             ("POST", "/inbound/cart"): ratelimit.INBOUND,

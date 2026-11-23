@@ -100,12 +100,16 @@ def enqueue_cart_match(user_id: str, cart_id: str):
     return rq_job
 
 
-def enqueue_cart_send(user_id: str, cart_id: str, manual: bool = False):
-    """Queue sending one LINKED Ferguson cart to FieldPulse as a draft estimate + a
-    material list (worker.send_cart_to_fieldpulse -> fieldpulse_sync.sync_cart; the
-    FIELDPULSE_CART_WRITE_MODE, else FIELDPULSE_WRITE_MODE, gate decides). Queued after a cart becomes linked and by the
-    manual Send/Retry. 300 s: two targets x (PUT + GET + POST, 20 s each) + DB."""
-    rq_job = consultation_queue.enqueue("worker.send_cart_to_fieldpulse", user_id, cart_id,
-                                        manual, job_timeout=300)
-    logger.info("Enqueued cart send for %s (manual=%s, rq id=%s)", cart_id, manual, rq_job.id)
+def enqueue_cart_fill(user_id: str, cart_id: str, action: str, choices: dict = None,
+                      expect: dict = None):
+    """Queue one step of filling a LINKED Ferguson cart's customer estimate (stage E6;
+    worker.fill_cart_estimate -> fieldpulse_sync.fill_cart_estimate): action "plan"
+    (read-only preview; after a link and on Check again), "apply" (+ the user's line
+    choices; FIELDPULSE_CART_WRITE_MODE, else FIELDPULSE_WRITE_MODE, gate decides) or
+    "undo". `expect` = what the user's screen showed (apply: preview_id + estimate_id;
+    undo: estimate_id + snapshot_id), re-checked by the worker before writing. 420 s: up to 60 s waiting for the cart's other job, the estimate list pages
+    (150 s budget), then GET + PUT + GET + restore PUT + GET (20 s each) + DB."""
+    rq_job = consultation_queue.enqueue("worker.fill_cart_estimate", user_id, cart_id,
+                                        action, choices, expect, job_timeout=420)
+    logger.info("Enqueued cart estimate %s for %s (rq id=%s)", action, cart_id, rq_job.id)
     return rq_job

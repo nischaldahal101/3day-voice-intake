@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { fetchCartAddress, fetchCarts } from '../lib/api.js'
 import { fmtDateTime, str } from '../lib/admin.js'
-import { cartBadge, cartMoney, count, fpStateLabel } from '../lib/carts.js'
+import { cartBadge, cartMoney, count, fillStateLabel } from '../lib/carts.js'
 
 const REFRESH_MS = 10000
 const PAGE = 50
@@ -156,9 +156,9 @@ export default function CartList({ onBack, onOpen }) {
                       {cartBadge(it.status, it.customer_name)}
                     </span>
                     {it.status !== 'needs_customer' && (
-                      <span className={`pill fp-list fp-list-${cssToken(it.fieldpulse_state) || 'not_sent'}`}
-                        title="FieldPulse estimate + material list">
-                        FieldPulse: {fpStateLabel(it.fieldpulse_state)}
+                      <span className={`pill fp-list fp-list-${cssToken(it.fill_state) || 'not_filled'}`}
+                        title="Fill the customer's estimate in FieldPulse">
+                        Estimate: {fillStateLabel(it.fill_state)}
                       </span>
                     )}
                     {it.ok === false && (

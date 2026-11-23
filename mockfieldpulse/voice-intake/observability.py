@@ -98,7 +98,7 @@ _SAFE_VALUES = [re.compile(p) for p in (
     r"set_cart_customer needs a customer id",                 # jobs.set_cart_customer (E3)
     r"mark_cart_sending: unknown target",                     # jobs E4 cart send
     r"finish_cart_slot: unknown slot column",
-    r"estimate body must not carry status_id",               # fieldpulse_sync.sync_cart (E4)
+    r"estimate body must not carry status_id",               # E4 sync_cart (retired; kept harmless)
     r"couldn't get a connection after \d{1,4}\.\d{2} sec",   # psycopg_pool.PoolTimeout (F-82)
 )]
 # Known-safe leading text; whatever follows it is replaced by [redacted].

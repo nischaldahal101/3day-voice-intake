@@ -494,6 +494,30 @@ CREATE TABLE IF NOT EXISTS cart_fieldpulse_slots (
 ALTER TABLE ferguson_carts ADD COLUMN IF NOT EXISTS superseded_final_customer TEXT;
 ALTER TABLE cart_fieldpulse_slots ADD COLUMN IF NOT EXISTS writer_cart_id TEXT;
 ALTER TABLE cart_fieldpulse_slots ADD COLUMN IF NOT EXISTS writer_received_at TIMESTAMPTZ;
+-- Stage E6 (2026-11-22, additive): a cart FILLS the customer's existing estimate (Mike's
+-- template) instead of creating one; cart_fieldpulse_slots stays as E4 history only.
+-- estimate_fill = the cart's fill record {state, message, error, mode, at, pending{action,
+-- at}, estimate, candidates, chosen_estimate_id, plan, fingerprint, applied{...}, last,
+-- history} (fieldpulse_sync.fill_cart_estimate is the only writer besides `pending` /
+-- `chosen_estimate_id`, set by the request that queues a job). estimate_snapshots = the
+-- full GET of an estimate taken right BEFORE every PUT of ours (Undo / restore read it;
+-- kept when the cart is deleted). fill_leases = short leases ("cart:<id>", "est:<id>")
+-- that serialize fill jobs per cart and per estimate.
+ALTER TABLE ferguson_carts ADD COLUMN IF NOT EXISTS estimate_fill JSONB;
+CREATE TABLE IF NOT EXISTS estimate_snapshots (
+    id             BIGSERIAL PRIMARY KEY,
+    clerk_user_id  TEXT NOT NULL,
+    cart_id        TEXT NOT NULL,
+    estimate_id    BIGINT NOT NULL,
+    reason         TEXT NOT NULL,
+    estimate       JSONB NOT NULL,
+    taken_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS fill_leases (
+    lease_key    TEXT PRIMARY KEY,
+    holder       TEXT NOT NULL,
+    lease_until  TIMESTAMPTZ NOT NULL
+);
 """
 
 
@@ -1606,6 +1630,9 @@ def _serialize_cart(row):
         "superseded_by": row.get("superseded_live"),
         # True = replaced for good (the newer cart really wrote; R4 rule above).
         "superseded_final": bool(row.get("superseded_final_live")),
+        # E6: the fill record (None until the first fill job / request).
+        "estimate_fill": (row["estimate_fill"]
+                          if isinstance(row.get("estimate_fill"), dict) else None),
     }
 
 
@@ -1650,7 +1677,8 @@ def create_ferguson_cart(user_id: str, alias: str, sender: str, message_id: str,
 def list_ferguson_carts(user_id: str, offset: int = 0, limit: int = 50) -> dict:
     """One user's carts, newest first, compact: {"items": [{id, received_at,
     project_name, item_count, subtotal (string|None), ok, warning_count, status,
-    customer_name, match_state, fieldpulse_status, fieldpulse_at, superseded_by}],
+    customer_name, match_state, fieldpulse_status, fieldpulse_at, fill_state, fill_at,
+    fill_pending_at, fill_applied, superseded_by}],
     "total"}. JSON paths are guarded so an odd `parsed` can't break the list."""
     offset = max(0, int(offset))
     limit = max(1, min(int(limit), 100))
@@ -1675,6 +1703,15 @@ def list_ferguson_carts(user_id: str, offset: int = 0, limit: int = 50) -> dict:
                         THEN left(fieldpulse->>'status', 20) END AS fieldpulse_status,
                    CASE WHEN jsonb_typeof(fieldpulse) = 'object'
                         THEN left(fieldpulse->>'at', 40) END AS fieldpulse_at,
+                   CASE WHEN jsonb_typeof(estimate_fill) = 'object'
+                        THEN left(estimate_fill->>'state', 30) END AS fill_state,
+                   CASE WHEN jsonb_typeof(estimate_fill) = 'object'
+                        THEN left(estimate_fill->>'at', 40) END AS fill_at,
+                   CASE WHEN jsonb_typeof(estimate_fill->'pending') = 'object'
+                        THEN left(estimate_fill->'pending'->>'at', 40) END AS fill_pending_at,
+                   CASE WHEN jsonb_typeof(estimate_fill->'applied') = 'object'
+                             AND estimate_fill->'applied'->>'status' = 'applied'
+                        THEN true ELSE false END AS fill_applied,
                    left(""" + _LIVE_SUPERSEDED + """, 40) AS superseded_by
               FROM ferguson_carts c
              WHERE clerk_user_id = %s
@@ -1701,15 +1738,39 @@ def get_ferguson_cart(user_id: str, cart_id: str) -> dict | None:
     return _serialize_cart(row)
 
 
-def delete_ferguson_cart(user_id: str, cart_id: str) -> dict | None:
+class CartFillBusy(JobError):
+    """delete_ferguson_cart refused: a fill job holds the cart, or its record has a write
+    to FieldPulse nobody has confirmed yet (F-132)."""
+
+
+def delete_ferguson_cart(user_id: str, cart_id: str, unresolved=()) -> dict | None:
     """Hard-delete one cart of THIS user. Returns the deleted row (the caller removes
-    the raw email from R2), or None when there is no such cart for this user."""
+    the raw email from R2), or None when there is no such cart for this user. In the SAME
+    statement (F-132): refused (CartFillBusy) while a fill job holds the lease "cart:<id>"
+    or the fill record's applied.status is one of `unresolved`, so a write's recovery record
+    can't disappear under it."""
+    busy = False
     with pool.connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM ferguson_carts WHERE id = %s AND clerk_user_id = %s "
-                        "RETURNING *", [cart_id, user_id])
+            cur.execute(
+                """
+                DELETE FROM ferguson_carts c
+                 WHERE c.id = %s AND c.clerk_user_id = %s
+                   AND NOT EXISTS (SELECT 1 FROM fill_leases l
+                                    WHERE l.lease_key = 'cart:' || c.id
+                                      AND l.lease_until > now())
+                   AND NOT COALESCE(jsonb_typeof(c.estimate_fill->'applied') = 'object'
+                                    AND c.estimate_fill->'applied'->>'status' = ANY(%s), false)
+                RETURNING *
+                """, [cart_id, user_id, [str(x) for x in unresolved]])
             row = cur.fetchone()
-        conn.commit()
+            if row is None:
+                cur.execute("SELECT 1 FROM ferguson_carts WHERE id = %s AND clerk_user_id = %s",
+                            [cart_id, user_id])
+                busy = cur.fetchone() is not None
+            conn.commit()
+    if busy:
+        raise CartFillBusy("The cart has a fill in progress or an unconfirmed write.")
     if row is not None:
         logger.info("Deleted Ferguson cart %s", cart_id)
     return _serialize_cart(row)
@@ -1765,7 +1826,8 @@ def set_cart_item_types(user_id: str, cart_id: str, parsed: dict) -> bool:
     return n == 1
 
 
-# --- Ferguson cart -> FieldPulse (stage E4; fieldpulse_sync.sync_cart is the only caller) --
+# --- Ferguson cart -> FieldPulse (stage E4, RETIRED 2026-11-22 by E6: no caller in the live
+# flow any more; the table and these functions stay as history and for test_carts_db) ------
 #
 # cart_fieldpulse_slots: one row per (user, customer, project key) = ONE draft estimate +
 # ONE material list. Same lease pattern as vendor_material_lists: CLAIM (short tx, FOR
@@ -2000,3 +2062,116 @@ def finish_cart_slot(user_id: str, customer_id: str, project_key: str, updates: 
     if not row:
         return False, False, None
     return bool(row["resync"]), bool(row["resync_manual"]), row["resync_cart_id"]
+
+
+# --- Ferguson cart -> fill the EXISTING estimate (stage E6) ------------------------------------
+#
+# fieldpulse_sync.fill_cart_estimate is the only writer of the record (set_cart_fill); the
+# request that queues a job only merges `pending` (+ `chosen_estimate_id`) into it
+# (set_cart_fill_pending). A worker save keeps a `pending` (and the choice) that is NEWER
+# than the job's start, so a click made while a job ran is not lost.
+
+def set_cart_fill(user_id: str, cart_id: str, record: dict, started_at: str) -> bool:
+    """Replace THIS user's cart fill record, keeping a `pending` request (+ its
+    chosen_estimate_id) stored after `started_at` (ISO, same clock format). True if saved."""
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE ferguson_carts
+                   SET estimate_fill = %s::jsonb || CASE
+                       WHEN jsonb_typeof(estimate_fill) = 'object'
+                        AND jsonb_typeof(estimate_fill->'pending') = 'object'
+                        AND (estimate_fill->'pending'->>'at') > %s
+                       THEN jsonb_build_object('pending', estimate_fill->'pending',
+                                               'chosen_estimate_id',
+                                               estimate_fill->'chosen_estimate_id')
+                       ELSE '{}'::jsonb END
+                 WHERE id = %s AND clerk_user_id = %s
+                RETURNING id
+                """,
+                [Jsonb(record), str(started_at or ""), cart_id, user_id],
+            )
+            ok = cur.fetchone() is not None
+        conn.commit()
+    return ok
+
+
+def set_cart_fill_pending(user_id: str, cart_id: str, pending, chosen_estimate_id=_UNSET) -> bool:
+    """Merge `pending` ({action, at} or None) and, when given, chosen_estimate_id into THIS
+    user's cart fill record (created if missing). True if the cart exists."""
+    patch = {"pending": pending}
+    if chosen_estimate_id is not _UNSET:
+        patch["chosen_estimate_id"] = chosen_estimate_id
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE ferguson_carts
+                   SET estimate_fill = (CASE WHEN jsonb_typeof(estimate_fill) = 'object'
+                                             THEN estimate_fill ELSE '{}'::jsonb END) || %s::jsonb
+                 WHERE id = %s AND clerk_user_id = %s
+                RETURNING id
+                """,
+                [Jsonb(patch), cart_id, user_id],
+            )
+            ok = cur.fetchone() is not None
+        conn.commit()
+    return ok
+
+
+def save_estimate_snapshot(user_id: str, cart_id: str, estimate_id: int, estimate: dict,
+                           reason: str) -> int:
+    """Store the full GET of an estimate (taken right before a PUT of ours) -> its id."""
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO estimate_snapshots (clerk_user_id, cart_id, estimate_id, reason, "
+                "estimate) VALUES (%s, %s, %s, %s, %s) RETURNING id",
+                [user_id, cart_id, int(estimate_id), str(reason), Jsonb(estimate)],
+            )
+            new_id = cur.fetchone()["id"]
+        conn.commit()
+    return int(new_id)
+
+
+def get_estimate_snapshot(user_id: str, snapshot_id: int) -> dict | None:
+    """{id, cart_id, estimate_id, reason, estimate, taken_at} of THIS user, or None."""
+    with pool.connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT * FROM estimate_snapshots WHERE id = %s AND clerk_user_id = %s",
+                    [int(snapshot_id), user_id])
+        row = cur.fetchone()
+    if row is None:
+        return None
+    return {"id": int(row["id"]), "cart_id": row["cart_id"], "estimate_id": int(row["estimate_id"]),
+            "reason": row["reason"], "estimate": row["estimate"],
+            "taken_at": _iso(row["taken_at"])}
+
+
+def claim_fill_lease(key: str, holder: str, seconds: int) -> bool:
+    """Take (or renew, same holder) the lease `key` for `seconds`. False while another
+    holder's lease is still running."""
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO fill_leases (lease_key, holder, lease_until)
+                VALUES (%s, %s, now() + make_interval(secs => %s))
+                ON CONFLICT (lease_key) DO UPDATE
+                   SET holder = EXCLUDED.holder, lease_until = EXCLUDED.lease_until
+                 WHERE fill_leases.lease_until < now() OR fill_leases.holder = EXCLUDED.holder
+                RETURNING lease_key
+                """,
+                [key, holder, int(seconds)],
+            )
+            ok = cur.fetchone() is not None
+        conn.commit()
+    return ok
+
+
+def release_fill_lease(key: str, holder: str) -> None:
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM fill_leases WHERE lease_key = %s AND holder = %s",
+                        [key, holder])
+        conn.commit()

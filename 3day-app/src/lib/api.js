@@ -507,6 +507,9 @@ export async function fetchCarts({ offset = 0, limit = 50 } = {}) {
 //   customer: {id, display_name, first_name, last_name, phone, email, company_name, address}|null,
 //   match ('auto'|'manual'|null), match_state ('pending'|'done'|'error'|null), match_reason,
 //   match_at, can_link, can_match,
+//   fill: E6 estimate fill record {state, label, message, error, updated_at, busy, estimate,
+//   candidates, plan, applied, can_check, can_choose, can_apply, can_undo, last, history},
+//   fieldpulse: the old E4 send record (read-only) | null,
 //   cart: { pricing_expires, subtotal, items: [{room, brand, model, finish, quantity,
 //   unit_price, product_url, image_url}] } }
 export async function fetchCart(cartId) {
@@ -548,16 +551,50 @@ export async function retryCartMatch(cartId) {
   return resp.json()
 }
 
-// Stage E4: queue a manual Send / Retry of the cart to FieldPulse (draft estimate + material
-// list). 202 {status: "queued"}; the worker sends (FIELDPULSE_WRITE_MODE decides). 409 = the
-// cart can't be sent (not linked, unreadable, replaced): the server's reason is shown.
-export async function requestCartSend(cartId) {
-  const resp = await fetch(`${API_BASE}/carts/${encodeURIComponent(cartId)}/send`, {
+// Stage E6: fill the linked customer's EXISTING estimate (Mike's template) from the cart.
+// Every call only queues the worker (202 {status: "queued", action}); the cart's `fill`
+// record (fetchCart) shows the result. 409 = not possible now (not linked, unreadable,
+// another action running, nothing to apply/undo): the server's reason is shown.
+async function postCartFill(cartId, suffix, label, body) {
+  const resp = await fetch(`${API_BASE}/carts/${encodeURIComponent(cartId)}/fill${suffix}`, {
     method: 'POST',
-    headers: await authHeaders(),
+    headers: await authHeaders(body ? { 'Content-Type': 'application/json' } : {}),
+    body: body ? JSON.stringify(body) : undefined,
   })
-  await assertOk(resp, 'Send cart')
+  await assertOk(resp, label)
   return resp.json()
+}
+
+// "Check again": a fresh read-only preview of the changes (nothing is written).
+export function requestCartFillCheck(cartId) {
+  return postCartFill(cartId, '', 'Check estimate')
+}
+
+// The user's pick when the customer has several estimates (one of fill.candidates).
+export function chooseCartEstimate(cartId, estimateId) {
+  return postCartFill(cartId, '/estimate', 'Choose estimate', { estimate_id: estimateId })
+}
+
+// Apply the preview ON SCREEN. choices = {product ref: line key | "skip"} for the "Which line?"
+// items; fill = the d.fill the user confirmed: its preview_id + estimate id bind the Apply, so
+// a preview replaced meanwhile (another tab's Check again) is refused (409), never applied (F-124).
+export function applyCartFill(cartId, choices, fill) {
+  const f = fill && typeof fill === 'object' ? fill : {}
+  return postCartFill(cartId, '/apply', 'Apply estimate', {
+    choices: choices || {},
+    preview_id: f.preview_id ?? null,
+    estimate_id: f.estimate && typeof f.estimate === 'object' ? f.estimate.id ?? null : null,
+  })
+}
+
+// Put the estimate back as it was before Apply (refused when it was edited since). Bound to
+// the write on screen (fill.applied: its estimate + saved copy), F-123.
+export function undoCartFill(cartId, fill) {
+  const a = fill && typeof fill === 'object' && fill.applied && typeof fill.applied === 'object' ? fill.applied : {}
+  return postCartFill(cartId, '/undo', 'Undo estimate', {
+    estimate_id: a.estimate_id ?? null,
+    snapshot_id: a.snapshot_id ?? null,
+  })
 }
 
 // Delete the cart (our database + the raw email in R2). 404 = already gone: treated

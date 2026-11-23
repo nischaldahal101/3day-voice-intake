@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { deleteCart, fetchCart, linkCartCustomer, requestCartSend, retryCartMatch } from '../lib/api.js'
+import {
+  applyCartFill, chooseCartEstimate, deleteCart, fetchCart, linkCartCustomer, requestCartFillCheck,
+  retryCartMatch, undoCartFill,
+} from '../lib/api.js'
 import { fmtDateTime, isObj, str } from '../lib/admin.js'
 import {
-  DASH, autoSendWait, cartBadge, cartMoney, deleteCartPrompt, expiryText, fpStateLabel, groupByRoom,
-  itemTitle, itemTypeView, lineTotal, manualSendWait, matchPending, matchText, qtyText, safeLink, sendButtonText,
-  sendCartPrompt, sendWaitStep, waitKey,
+  DASH, applyPrompt, autoFillWait, cartBadge, cartMoney, costChangeText, deleteCartPrompt, estimateLabel, fixByHandText,
+  expiryText, fillStateLabel, fillWait, fillWaitStep, flagTexts, fpStateLabel, groupByRoom, itemTitle,
+  itemTypeView, lineLabel, lineTotal, matchPending, matchText, productLabel, qtyText, safeLink, undoPrompt,
+  waitKey,
 } from '../lib/carts.js'
 import CustomerPicker from './CustomerPicker.jsx'
 
@@ -86,97 +90,225 @@ function cssToken(s) {
   return String(s || '').replace(/[^a-z_]/g, '')
 }
 
-// E4: the cart's draft estimate + material list in FieldPulse, Send / Retry.
-function FieldPulseCard({ d, onSend, onRefresh, sending, sendNote }) {
-  const f = isObj(d.fieldpulse) ? d.fieldpulse : {}
-  const attention = f.state === 'attention' || f.state === 'refused'
-  const replacedBy = str(f.replaced_by)
-  const replaced = f.state === 'superseded'
-  // A replaced cart shows the server's explanation (F-115: replaced for good -> forward the
-  // cart again), not its old send record's text.
-  const text = replaced ? null : (str(f.problem) || str(f.message))
+// E6: fill the customer's EXISTING estimate (Mike's template) from this cart. The worker makes
+// a read-only preview after every link; Apply changes only the line text and "my price".
+function Desc({ text }) {
+  const t = str(text)
+  return t ? <span className="fill-desc">{t}</span> : <span className="fill-desc is-empty">(empty)</span>
+}
+
+function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose, onApply, onUndo, onRefresh }) {
+  const f = isObj(d.fill) ? d.fill : {}
+  const plan = isObj(f.plan) ? f.plan : null
+  const matched = plan && Array.isArray(plan.matched) ? plan.matched.filter(isObj) : []
+  const ambiguous = plan && Array.isArray(plan.ambiguous) ? plan.ambiguous.filter(isObj) : []
+  const missing = plan && Array.isArray(plan.not_on_estimate) ? plan.not_on_estimate.filter(isObj) : []
+  const skipped = plan && Array.isArray(plan.skipped) ? plan.skipped.filter(isObj) : []
+  const candidates = Array.isArray(f.candidates) ? f.candidates.filter(isObj) : []
+  const [pick, setPick] = useState('')
+  const applied = isObj(f.applied) ? f.applied : null
+  const attention = f.state === 'attention'
+  const text = str(f.problem) || str(f.error) || str(f.message)
+  const changes = matched.filter((m) => m.changes)
+  const picked = Object.values(choices || {}).filter((v) => v && v !== 'skip').length
+  const working = f.busy || busy
   return (
     <div className="admin-card">
       <h3 className="admin-card-title">
-        FieldPulse estimate + material list
-        <span className={`pill fp-list fp-list-${cssToken(f.state) || 'not_sent'}`}>
-          {fpStateLabel(f.state)}
+        Fill estimate
+        <span className={`pill fp-list fp-list-${cssToken(f.state) || 'not_filled'}`}>
+          {fillStateLabel(f.state)}
         </span>
       </h3>
       {d.status === 'needs_customer' ? (
-        <p className="admin-note">Link a customer first. Nothing is sent until the cart is linked.</p>
+        <p className="admin-note">Link a customer first. Then the app finds the customer&rsquo;s estimate.</p>
       ) : (
         <p className="admin-note">
-          One DRAFT estimate and one material list &ldquo;Ferguson cart: {str(d.project_name) || '…'}&rdquo;
-          with these lines. Forwarding the cart again for the same project replaces both (no second draft).
+          Fills in your estimate in FieldPulse from this cart: the line text (brand, model, color) and your
+          cost (&ldquo;my price&rdquo;). It never changes the customer price, quantities or the total, and never
+          adds lines. Nothing changes until you press Apply.
         </p>
       )}
-      {replaced && (
-        <p className="admin-note">
-          <strong>Replaced by a newer cart.</strong>{' '}
-          {str(f.replaced_note) || 'A newer cart for this project now owns this estimate and list.'}
-          {replacedBy && <> <a href={`#carts/${replacedBy}`}>Open the newer cart</a>.</>}
-        </p>
-      )}
-      {str(f.replaces) && <p className="admin-note">This cart replaced an <a href={`#carts/${str(f.replaces)}`}>earlier cart</a>.</p>}
-      {(f.estimate_id || f.list_id) && (
+      {f.estimate && (
         <dl className="admin-fields">
-          <Field label="Estimate id" value={f.estimate_id ? String(f.estimate_id) : DASH} />
-          <Field label="Material list id" value={f.list_id ? String(f.list_id) : DASH} />
+          <Field label="Estimate" value={estimateLabel(f.estimate)} />
+          <Field label="Estimate id" value={f.estimate.id ? String(f.estimate.id) : DASH} />
         </dl>
       )}
-      {f.updated_at && <p className="admin-note">Last update: {fmtDateTime(f.updated_at)}{f.mode ? ` (${str(f.mode)})` : ''}</p>}
-      {text && f.state !== 'sent' && (
-        <div className={attention ? 'admin-alert' : 'admin-note'} role={attention ? 'alert' : undefined}>
-          {text}
+      {f.updated_at && <p className="admin-note">Last check: {fmtDateTime(f.updated_at)}{f.mode ? ` (${str(f.mode)})` : ''}</p>}
+      {working && <p className="admin-note">Working on it…</p>}
+      {text && (
+        <div className={attention ? 'admin-alert' : 'admin-note'} role={attention ? 'alert' : undefined}>{text}</div>
+      )}
+
+      {f.can_choose && candidates.length > 0 && (
+        <div className="fill-choose">
+          <label className="admin-note" htmlFor="fill-estimate"><strong>Which estimate?</strong></label>
+          <select id="fill-estimate" value={pick} onChange={(e) => setPick(e.target.value)} disabled={working}>
+            <option value="">Pick an estimate…</option>
+            {candidates.map((c) => (
+              <option key={c.id} value={String(c.id)}>
+                {estimateLabel(c)}{c.created_at ? ` - made ${fmtDateTime(c.created_at) || str(c.created_at)}` : ''}
+              </option>
+            ))}
+          </select>
+          <button className="btn btn-secondary" disabled={working || !pick} onClick={() => onChoose(Number(pick))}>
+            Use this estimate
+          </button>
         </div>
       )}
+
+      {matched.length > 0 && (
+        <div className="doc-lines-wrap">
+          <table className="doc-lines">
+            <thead>
+              <tr><th>Estimate line</th><th>Product</th><th>Line text</th><th className="num">My price</th><th>Notes</th></tr>
+            </thead>
+            <tbody>
+              {matched.map((m) => (
+                <tr key={m.key}>
+                  <td data-label="Estimate line">{lineLabel(m)}</td>
+                  <td data-label="Product">{productLabel(m.product)}</td>
+                  <td data-label="Line text">
+                    {m.description_changes ? <><Desc text={m.old_description} /> <span className="fill-arrow">→</span> <Desc text={m.new_description} /></>
+                      : <><Desc text={m.old_description} /> (no change)</>}
+                  </td>
+                  <td data-label="My price" className="num">{costChangeText(m.old_unit_cost, m.new_unit_cost, m.cost_changes)}</td>
+                  <td data-label="Notes">
+                    {flagTexts(m.flags).map((t, i) => <span key={i} className="cart-type-flag fill-flag">{t}</span>)}
+                    {!m.changes && !flagTexts(m.flags).length ? 'No change' : null}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {ambiguous.length > 0 && (
+        <div className="fill-ambiguous">
+          <p className="admin-note"><strong>Which line?</strong> These products could go on more than one line (or
+            share a line). Pick the line, or Skip. Products without a pick are left out.</p>
+          {ambiguous.map((a) => {
+            const ref = isObj(a.product) ? str(a.product.ref) : ''
+            const opts = Array.isArray(a.candidates) ? a.candidates.filter(isObj) : []
+            return (
+              <div key={ref} className="fill-choice">
+                <label htmlFor={`fill-${ref}`}>{productLabel(a.product)}</label>
+                <select id={`fill-${ref}`} value={(choices && choices[ref]) || ''} disabled={working || !f.can_apply}
+                  onChange={(e) => setChoice(ref, e.target.value)}>
+                  <option value="">Not picked</option>
+                  {opts.map((c) => <option key={c.key} value={c.key}>{lineLabel(c)}</option>)}
+                  <option value="skip">Skip this product</option>
+                </select>
+                {str(a.reason) && <span className="admin-note"> {str(a.reason)}</span>}
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {missing.length > 0 && (
+        <div>
+          <p className="admin-note"><strong>Not on the estimate</strong> (never added; add a line in FieldPulse by hand if needed):</p>
+          <ul className="doc-checks">
+            {missing.map((n, i) => (
+              <li key={i} className="doc-check doc-check-warn">{productLabel(n.product)}: {str(n.reason) || 'No matching line.'}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {skipped.length > 0 && (
+        <p className="admin-note">Skipped: {skipped.map((n) => productLabel(n.product)).join(', ')}</p>
+      )}
+
+      {applied && f.verified === true && f.state === 'applied' && (
+        <p className="admin-note">
+          <strong>Applied</strong>{applied.at ? ` ${fmtDateTime(applied.at)}` : ''}. Total checked: unchanged.
+          {applied.as_planned === false ? ' Some text or costs look different in FieldPulse: check the estimate.' : ''}
+        </p>
+      )}
+
+      {f.fix_by_hand === true && applied && (
+        <div>
+          <p className="admin-note">
+            <strong>Fix it by hand in FieldPulse.</strong> {fixByHandText(applied)}
+          </p>
+          {Array.isArray(applied.saved_lines) && applied.saved_lines.filter(isObj).length > 0 ? (
+            <div className="doc-lines-wrap">
+              <table className="doc-lines">
+                <thead><tr><th>Estimate line</th><th>Line text</th><th className="num">My price</th></tr></thead>
+                <tbody>
+                  {applied.saved_lines.filter(isObj).map((s, i) => (
+                    <tr key={i}>
+                      <td data-label="Estimate line">{lineLabel(s)}</td>
+                      <td data-label="Line text"><Desc text={s.description} /></td>
+                      <td data-label="My price" className="num">{costChangeText(s.unit_cost, s.unit_cost, false)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p className="admin-note">The full saved copy is in Details for troubleshooting (saved copy id).</p>
+          )}
+        </div>
+      )}
+
       <div className="doc-cust-actions">
-        {f.can_send && (
-          <button className="btn btn-primary" onClick={onSend} disabled={sending}>
-            {sending ? 'Sending…' : sendButtonText(f.state)}
+        {f.can_apply && (
+          <button className="btn btn-primary" disabled={working || (changes.length === 0 && picked === 0)}
+            onClick={() => onApply(changes.length + picked)}>
+            {working ? 'Working…' : 'Apply to estimate'}
           </button>
+        )}
+        {f.can_undo && (
+          <button className="btn btn-secondary" disabled={working} onClick={onUndo}>Undo</button>
+        )}
+        {f.can_check && (
+          <button className="btn btn-tertiary" disabled={working} onClick={onCheck}>Check again</button>
         )}
         <button className="btn btn-tertiary" onClick={onRefresh}>Refresh</button>
       </div>
-      {sendNote && <p className="admin-note">{sendNote}</p>}
+      {note && <p className="admin-note">{note}</p>}
     </div>
   )
 }
 
-function Troubleshooting({ fp }) {
-  const f = isObj(fp) ? fp : {}
-  const steps = isObj(f.steps) ? f.steps : {}
+function Troubleshooting({ fill, fp }) {
+  const f = isObj(fill) ? fill : {}
+  const last = isObj(f.last) ? f.last : {}
+  const old = isObj(fp) ? fp : null
   return (
     <details className="admin-trouble">
       <summary>Details for troubleshooting</summary>
       <div className="admin-card">
-        <h3 className="admin-card-title">Last FieldPulse requests</h3>
+        <h3 className="admin-card-title">Estimate fill</h3>
         <dl className="admin-fields">
-          <Field label="Status" value={str(f.raw_status) || DASH} />
+          <Field label="State" value={str(f.raw_state) || DASH} />
           <Field label="Mode" value={str(f.mode) || DASH} />
+          <Field label="Saved copy id" value={isObj(f.applied) && f.applied.snapshot_id ? String(f.applied.snapshot_id) : DASH} />
         </dl>
-        {[['estimate', 'Estimate'], ['material_list', 'Material list']].map(([k, label]) => {
-          const st = isObj(steps[k]) ? steps[k] : {}
-          return (
-            <div key={k}>
-              <p className="admin-note"><strong>{label}:</strong> {str(st.status) || DASH}
-                {st.message ? ` — ${str(st.message)}` : ''}</p>
-              <details className="admin-raw">
-                <summary>{label} request</summary>
-                <pre>{st.request ? JSON.stringify(st.request, null, 2) : DASH}</pre>
-              </details>
-              <details className="admin-raw">
-                <summary>{label} response</summary>
-                <pre>{st.response ? JSON.stringify(st.response, null, 2) : DASH}</pre>
-              </details>
-            </div>
-          )
-        })}
+        {[['request', 'Last request'], ['response', 'Last response'], ['diffs', 'What changed unexpectedly'],
+          ['restore_request', 'Restore request'], ['restore_response', 'Restore response']].map(([k, label]) => (
+          last[k] ? (
+            <details className="admin-raw" key={k}>
+              <summary>{label}</summary>
+              <pre>{JSON.stringify(last[k], null, 2)}</pre>
+            </details>
+          ) : null
+        ))}
         <details className="admin-raw">
-          <summary>Recent attempts</summary>
+          <summary>Recent actions</summary>
           <pre>{Array.isArray(f.history) && f.history.length ? JSON.stringify(f.history, null, 2) : DASH}</pre>
         </details>
+        {old && (
+          <details className="admin-raw">
+            <summary>Earlier version: new draft estimate + material list ({fpStateLabel(old.state)})</summary>
+            <pre>{JSON.stringify({ message: old.message, estimate_id: old.estimate_id, list_id: old.list_id,
+              mode: old.mode, at: old.updated_at, steps: old.steps, history: old.history }, null, 2)}</pre>
+          </details>
+        )}
       </div>
     </details>
   )
@@ -246,8 +378,9 @@ function Rooms({ items, typesInfo }) {
 }
 
 // One Ferguson cart: project, expiry, subtotal, FieldPulse customer (E3: link / change /
-// try matching again), E4 FieldPulse send card (status, ids, Send/Retry), warnings, items by
-// room, folded troubleshooting (exact requests/responses), Delete.
+// try matching again), E6 "Fill estimate" card (target estimate or chooser, planned changes,
+// "Which line?", not on the estimate, Apply / Undo / Check again), warnings, items by room,
+// folded troubleshooting (exact requests/responses, the old E4 record), Delete.
 export default function CartDetail({ cartId, onBack, onDeleted }) {
   const [d, setD] = useState(null)
   const [error, setError] = useState(null)
@@ -257,8 +390,9 @@ export default function CartDetail({ cartId, onBack, onDeleted }) {
   const [busy, setBusy] = useState(false)       // linking or asking for a new match
   const [linkNote, setLinkNote] = useState(null)
   const [polls, setPolls] = useState(0)
-  const [sending, setSending] = useState(false)
+  const [sending, setSending] = useState(false) // a fill button was pressed, waiting for the worker
   const [sendNote, setSendNote] = useState(null)
+  const [choices, setChoices] = useState({})    // "Which line?" picks: {product ref: line key | "skip"}
   const [waitTick, setWaitTick] = useState(0)   // one per wait reload (ok or failed): next poll
   const sendWait = useRef(null)          // {since, polls, errors, auto, key} while waiting
   const autoWaited = useRef(new Set())   // every record key any wait saw (F-112)
@@ -296,17 +430,17 @@ export default function CartDetail({ cartId, onBack, onDeleted }) {
     return () => clearTimeout(t)
   }, [d, polls, load])
 
-  // Wait for the worker (reload every 3 s, max ~2 min) after Send, after a link (it queues the
-  // automatic send), while the record is queued/sending, and when a linked cart has no record
-  // yet (its automatic send is still to come; F-110). Done when the record's updated_at
+  // Wait for the worker (reload every 3 s, max ~2 min) after a fill button, after a link (it
+  // queues the automatic preview), while a fill job is queued/running, and when a linked cart
+  // has no fill record yet (its preview is still to come; F-110). Done when the record's updated_at
   // changes and it is no longer busy. ONE budget per record (F-112): every key any wait saw
   // is remembered (a Set), an automatic wait never restarts for it, and an older
   // overlapping response never replaces newer data (load). Every reload, ok or failed, bumps
-  // waitTick so the next poll is always scheduled (F-113); failures are bounded by sendWaitStep.
+  // waitTick so the next poll is always scheduled (F-113); failures are bounded by fillWaitStep.
   useEffect(() => {
     if (!d) return undefined
     if (!sendWait.current) {
-      const w = autoSendWait(d, autoWaited.current)
+      const w = autoFillWait(d, autoWaited.current)
       if (w) startWait(w)
     }
     if (!sendWait.current) return undefined
@@ -322,7 +456,7 @@ export default function CartDetail({ cartId, onBack, onDeleted }) {
       const cur = sendWait.current
       if (!cur) return
       if (!failed) autoWaited.current.add(waitKey(data))
-      const step = sendWaitStep(cur, data, failed)
+      const step = fillWaitStep(cur, data, failed)
       cur.polls = step.polls
       cur.errors = step.errors
       if (step.done) {
@@ -340,16 +474,15 @@ export default function CartDetail({ cartId, onBack, onDeleted }) {
     sendWait.current = w
   }
 
-  const onSend = async () => {
+  // Every fill button: queue the worker (202), then the same bounded wait until the record changes.
+  const runFill = async (request) => {
     if (!d) return
-    const name = isObj(d.customer) ? str(d.customer.display_name) : null
-    if (!window.confirm(sendCartPrompt(str(d.project_name), name))) return
     setSending(true)
     setSendNote('Queued. Waiting for the worker…')
     try {
-      await requestCartSend(cartId)
+      await request()
       if (!mounted.current) return
-      startWait(manualSendWait(d))
+      startWait(fillWait(d))
       setD({ ...d })                       // start the wait loop
     } catch (e) {
       if (!mounted.current) return
@@ -357,6 +490,21 @@ export default function CartDetail({ cartId, onBack, onDeleted }) {
       setSendNote((e && e.message) || String(e))
     }
   }
+
+  const onCheck = () => { setChoices({}); runFill(() => requestCartFillCheck(cartId)) }
+  const onChoose = (estimateId) => { setChoices({}); runFill(() => chooseCartEstimate(cartId, estimateId)) }
+  const onApply = (count) => {
+    if (!window.confirm(applyPrompt(isObj(d.fill) ? d.fill.estimate : null, count))) return
+    const picked = Object.fromEntries(Object.entries(choices).filter(([, v]) => v))
+    const shown = isObj(d.fill) ? d.fill : null       // the preview the user just confirmed
+    runFill(() => applyCartFill(cartId, picked, shown)).then(() => { if (mounted.current) setChoices({}) })
+  }
+  const onUndo = () => {
+    const shown = isObj(d.fill) ? d.fill : null
+    if (!window.confirm(undoPrompt(shown ? shown.applied : null))) return
+    runFill(() => undoCartFill(cartId, shown))
+  }
+  const setChoice = (ref, value) => setChoices((c) => ({ ...c, [ref]: value }))
 
   const onRefresh = () => {
     load().catch((e) => { if (mounted.current) setSendNote((e && e.message) || String(e)) })
@@ -370,9 +518,9 @@ export default function CartDetail({ cartId, onBack, onDeleted }) {
     try {
       const data = await linkCartCustomer(cartId, c.id)
       if (!mounted.current) return
-      // The link queued the automatic send: wait for its record (unless a wait is running).
+      // The link queued the automatic preview: wait for its record (unless a wait is running).
       if (data && data.status === 'linked' && !sendWait.current) {
-        startWait(manualSendWait(data, true))
+        startWait(fillWait(data, true))
       }
       setD(data)
     } catch (e) {
@@ -397,6 +545,7 @@ export default function CartDetail({ cartId, onBack, onDeleted }) {
     }
   }
 
+  const deleteBlocked = d && isObj(d.fill) ? str(d.fill.delete_blocked) || '' : ''
   const onDelete = async () => {
     if (!d) return
     if (!window.confirm(deleteCartPrompt(str(d.project_name)))) return
@@ -448,20 +597,22 @@ export default function CartDetail({ cartId, onBack, onDeleted }) {
                 onPick={() => { setLinkNote(null); setPicking(true) }} onRetry={onRetryMatch} />
             </div>
             <div className="admin-col">
-              <FieldPulseCard d={d} onSend={onSend} onRefresh={onRefresh} sending={sending}
-                sendNote={sendNote} />
+              <FillCard d={d} busy={sending} note={sendNote} choices={choices} setChoice={setChoice}
+                onCheck={onCheck} onChoose={onChoose} onApply={onApply} onUndo={onUndo} onRefresh={onRefresh} />
               <Warnings warnings={d.warnings} />
             </div>
             <div className="admin-col admin-col-full">
               <Rooms items={isObj(d.cart) ? d.cart.items : []}
                      typesInfo={isObj(d.cart) && isObj(d.cart.item_types) ? d.cart.item_types : null} />
-              <Troubleshooting fp={d.fieldpulse} />
+              <Troubleshooting fill={d.fill} fp={d.fieldpulse} />
               <div className="admin-card admin-delete">
                 <h3 className="admin-card-title">Delete</h3>
                 <p className="admin-note">Removes this cart (and the email it came from) from this app.</p>
-                <button className="btn btn-danger" disabled={deleting} onClick={onDelete}>
+                {/* F-132: the server refuses (409) while a fill runs or a write is unconfirmed */}
+                <button className="btn btn-danger" disabled={deleting || deleteBlocked !== ''} onClick={onDelete}>
                   {deleting ? 'Deleting…' : 'Delete cart'}
                 </button>
+                {deleteBlocked && !deleteNote && <p className="admin-note">{deleteBlocked}</p>}
                 {deleteNote && <p className="admin-note is-error">{deleteNote}</p>}
               </div>
               <button className="btn btn-tertiary" onClick={onBack}>Back to list</button>

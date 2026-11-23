@@ -64,6 +64,7 @@ if "jobs" not in sys.modules:
     _jobs.update_job_status = lambda *a, **k: None
     _jobs.save_manual_send = lambda *a, **k: True
     _jobs.JobError = Exception
+    _jobs.CartFillBusy = type("CartFillBusy", (Exception,), {})
     sys.modules["jobs"] = _jobs
 if "queue_setup" not in sys.modules:
     _q = types.ModuleType("queue_setup")

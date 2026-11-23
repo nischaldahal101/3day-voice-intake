@@ -15,6 +15,11 @@ Two entry points:
       Description "MODEL - <Brand> <Model> COLOR - <finish | Not listed> NOTES -". No estimate
       `notes` key at all (nothing customer-visible from us; the PUT clears an old note).
 
+E6 (2026-11-22): fill_products(parsed) -> the vendor-agnostic product dicts estimate_fill.py
+reads (the cart now fills the customer's EXISTING estimate). build_estimate_body /
+build_material_list_body below are E4's (retired: the live flow no longer calls them; kept
+pure and tested as history).
+
 E4 helpers (still pure):
   normalize_name(text) / project_key(name)   exact-compare form of a name (E3 match, E4 slot)
   stored_cart(parsed)                        a cart as stored in Postgres (money as strings)
@@ -231,6 +236,26 @@ def stored_cart(parsed):
                 pass
         items.append(it)
     return {**parsed, "items": items}
+
+
+def fill_products(parsed):
+    """E6: a stored cart -> the vendor-agnostic products estimate_fill.build_plan reads:
+    [{ref "item<i>", item_type (ITEM_TYPES|None), room, brand, model, finish, quantity
+    (int|None), unit_price (Decimal|None), source "ferguson"}]. An unreadable quantity or
+    price is None (flag, don't fabricate: no price -> the line's cost is left alone)."""
+    cart = stored_cart(parsed)
+    out = []
+    for i, it in enumerate(cart["items"]):
+        p = it.get("unit_price")
+        price = p if isinstance(p, Decimal) and p.is_finite() and 0 <= p <= MAX_AMOUNT else None
+        q = it.get("quantity")
+        qty = q if isinstance(q, int) and not isinstance(q, bool) and 1 <= q <= MAX_QUANTITY \
+            else None
+        out.append({"ref": f"item{i}", "item_type": item_type(it.get("item_type")),
+                    "room": it.get("room"), "brand": it.get("brand"), "model": it.get("model"),
+                    "finish": it.get("finish"), "quantity": qty, "unit_price": price,
+                    "source": "ferguson"})
+    return out
 
 
 def normalize_name(text):

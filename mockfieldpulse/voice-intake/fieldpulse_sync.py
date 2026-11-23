@@ -6,9 +6,10 @@ Entry points (both never raise):
     sync_vendor_materials(customer_id, customer=None, documents=None, manual=False)
         -> summary dict   (stage P2: one combined vendor material list per customer;
                            see "Vendor materials list" near the end of this file)
-    sync_cart(user_id, cart_id, manual=False)
-        -> summary dict   (stage E4: a linked Ferguson cart -> ONE draft estimate + ONE
-                           material list; see "Ferguson cart" at the end of this file)
+    fill_cart_estimate(user_id, cart_id, action, choices=None)
+        -> summary dict   (stage E6: a linked Ferguson cart FILLS the customer's existing
+                           estimate: plan (read-only) / apply / undo; see "Ferguson cart" at
+                           the end of this file. Replaced E4's new draft estimate + list.)
 
 The worker calls it after the transcript + extraction are already saved on the
 job row (docs/FIELDPULSE_API.md §11 "save first"). Everything else is hidden
@@ -36,7 +37,7 @@ Plan (Nick's decisions, stage 2):
   No pipeline moves, no custom fields, no consultation job.
 
 Mode (env FIELDPULSE_WRITE_MODE, read on every call; Ferguson carts only
-(sync_cart): FIELDPULSE_CART_WRITE_MODE overrides it when set, same values and
+(fill_cart_estimate): FIELDPULSE_CART_WRITE_MODE overrides it when set, same values and
 fallback, 2026-11-17; consultations and vendor lists never read it):
   dry_run             DEFAULT, and the fallback for any unknown value. Builds and
                       records the exact requests (status `planned`). Sends nothing.
@@ -167,7 +168,7 @@ def _config(cart=False):
     """Read env on every call (so a Render env change + restart is all it takes,
     and tests can patch os.environ). Never reads FIELDPULSE_READ_* or the mock's
     FIELDPULSE_BASE_URL / FIELDPULSE_API_KEY.
-    cart=True (sync_cart only): FIELDPULSE_CART_WRITE_MODE, when set, replaces
+    cart=True (fill_cart_estimate only): FIELDPULSE_CART_WRITE_MODE, when set, replaces
     FIELDPULSE_WRITE_MODE; absent/empty -> the main mode exactly. Everything else
     (base URL, key, test customer, item id) is shared."""
     mode = _read_mode("FIELDPULSE_WRITE_MODE") or DEFAULT_MODE
@@ -1100,14 +1101,14 @@ class _OutcomeUnknown(Exception):
     """The request may have reached FieldPulse (never auto-retry)."""
 
 
-# The only PUTs this module makes: replacing OUR vendor material list (stage P2) and, E4,
-# OUR cart estimate / cart material list. The same paths are the only GETs it makes (F-88):
-# reading that record's header after a failed PUT.
-_VENDOR_PUT_PATH = re.compile(r"/(?:material-lists|estimates)/[1-9][0-9]{0,17}")
+# The only PUTs _send makes: replacing OUR vendor material list (stage P2). The same path is
+# the only GET it makes (F-88): reading that list's header after a failed PUT. (E6: the cart
+# flow's estimate reads / PUT go through _fill_http, never _send.)
+_VENDOR_PUT_PATH = re.compile(r"/material-lists/[1-9][0-9]{0,17}")
 
 
 def _send(request, cfg):
-    """POST (or PUT / body-less GET of our own list or estimate) to the real FieldPulse write
+    """POST (or PUT / body-less GET of our own vendor list) to the real FieldPulse write
     target. Returns (http_status, parsed JSON or text). Only reachable through the
     send gate."""
     if cfg["mode"] not in SEND_MODES or not cfg["base_url"] or not cfg["api_key"]:
@@ -1116,7 +1117,7 @@ def _send(request, cfg):
     ours = bool(_VENDOR_PUT_PATH.fullmatch(request["path"]))
     if not (method == "POST" or (method == "PUT" and ours)
             or (method == "GET" and ours and request.get("body") is None)):
-        raise _NotDelivered("only POST (and PUT / GET of our own list or estimate) is used")
+        raise _NotDelivered("only POST (and PUT / GET of our own list) is used")
     import requests  # local import: dry_run/off never touch the HTTP stack
     headers = {"x-api-key": cfg["api_key"], "Accept": "application/json"}
     try:
@@ -1619,7 +1620,7 @@ def _vendor_list_gone(cid, list_id, int_cid, cfg):
 
 
 def _record_gone(cid, path, int_cid, cfg):
-    """F-88: after a PUT of our list (or, E4, our estimate) failed with an answer (not 404),
+    """F-88: after a PUT of our vendor list failed with an answer (not 404),
     ONE read-only GET of that record's header through the same write target. True only on
     clear evidence: GET 404, or a 2xx header with `deleted_at` set (FieldPulse soft-deletes
     lists; a PUT on a deleted list answers 500; UNVERIFIED for estimates, same rule assumed)
@@ -1674,371 +1675,784 @@ def _vendor_send(cid, request, cfg, manual):
     return status_code, payload, _error_text(status_code, payload)
 
 
-# --- Ferguson cart -> draft estimate + material list (stage E4) ------------------------
+# --- Ferguson cart -> FILL the customer's existing estimate (stage E6, 2026-11-22) ----------
 #
-# sync_cart(user_id, cart_id, manual=False) -> summary   (the worker's
-# send_cart_to_fieldpulse; never raises). One cart = ONE draft estimate (POST /estimates,
-# never a status_id: FieldPulse's default 1793986 is the draft) + ONE material list
-# (POST /material-lists "Ferguson cart: <project>"), the same lines in both
-# (ferguson_cart.build_estimate_body / build_material_list_body). Records live in the
-# SLOT (user, linked customer, normalized project name), jobs.cart_fieldpulse_slots, so a
-# re-forwarded cart for the same project REPLACES both with a full PUT (no second draft)
-# and the older cart is marked superseded_by the newer one. Safety = the vendor list's:
-#   - lease per slot (two syncs never race; a busy run flags a follow-up for the newest cart)
-#   - per target: before EVERY POST one write sets create_pending + clears the old id; only
-#     a POST answered with an id clears it; while set, automatic syncs send nothing
-#     ("Needs attention", manual Send only)
-#   - held: recorded in dry_run -> automatic syncs never send; only a manual Send releases
-#   - PUT 404 -> POST; other PUT error -> ONE GET of that record: 404 / deleted_at / other
-#     customer -> POST, else failed (deleted estimates: UNVERIFIED, same rule as lists)
-#   - a target already written with THIS cart's lines is never re-sent (partial failure:
-#     a retry sends only the failed part)
-#   - before every request the cart becomes 'sent' only if still linked to that customer
-#     (no relink afterwards; a relink racing the send stops the send)
-# Never sent: ok=false, any line without a readable quantity/price/model, a superseded cart,
-# a cart whose slot already follows a NEWER cart, a cart OLDER than the slot's newest real
-# writer (R4: replaced for good once a newer cart really wrote, even if that cart is gone),
-# a non-FieldPulse customer id.
+# Replaces E4 (a NEW draft estimate + a material list per cart; Mike rejected it). The cart
+# flow never POSTs anything any more: it only READS estimates (GET /estimates pages, GET
+# /estimates/<id>) and REPLACES one estimate with a full-body PUT that changes nothing but
+# the planned components' description and unit_cost ("my price"). Old E4 records stay
+# readable on the cart (`fieldpulse`); jobs.cart_fieldpulse_slots is history only.
+#
+# fill_cart_estimate(user_id, cart_id, action, choices=None) -> summary  (never raises; the
+# worker's fill_cart_estimate job). Actions:
+#   plan   read-only: page GET /estimates, keep this customer's (filter here: FieldPulse
+#          ignores customer_id), skip deleted / templates, pick the target
+#          (estimate_fill.pick_target: one accepted, else one draft/open/sent, else the
+#          user picks), GET it, build the plan (estimate_fill.build_plan), store it with the
+#          estimate's updated_at as fingerprint. Nothing is written to FieldPulse.
+#   apply  (the user pressed Apply, + their picks for ambiguous lines) through the mode gate
+#          (FIELDPULSE_CART_WRITE_MODE, else FIELDPULSE_WRITE_MODE; dry_run = record the
+#          exact PUT, send nothing; test_customer_only = the test customer only). Lease per
+#          estimate. GET fresh; updated_at differs from the plan -> re-plan, NO write. Full
+#          snapshot of the GET in Postgres BEFORE the PUT. PUT built from the fresh GET
+#          (estimate_fill.build_put_body). After it: GET + estimate_fill.check_unchanged
+#          (total, subtotal, every unit_price + quantity, status_id, estimate_accept_at, line
+#          count); any difference -> the snapshot is PUT back automatically, Needs attention.
+#   undo   GET; updated_at differs from the value right after our apply -> refused (edited
+#          since; undo by hand). Else PUT the snapshot (same body builder) and verify.
+# Reads and writes use FIELDPULSE_WRITE_BASE_URL / _API_KEY only (never FIELDPULSE_READ_*).
 
-CART_TARGETS = (("estimate", "estimate", "/estimates"),
-                ("material_list", "list", "/material-lists"))
-# The estimate body carries no "notes" (customer-visible; nothing from us goes there). A PUT
-# is a full replace, so it sends "notes": "" to clear a note an older version wrote.
-# UNVERIFIED that FieldPulse accepts "" (if it answers 4xx, the PUT shows as failed).
-CART_PUT_EXTRA = {"estimate": {"notes": ""}}
-CART_NOT_READ = ("Not sent: this cart couldn't be read completely. Fix the project in "
-                 "Ferguson and forward the cart again.")
-CART_CREATE_PENDING = ("Needs attention: a create may not have finished. Check the "
-                       "customer's estimates and material lists in FieldPulse (delete a "
-                       "duplicate 'Ferguson cart' draft if there is one), then press Retry.")
-CART_HELD = ("Held: recorded during a dry run, so it is never sent automatically. "
-             "Press Send to send it.")
-CART_SUPERSEDED = "Replaced by a newer cart for this project. Nothing was sent for this cart."
-CART_RELINKED = "The cart's customer changed or it was deleted, so nothing was sent."
+FILL_ACTIONS = ("plan", "apply", "undo")
+CART_NOT_READ = ("This cart couldn't be read completely. Fix the project in Ferguson and "
+                 "forward the cart again.")
+FILL_NO_ITEMS = "This cart has no items."
+FILL_NO_ESTIMATE = ("This customer has no estimate in FieldPulse yet. Make one from your "
+                    "template, then press Check again.")
+FILL_CHOOSE = "This customer has more than one estimate. Pick the one to fill."
+FILL_STALE = "The estimate changed since the preview. Review again."
+FILL_APPLIED = "Applied. Total checked: unchanged."
+FILL_DRY_RUN = ("Dry run: nothing was changed in FieldPulse. The exact change is recorded "
+                "(Details for troubleshooting).")
+FILL_RESTORED = "FieldPulse changed the total; the estimate was restored."
+FILL_RESTORED_OTHER = ("FieldPulse changed the estimate's prices or status; the estimate was "
+                       "restored.")
+FILL_NOT_RESTORED = ("FieldPulse changed the estimate's prices or status and it could NOT be "
+                     "restored automatically. Fix it in FieldPulse: the original is saved "
+                     "(Details for troubleshooting).")
+FILL_NOT_CHECKED = ("The change was sent but the estimate couldn't be read back to check the "
+                    "total. Open it in FieldPulse and check it.")
+FILL_UNDO_EDITED = ("The estimate was edited after the app changed it, so the app won't undo it. "
+                    "Fix it by hand in FieldPulse: the lines as they were before the app "
+                    "changed them are below.")
+FILL_EDITED_SINCE = ("The estimate was changed in FieldPulse after the app filled it, so Undo "
+                     "is no longer offered. Fix it by hand if needed: the lines as they were "
+                     "before the app changed them are below.")
+FILL_UNDONE = "Undone: the estimate is back to how it was before Apply."
+FILL_UNDO_MISMATCH = ("Undo was sent, but the estimate doesn't match the saved copy exactly. "
+                      "Check it in FieldPulse (the saved copy is in Details for troubleshooting).")
+FILL_BUSY = "Another change to this estimate is running. Try again in a minute."
+FILL_REVIEW_AGAIN = ("Not changed: the preview changed since you looked at it (another check ran, "
+                     "or the estimate changed). Review the preview below and press Apply again.")
+FILL_UNDO_REVIEW = ("Not undone: this page was out of date. Review it and press Undo again.")
+FILL_APPLIED_DIFFERS = ("Applied, and the total, prices and quantities are unchanged, but some "
+                        "line text or costs in FieldPulse are not what the app sent: {diffs} "
+                        "Check the estimate, or press Undo.")
+FILL_UNRESOLVED_FIRST = ("An earlier change to this estimate hasn't been checked yet. Press Check "
+                         "again first.")
+FILL_UNRESOLVED_NO_COPY = ("An earlier change couldn't be checked: the saved copy is missing. "
+                           "Check the estimate in FieldPulse by hand.")
+FILL_FIX_BY_HAND = ("Fix it by hand in FieldPulse: the lines as they were before the app "
+                    "changed them are below.")
+FILL_UNRESOLVED_MISMATCH = ("An earlier change to estimate {est} couldn't be confirmed. Different "
+                            "from the saved copy: {diffs} ")
+FILL_RECONCILED_ON_ESTIMATE = ("The earlier change is on the estimate (checked now). Undo isn't "
+                               "offered for it: it wasn't checked right after it was sent.")
+FILL_RECONCILED_ORIGINAL = ("The earlier change isn't on the estimate: it matches the saved "
+                            "copy.")
+# Round 3 rules (F-127/F-128): "applied" (= "Applied. Total checked") is set ONLY by a
+# successful verify in the same job as the write. applied.after_updated_at is set ONLY from a
+# read-back in the same job as one of our writes and is cleared before every PUT; Undo runs
+# only while the estimate's updated_at still equals it. Check again only reads and reports.
+# applied.status values no post-write check has confirmed (F-126): Apply is blocked, a new
+# preview never hides them; Check again re-reads them (GET only, never a write).
+# Round 4 (F-131): "edited" = a verified Apply whose estimate changed since (seen by Check
+# again or a refused Undo): not unresolved (Apply allowed on a new preview), never "Applied",
+# no Undo; the page shows "Fix it by hand".
+FILL_UNRESOLVED = ("sending", "unchecked", "unclear", "differs", "restore_failed",
+                   "undo_unclear")
+FILL_UNRESOLVED_APPLY = ("sending", "unchecked")   # an Apply that was never read back
+FILL_CHECKED = ("total", "subtotal", "status", "accepted date", "line count",
+                "every price and quantity", "every group's quantity, title and visibility",
+                "every item's pricebook item, title, pricing method, sku, taxable and type")
+_FILL_LEASE_S = 330           # > one job's worst case (list pages + GET + PUT + GET + PUT + GET)
+_FILL_LEASE_WAIT_S = 60       # a cart's jobs wait this long for each other
+_FILL_LIST_PAGES = 30         # 3000 estimates; more -> refused (never a partial pick)
+_FILL_LIST_BUDGET_S = 150
+_FILL_HISTORY = 10
+_EST_LIST_PATH = re.compile(r"/estimates\?page=[1-9][0-9]{0,2}&limit=100")
+_EST_ONE_PATH = re.compile(r"/estimates/[1-9][0-9]{0,17}")
 
 
-def sync_cart(user_id, cart_id, manual=False):
-    """Build and (when the mode allows) send one linked cart. NEVER raises; returns a
-    summary {status, message, ..., follow_up?: {cart_id, manual}}."""
-    try:
-        out = _sync_cart(user_id, cart_id, manual)
-    except Exception as exc:  # noqa: BLE001 — never fails the worker job loudly
-        logger.exception("[%s] cart sync crashed", cart_id)
-        report(exc, "Cart FieldPulse sync crashed", job_id=cart_id, manual=manual)
-        out = {"status": "failed", "mode": None, "cart_id": cart_id,
-               "message": "The FieldPulse send hit an internal error. The cart is saved."}
-    out.setdefault("manual", bool(manual))
-    return out
+class _FillError(Exception):
+    """A FieldPulse read failed; the message is shown to the user."""
 
 
-def cart_send_problem(cart):
-    """Why this cart can't be sent as it is (a readable sentence), or None."""
-    import ferguson_cart
+def cart_fill_problem(cart):
+    """Why this cart can't fill an estimate (a readable sentence), or None."""
     if not cart.get("ok"):
         return CART_NOT_READ
-    try:
-        ferguson_cart.build_estimate_body(ferguson_cart.stored_cart(cart.get("parsed")), 1, 1)
-    except ValueError as exc:
-        return f"Not sent: {exc} Fix the cart in Ferguson and forward it again."
-    if not ferguson_cart.project_key(cart.get("project_name")):
-        return "Not sent: the cart has no usable project name. Forward it again."
+    parsed = cart.get("parsed") if isinstance(cart.get("parsed"), dict) else {}
+    if not [it for it in parsed.get("items") or [] if isinstance(it, dict)]:
+        return FILL_NO_ITEMS
     return None
 
 
-def _cart_record(status, message, mode, manual, error=None, **extra):
-    now = datetime.now(timezone.utc).isoformat()
-    record = {"status": status, "message": message, "error": error, "mode": mode,
-              "manual": bool(manual), "at": now, **extra}
-    steps = extra.get("steps") or {}
-    entry = {"at": now, "status": status, "mode": mode, "manual": bool(manual),
-             "error": error[:300] if error else None,
-             "steps": {k: {"status": v.get("status"), "method": (v.get("request") or {}).get("method"),
-                           "path": (v.get("request") or {}).get("path"),
-                           "http_status": v.get("http_status")} for k, v in steps.items()}}
-    return record, entry
+def _fill_http(method, path, body, cfg):
+    """The ONLY FieldPulse I/O of the cart flow: GET a page of /estimates, GET one estimate,
+    PUT one estimate (send modes only). Never POST, never anything else. -> (status,
+    payload). Raises _NotDelivered / _OutcomeUnknown like _send."""
+    if cfg["mode"] == "off" or not cfg["base_url"] or not cfg["api_key"]:
+        raise _NotDelivered("no FieldPulse write target configured")
+    if method == "GET":
+        if body is not None or not (_EST_LIST_PATH.fullmatch(path) or _EST_ONE_PATH.fullmatch(path)):
+            raise _NotDelivered("the cart flow only reads estimates")
+    elif method == "PUT":
+        if (cfg["mode"] not in SEND_MODES or not _EST_ONE_PATH.fullmatch(path)
+                or not isinstance(body, dict)):
+            raise _NotDelivered("the cart flow only replaces one estimate, in a send mode")
+    else:
+        raise _NotDelivered("the cart flow only reads estimates and replaces one estimate")
+    import requests  # local import: off never touches the HTTP stack
+    headers = {"x-api-key": cfg["api_key"], "Accept": "application/json"}
+    try:
+        if method == "GET":
+            resp = requests.get(cfg["base_url"] + path, headers=headers,
+                                timeout=(_CONNECT_TIMEOUT, _READ_TIMEOUT), allow_redirects=False)
+        else:
+            resp = requests.put(cfg["base_url"] + path, json=body,
+                                headers={**headers, "Content-Type": "application/json"},
+                                timeout=(_CONNECT_TIMEOUT, _READ_TIMEOUT), allow_redirects=False)
+    except requests.ConnectTimeout as exc:
+        raise _NotDelivered(f"connect timeout: {type(exc).__name__}") from None
+    except requests.RequestException as exc:
+        raise _OutcomeUnknown(f"{type(exc).__name__}: no response") from None
+    try:
+        payload = resp.json()
+    except ValueError:
+        payload = resp.text[:_RESPONSE_CHARS]
+    return resp.status_code, payload
 
 
-def _sync_cart(user_id, cart_id, manual):
+def _fill_ok(status, payload):
+    return status is not None and 200 <= status < 300 and not (
+        isinstance(payload, dict) and payload.get("error") not in (None, False))
+
+
+def _list_estimates(cfg):
+    """Every estimate, page by page (limit 100). A repeated full page (FieldPulse ignoring
+    `page`), a bad page or too many pages -> _FillError: never a partial list to pick from."""
+    import time
+    import estimate_fill
+    deadline = time.monotonic() + _FILL_LIST_BUDGET_S
+    seen = {}
+    for page in range(1, _FILL_LIST_PAGES + 1):
+        if time.monotonic() > deadline:
+            raise _FillError("Reading the estimates from FieldPulse took too long. Press Check again.")
+        try:
+            status, payload = _fill_http("GET", f"/estimates?page={page}&limit=100", None, cfg)
+        except (_NotDelivered, _OutcomeUnknown):
+            raise _FillError("Couldn't reach FieldPulse to read the estimates. Press Check again.") from None
+        items = estimate_fill.page_items(payload) if _fill_ok(status, payload) else None
+        if items is None:
+            raise _FillError(f"Couldn't read the estimates from FieldPulse ({_error_text(status, payload)}). "
+                             "Press Check again.")
+        new = 0
+        for e in items:
+            eid = estimate_fill._int(e.get("id"))
+            if eid and eid not in seen:
+                seen[eid] = e
+                new += 1
+        if not items or len(items) < 100:
+            return list(seen.values())
+        if not new:
+            raise _FillError("FieldPulse's estimate list didn't page as expected, so no estimate "
+                             "was picked. Press Check again.")
+    raise _FillError("This account has more estimates than the app can search, so no estimate "
+                     "was picked. Tell Nick.")
+
+
+def _get_estimate(cfg, est_id):
+    """GET one estimate -> the record dict; None when FieldPulse says 404. _FillError else."""
+    import estimate_fill
+    try:
+        status, payload = _fill_http("GET", f"/estimates/{int(est_id)}", None, cfg)
+    except (_NotDelivered, _OutcomeUnknown):
+        raise _FillError("Couldn't reach FieldPulse to read the estimate. Try again.") from None
+    if status == 404:
+        return None
+    est = estimate_fill.unwrap(payload) if _fill_ok(status, payload) else None
+    if est is None:
+        raise _FillError(f"Couldn't read the estimate from FieldPulse ({_error_text(status, payload)}).")
+    return est
+
+
+def _est_problem(est, int_cid):
+    import estimate_fill
+    if est is None or est.get("deleted_at") not in (None, "", False):
+        return "The estimate is no longer in FieldPulse. Press Check again."
+    if estimate_fill._int(est.get("customer_id")) != int_cid:
+        return "That estimate isn't on this customer any more. Press Check again."
+    return None
+
+
+def fill_cart_estimate(user_id, cart_id, action, choices=None, expect=None):
+    """Plan / apply / undo the fill of one cart's estimate. NEVER raises; -> summary
+    {status, message, cart_id, mode, action}. `expect` (apply / undo) = what the user saw
+    when pressing the button: apply {preview_id, estimate_id}, undo {estimate_id,
+    snapshot_id}; anything else (incl. None: a job queued before F-124) -> nothing written."""
+    started = datetime.now(timezone.utc).isoformat()
+    try:
+        out = _fill(user_id, cart_id, action, choices, started, expect)
+    except Exception as exc:  # noqa: BLE001 — never fails the worker job loudly
+        logger.exception("[%s] cart estimate fill crashed", cart_id)
+        report(exc, "Cart estimate fill crashed", job_id=cart_id, action=str(action)[:10])
+        out = {"status": "attention", "cart_id": cart_id, "mode": None,
+               "message": "The estimate fill hit an internal error. Nothing more was changed."}
+        try:
+            cart = _store().get_ferguson_cart(user_id, cart_id)
+            if cart is not None:
+                rec = dict(cart.get("estimate_fill") or {})
+                rec.update(state="attention", message=out["message"], error=out["message"],
+                           at=datetime.now(timezone.utc).isoformat(), pending=None,
+                           preview_id=None)
+                _store().set_cart_fill(user_id, cart_id, rec, started)
+        except Exception:  # noqa: BLE001
+            logger.exception("[%s] could not record the fill crash", cart_id)
+    out.setdefault("action", action)
+    return out
+
+
+def _fill(user_id, cart_id, action, choices, started, expect=None):
+    import time
+    import uuid
+    import estimate_fill
     import ferguson_cart
     cfg = _config(cart=True)
     mode = cfg["mode"]
-    base = {"cart_id": cart_id, "mode": mode}
-    if mode == "off":
-        return {**base, "status": "off",
-                "message": "FieldPulse sync is off. Nothing was sent to FieldPulse."}
     store = _store()
+    base = {"cart_id": cart_id, "mode": mode, "action": action}
+    if action not in FILL_ACTIONS:
+        return {**base, "status": "skipped", "message": "Unknown action."}
     cart = store.get_ferguson_cart(user_id, cart_id)
     if cart is None:
         return {**base, "status": "skipped", "message": "The cart no longer exists."}
-
-    def refuse(status, message, error=None):
-        record, entry = _cart_record(status, message, mode, manual, error=error or message)
-        store.set_cart_fieldpulse(user_id, cart_id, record, entry)
-        return {**base, "status": status, "message": message, "error": error or message}
-
-    cid = cart.get("fieldpulse_customer_id")
-    if cart.get("status") not in ("linked", "sent") or not cid:
-        return refuse("skipped", "Not sent: link a FieldPulse customer first.")
-    if cart.get("superseded_by"):
-        return refuse("superseded", CART_SUPERSEDED)
-    int_cid = _int_id(cid)
-    if int_cid is None:
-        return refuse("skipped", f"Not sent: {VENDOR_NOT_LINKED}.")
-    problem = cart_send_problem(cart)
-    if problem:
-        return refuse("refused", problem)
-    item_id = cfg.get("material_item_id")
-    if not item_id:
-        err = f"{MATERIAL_ITEM_MISSING} (FieldPulse needs an item on every line)"
-        return refuse("needs_config", f"Not sent: {err}.", err)
-
-    parsed = ferguson_cart.stored_cart(cart.get("parsed"))
-    bodies = {"estimate": ferguson_cart.build_estimate_body(parsed, int_cid, item_id),
-              "material_list": ferguson_cart.build_material_list_body(parsed, int_cid, item_id)}
-    if "status_id" in bodies["estimate"]:          # the estimate always stays a draft
-        raise ValueError("estimate body must not carry status_id")
-    key = ferguson_cart.project_key(cart.get("project_name"))
-    slot = store.claim_cart_slot(user_id, str(cid), key, cart_id, manual)
-    if slot is None:
-        record, entry = _cart_record(
-            "queued", "Another send for this project is running; this cart goes next.",
-            mode, manual)
-        store.set_cart_fieldpulse(user_id, cart_id, record, entry)
-        return {**base, "status": "queued", "message": record["message"]}
-    manual = manual or bool(slot.get("resync_manual"))
-    ctx = {"user_id": user_id, "cart_id": cart_id, "customer_id": str(cid), "key": key,
-           "int_cid": int_cid}
+    holder = uuid.uuid4().hex
+    cart_key = f"cart:{cart_id}"
+    deadline = time.monotonic() + _FILL_LEASE_WAIT_S
+    while not store.claim_fill_lease(cart_key, holder, _FILL_LEASE_S):
+        if time.monotonic() > deadline:
+            logger.warning("[%s] fill %s: another job for this cart is still running", cart_id, action)
+            return {**base, "status": "busy", "message": FILL_BUSY}
+        time.sleep(2)
     try:
-        updates, record, entry, supersede = _cart_attempt(cfg, ctx, cart, slot, bodies, manual)
-    except Exception:
-        # Release the lease; flags (create_pending / held / ids) untouched.
-        rec, ent = _cart_record("failed", "Internal error while building or sending.", mode,
-                                manual, error="Internal error while building or sending")
-        store.finish_cart_slot(user_id, str(cid), key, {}, cart_id, rec, ent)
-        raise
-    again, again_manual, again_cart = store.finish_cart_slot(
-        user_id, str(cid), key, updates, cart_id, record, entry, supersede)
-    summary = {**base, "status": record["status"], "message": record["message"],
-               "error": record.get("error"), "manual": manual,
-               "estimate_id": record.get("estimate_id"), "list_id": record.get("list_id"),
-               "steps": {k: v.get("status") for k, v in (record.get("steps") or {}).items()}}
-    if again:
-        summary["follow_up"] = {"cart_id": again_cart or cart_id, "manual": again_manual}
-    return summary
+        cart = store.get_ferguson_cart(user_id, cart_id)     # fresh, under the lease
+        if cart is None:
+            return {**base, "status": "skipped", "message": "The cart no longer exists."}
+        ctx = _FillCtx(store, cfg, user_id, cart, action, started)
+        return ctx.run(choices, estimate_fill, ferguson_cart, expect)
+    finally:
+        store.release_fill_lease(cart_key, holder)
 
 
-def _newer(a, b):
-    """True when cart a arrived after cart b (received_at, then id, as stored)."""
-    return (str(a.get("received_at") or ""), a["id"]) > (str(b.get("received_at") or ""), b["id"])
+def _diff_text(diffs, n=3):
+    shown = " ".join(str(d) for d in (diffs or [])[:n])
+    more = len(diffs or []) - n
+    return shown + (f" (+{more} more)" if more > 0 else "")
 
 
-def _cart_in_slot(other, ctx):
-    """True when cart `other` still belongs to the slot in ctx: linked/sent to the same
-    customer, same project key."""
-    import ferguson_cart
-    return (other.get("status") in ("linked", "sent")
-            and str(other.get("fieldpulse_customer_id") or "") == ctx["customer_id"]
-            and ferguson_cart.project_key(other.get("project_name")) == ctx["key"])
+class _FillCtx:
+    """One fill job for one cart (holds the record being written)."""
 
+    def __init__(self, store, cfg, user_id, cart, action, started):
+        self.store, self.cfg, self.user_id, self.cart = store, cfg, user_id, cart
+        self.cart_id, self.action, self.started = cart["id"], action, started
+        self.rec = dict(cart.get("estimate_fill") or {})
+        self.mode = cfg["mode"]
 
-def _cart_attempt(cfg, ctx, cart, slot, bodies, manual):
-    """-> (slot updates, cart record, history entry, supersede pair or None)."""
-    store = _store()
-    mode = cfg["mode"]
-    cart_id = ctx["cart_id"]
-    supersede = None
-    writer = slot.get("writer_cart_id")
-    if (writer and writer != cart_id
-            and (str(slot.get("writer_received_at") or ""), writer)
-            > (str(cart.get("received_at") or ""), cart_id)):
-        # R4 (F-114/F-115): a NEWER cart already made a real request for this slot (its
-        # lines, or an unresolved create, are in FieldPulse), even if that cart was deleted
-        # or relinked since. This older cart is replaced for good and never sends into the
-        # slot (mark_cart_sending refuses it too). Re-forwarding the cart is the way forward.
-        record, entry = _cart_record("superseded", CART_SUPERSEDED, mode, manual,
-                                     error=CART_SUPERSEDED, replaced_by=writer)
-        return {}, record, entry, (cart_id, writer, "final")
-    owner = slot.get("cart_id")
-    if owner and owner != cart_id:
-        other = store.get_ferguson_cart(ctx["user_id"], owner)
-        if other is not None and not _cart_in_slot(other, ctx):
-            # F-109: the recorded owner was relinked to another customer (only possible
-            # before anything was sent for it, e.g. after a dry run). It no longer
-            # belongs to this slot: neither replaces nor is replaced by this cart.
-            other = None
-        if other is not None and _newer(other, cart):
-            record, entry = _cart_record("superseded", CART_SUPERSEDED, mode, manual,
-                                         error=CART_SUPERSEDED, replaced_by=owner)
-            return {}, record, entry, (cart_id, owner)
-        if other is not None:
-            supersede = (owner, cart_id)
-    updates = {"cart_id": cart_id, "mode": mode}
-    allowed, why = _send_gate(cfg, ctx["int_cid"])
-    held = bool(slot.get("held"))
-    if mode != "dry_run" and allowed and manual and held:
-        updates["held"] = False          # the explicit manual Send releases the dry-run hold
-    now = datetime.now(timezone.utc).isoformat()
-    steps = {}
-    aborted = dispatched = False
-    for target, col, base_path in CART_TARGETS:
-        tid = slot.get(f"{col}_id")
-        pending = bool(slot.get(f"{col}_create_pending"))
-        body = bodies[target]
-        post = {"method": "POST", "path": base_path, "body": body}
-        request = ({"method": "PUT", "path": f"{base_path}/{int(tid)}",
-                    "body": {**body, **CART_PUT_EXTRA.get(target, {})}}
-                   if tid else post)
-        stamp = {"mode": mode, "at": now}
-        if (slot.get(f"{col}_status") == "sent" and slot.get(f"{col}_cart_id") == cart_id
-                and tid and not pending):
-            prior = ((cart.get("fieldpulse") or {}).get("steps") or {}).get(target)
-            prior = prior if isinstance(prior, dict) else {}
-            steps[target] = {**prior, "status": "sent", "id": tid,
-                             "message": "Already sent with this cart's lines (not sent again)."}
-            continue
-        if aborted:
-            steps[target] = {"status": "skipped", "message": CART_RELINKED, "id": tid,
-                             "request": None}
-            continue
-        if mode == "dry_run":
-            updates["held"] = True
-            updates[f"{col}_status"] = "dry_run"
-            verb = "replace" if tid else "create"
-            steps[target] = {"status": "dry_run", "id": tid, "request": {**request, **stamp},
-                             "message": f"Dry run: would {verb} it. Nothing sent."}
-            continue
-        if not allowed:
-            steps[target] = {"status": "skipped", "id": tid, "request": {**request, **stamp},
-                             "message": f"Not sent: {_not_sent_reason(cfg, why)}."}
-            continue
-        if not manual and held:
-            steps[target] = {"status": "held", "id": tid, "request": {**request, **stamp},
-                             "message": CART_HELD}
-            continue
-        if not manual and pending:
-            steps[target] = {"status": "unknown", "id": None, "request": {**request, **stamp},
-                             "message": CART_CREATE_PENDING, "error": CART_CREATE_PENDING}
-            continue
-        step = _cart_send_target(cfg, ctx, col, request, post, tid, manual)
-        step["request"] = {**step["request"], **stamp} if step.get("request") else None
-        if step.pop("aborted", False):
-            aborted = True
-        else:
-            dispatched = True
-        steps[target] = step
-        if step["status"] == "sent":
-            updates.update({f"{col}_id": step["id"], f"{col}_status": "sent",
-                            f"{col}_cart_id": cart_id, f"{col}_create_pending": False})
-        elif step.get("posted"):
-            # A POST went out without an id: create_pending stays (set before dispatch).
-            updates.update({f"{col}_id": None, f"{col}_status": step["status"]})
-        elif step["status"] in ("failed", "unknown"):
-            updates[f"{col}_status"] = step["status"]
-        step.pop("posted", None)
+    def save(self, state, message, error=None, **fields):
+        """Write the record (kept fields + `fields`) and one history entry -> summary."""
+        now = datetime.now(timezone.utc).isoformat()
+        rec = {k: self.rec.get(k) for k in ("estimate", "candidates", "chosen_estimate_id",
+                                            "plan", "fingerprint", "preview_id", "choices",
+                                            "applied", "last")}
+        if "plan" in fields and "choices" not in fields:
+            rec["choices"] = None       # F-130: the line picks belong to the plan they built
+        rec.update(fields)
+        last = rec.get("last") if isinstance(rec.get("last"), dict) else {}
+        entry = {"at": now, "action": self.action, "state": state, "mode": self.mode,
+                 "estimate_id": (rec.get("estimate") or {}).get("id"),
+                 "message": (error or message or "")[:300],
+                 "http_status": last.get("http_status") if fields.get("last") else None}
+        history = [entry] + [h for h in (self.rec.get("history") or []) if isinstance(h, dict)]
+        rec.update(state=state, message=message, error=error, mode=self.mode, at=now,
+                   pending=fields.get("pending"), history=history[:_FILL_HISTORY])
+        # False = the cart is gone (deleted meanwhile): callers about to write check `saved`.
+        self.saved = bool(self.store.set_cart_fill(self.user_id, self.cart_id, rec, self.started))
+        self.rec = rec
+        logger.info("[%s] estimate fill %s: %s (%s)", self.cart_id, self.action, state, self.mode)
+        return {"status": state, "message": error or message, "cart_id": self.cart_id,
+                "mode": self.mode, "action": self.action,
+                "estimate_id": (rec.get("estimate") or {}).get("id")}
 
-    if aborted and not dispatched:
-        # The cart was relinked / deleted before anything went out: leave the slot as it was.
-        updates, supersede = {}, None
-    statuses = [s["status"] for s in steps.values()]
-    if any(s in ("failed", "unknown") for s in statuses):
-        status = "unknown" if "unknown" in statuses else "failed"
-        bad = next(s for s in steps.values() if s["status"] in ("failed", "unknown"))
-        message = ("Needs attention: " if not bad["message"].startswith("Needs attention")
-                   else "") + bad["message"]
-        if any(s == "sent" for s in statuses):
-            message += " (the other part was sent; Retry sends only what failed)"
-    elif all(s == "sent" for s in statuses):
-        status, message = "sent", "Sent: draft estimate and material list are in FieldPulse."
-        if supersede:
-            message = ("Sent: replaced the earlier cart's draft estimate and material list "
-                       "in FieldPulse.")
-    elif "dry_run" in statuses:
-        status = "dry_run"
-        message = "Dry run: nothing sent to FieldPulse. The exact requests are recorded."
-    elif "held" in statuses:
-        status, message = "held", CART_HELD
-    else:
-        status = "skipped"
-        message = next((s["message"] for s in steps.values() if s["status"] == "skipped"),
-                       "Not sent.")
-    error = None if status in ("sent", "dry_run") else message
-    est_id = updates.get("estimate_id", slot.get("estimate_id"))
-    list_id = updates.get("list_id", slot.get("list_id"))
-    record, entry = _cart_record(
-        status, message, mode, manual, error=error, estimate_id=est_id, list_id=list_id,
-        steps={k: {kk: v.get(kk) for kk in ("status", "message", "error", "id", "request",
-                                            "response", "http_status")}
-               for k, v in steps.items()},
-        replaces=supersede[0] if supersede else None)
-    return updates, record, entry, supersede
+    def _gone(self):
+        logger.warning("[%s] fill %s: the cart was deleted; nothing sent", self.cart_id, self.action)
+        return {"status": "skipped", "message": "The cart no longer exists. Nothing was changed.",
+                "cart_id": self.cart_id, "mode": self.mode, "action": self.action}
 
+    def refuse(self, message, state="refused"):
+        return self.save(state, message, error=message)
 
-def _cart_send_target(cfg, ctx, col, request, post, tid, manual):
-    """One target: PUT (404 / gone -> POST) or POST. -> step dict {status, message, id,
-    request, response, http_status, error?, posted?, aborted?}."""
-    store = _store()
-    label = "estimate" if col == "estimate" else "material list"
-    cid = ctx["cart_id"]
-
-    def mark(req):
-        return store.mark_cart_sending(ctx["user_id"], cid, ctx["customer_id"], ctx["key"],
-                                       col, req["method"] == "POST", req, cfg["mode"])
-
-    def dispatch(req):
+    def run(self, choices, ef, fc, expect=None):
+        self.ef, self.fc = ef, fc
+        if self.mode == "off":
+            return self.save("off", "FieldPulse sync is off. Nothing was read or changed.")
+        cart = self.cart
+        cid = cart.get("fieldpulse_customer_id")
+        if cart.get("status") not in ("linked", "sent") or not cid:
+            return self.refuse("Link a FieldPulse customer first.")
+        self.int_cid = _int_id(cid)
+        if self.int_cid is None:
+            return self.refuse(f"{VENDOR_NOT_LINKED}.")
+        problem = cart_fill_problem(cart)
+        if problem:
+            return self.refuse(problem)
+        if not self.cfg["base_url"] or not self.cfg["api_key"]:
+            return self.refuse("Can't reach FieldPulse: FIELDPULSE_WRITE_BASE_URL / "
+                               "FIELDPULSE_WRITE_API_KEY are not set.", "needs_config")
+        self.products = fc.fill_products(cart.get("parsed"))
         try:
-            status_code, payload = _send(req, cfg)
-        except _NotDelivered as exc:
-            report(message="FieldPulse cart send not delivered", level="warning",
-                   step=f"cart_{col}", mode=cfg["mode"], manual=manual)
-            return None, None, str(exc)
-        except _OutcomeUnknown:
-            report(message="FieldPulse cart send, outcome unknown", level="warning",
-                   step=f"cart_{col}", mode=cfg["mode"], manual=manual)
-            return None, None, "unknown"
-        ok = 200 <= status_code < 300 and not (isinstance(payload, dict)
-                                               and payload.get("error") not in (None, False))
-        logger.info("[%s] FieldPulse cart %s %s -> HTTP %s", cid, label, req["method"],
-                    status_code)
-        if ok:
-            return status_code, payload, None
-        if status_code != 404:
-            report(message=f"FieldPulse cart send failed (HTTP {status_code})", level="warning",
-                   step=f"cart_{col}", http_status=status_code, mode=cfg["mode"], manual=manual)
-        return status_code, payload, _error_text(status_code, payload)
+            if self.action == "plan":
+                return self.plan()
+            if self.action == "apply":
+                return self.with_estimate_lease(lambda: self.apply(choices, expect))
+            return self.with_estimate_lease(lambda: self.undo(expect))
+        except _FillError as exc:
+            return self.refuse(str(exc), "attention")
 
-    if not mark(request):
-        return {"status": "skipped", "message": CART_RELINKED, "id": tid, "request": request,
-                "aborted": True}
-    status_code, payload, err = dispatch(request)
-    if request["method"] == "PUT":
-        if (status_code is not None and status_code != 404 and not 200 <= status_code < 300
-                and _record_gone(cid, request["path"], ctx["int_cid"], cfg)):
-            status_code = 404        # deleted in FieldPulse (soft delete) = gone
-        if status_code != 404:
-            response = _clip_response(status_code, payload) if status_code is not None else None
-            if err:
-                msg = (f"FieldPulse {label} update failed"
-                       + (" (no answer)" if err == "unknown" else f": {err}") + ".")
-                return {"status": "failed", "message": msg, "error": msg, "id": tid,
-                        "request": request, "response": response, "http_status": status_code}
-            return {"status": "sent", "message": f"Replaced the {label} in FieldPulse.",
-                    "id": tid, "request": request, "response": response,
-                    "http_status": status_code}
-        logger.info("[%s] cart %s %s gone in FieldPulse: creating a new one", cid, label, tid)
-        request = post
-        if not mark(request):         # create_pending set + old id cleared, in one write
-            return {"status": "skipped", "message": CART_RELINKED, "id": None,
-                    "request": request, "aborted": True}
-        status_code, payload, err = dispatch(request)
-    response = _clip_response(status_code, payload) if status_code is not None else None
-    new_id = None if err else _int_id(_record_id(payload))
-    if new_id is None:
-        why_ = ("no answer" if err == "unknown" else err if err
-                else f"FieldPulse answered without an {label} id" if label == "estimate"
-                else f"FieldPulse answered without a {label} id")
-        msg = f"{label.capitalize()} not confirmed ({why_}). {CART_CREATE_PENDING}"
-        return {"status": "unknown" if err in ("unknown", None) else "failed",
-                "message": msg, "error": msg, "id": None, "request": request,
-                "response": response, "http_status": status_code, "posted": True}
-    return {"status": "sent", "message": f"Created the {label} in FieldPulse.", "id": new_id,
-            "request": request, "response": response, "http_status": status_code}
+    def with_estimate_lease(self, fn):
+        import uuid
+        est_id = (self.rec.get("applied") or {}).get("estimate_id") if self.action == "undo" \
+            else (self.rec.get("estimate") or {}).get("id")
+        if not est_id:
+            return self.refuse("Nothing to undo." if self.action == "undo"
+                               else "Check the estimate first.")
+        self.est_id = int(est_id)
+        key, holder = f"est:{self.est_id}", uuid.uuid4().hex
+        if not self.store.claim_fill_lease(key, holder, _FILL_LEASE_S):
+            return self.refuse(FILL_BUSY, "attention")
+        try:
+            return fn()
+        finally:
+            self.store.release_fill_lease(key, holder)
+
+    def _applied(self):
+        a = self.rec.get("applied")
+        return a if isinstance(a, dict) else None
+
+    def _unresolved(self):
+        """The saved write record that no real check has confirmed yet (F-126), or None."""
+        a = self._applied()
+        return a if a and a.get("status") in FILL_UNRESOLVED else None
+
+    def _snapshot(self, applied):
+        """The saved copy behind `applied` -> (estimate dict, its customer id) or (None, None)
+        when it is missing / not this estimate / not the customer the write was for."""
+        ef = self.ef
+        sid = applied.get("snapshot_id")
+        snap = self.store.get_estimate_snapshot(self.user_id, sid) if sid else None
+        est = snap.get("estimate") if isinstance(snap, dict) else None
+        if not isinstance(est, dict) or int(snap.get("estimate_id") or 0) != \
+                int(applied.get("estimate_id") or 0):
+            return None, None
+        cid = ef._int(est.get("customer_id"))
+        if cid is None or (applied.get("customer_id") is not None
+                           and ef._int(applied.get("customer_id")) != cid):
+            return None, None
+        return est, cid
+
+    # --- plan -------------------------------------------------------------------------------
+
+    def _preview(self, est, message, candidates=None, note=None, **extra):
+        import uuid
+        ef = self.ef
+        plan = ef.build_plan(est, self.products)
+        fields = {"estimate": ef.summary(est), "plan": plan, "fingerprint": ef.fingerprint(est),
+                  "preview_id": uuid.uuid4().hex, **extra}
+        if candidates is not None:
+            fields["candidates"] = candidates
+        if message is None:
+            if plan["change_count"] or plan["ambiguous"]:
+                message = (f"Preview ready: {plan['change_count']} line(s) to fill"
+                           + (f", {len(plan['ambiguous'])} need your choice" if plan["ambiguous"] else "")
+                           + ". Nothing is changed until you press Apply.")
+            elif plan["matched"]:
+                message = "Nothing to change: the matching lines are already filled in."
+            else:
+                message = "Nothing on this estimate matches the cart's products."
+        if note:
+            message = f"{note} {message}"
+        return self.save("preview", message, **fields)
+
+    def _reconcile(self, applied):
+        """F-126/F-128: an earlier write that was never confirmed, READ now (GET only, never a
+        write, never an Undo authorisation, never "applied"). -> (record to keep, note) when
+        the estimate is exactly the saved copy (the write isn't on it) or exactly what an
+        Apply that was never read back sent; else (None, None, saved attention summary)."""
+        ef = self.ef
+        est_id = int(applied.get("estimate_id") or 0)
+        snap, _cid = self._snapshot(applied)
+        if snap is None:
+            msg = f"{FILL_UNRESOLVED_NO_COPY}"
+            return None, None, self.save("attention", msg, error=msg, preview_id=None)
+        current = _get_estimate(self.cfg, est_id)
+        if current is None or current.get("deleted_at") not in (None, "", False):
+            msg = "The estimate the app changed earlier is no longer in FieldPulse. Check it by hand."
+            return None, None, self.save("attention", msg, error=msg, preview_id=None)
+        try:
+            left = ef.restore_diffs(snap, current)
+        except ValueError:
+            left = ["The saved copy couldn't be compared."]
+        if not left:
+            # Exactly the saved copy: the earlier change isn't on it (never landed / undone).
+            return ({**applied, "status": "not_on_estimate", "after_updated_at": None,
+                     "checked_at": _now_iso()}, FILL_RECONCILED_ORIGINAL, None)
+        last = self.rec.get("last") if isinstance(self.rec.get("last"), dict) else {}
+        req = last.get("request") if isinstance(last.get("request"), dict) else {}
+        apply_body = (req.get("body") if req.get("at") == applied.get("at") and not req.get("undo")
+                      and req.get("path") == f"/estimates/{est_id}" else None)
+        if (applied.get("status") in FILL_UNRESOLVED_APPLY and applied.get("op") != "undo"
+                and isinstance(apply_body, dict)):
+            try:
+                same = ef.bodies_match(ef.build_put_body(current), apply_body)
+            except ValueError:
+                same = False
+            if same and not ef.verify_write(snap, apply_body, current):
+                # On the estimate as sent, but checked only now: NOT "applied", no Undo.
+                return ({**applied, "status": "checked_later", "after_updated_at": None,
+                         "checked_at": _now_iso()}, FILL_RECONCILED_ON_ESTIMATE, None)
+        kept = {**applied, "reconcile": {"at": _now_iso(), "diffs": left[:20]}}
+        after = applied.get("after_updated_at")
+        if after and ef.fingerprint(current) == after:
+            tail = "Press Undo to put the saved copy back, or fix it by hand in FieldPulse."
+        else:
+            if after:       # edited since the app's own read-back: Undo is never safe again
+                kept.update(after_updated_at=None, edited_since=_now_iso())
+            tail = FILL_FIX_BY_HAND
+        msg = FILL_UNRESOLVED_MISMATCH.format(est=est_id, diffs=_diff_text(left)) + tail
+        return None, None, self.save("attention", msg, error=msg, applied=kept, preview_id=None)
+
+    def _note_read(self, est_id, current):
+        """F-131 (R5): the ONE rule for every read of an estimate during Check again. When
+        `est_id` is the estimate of a verified Apply (status "applied" + after_updated_at)
+        and `current` (the GET result, None = 404) is gone or its updated_at is no longer the
+        app's own read-back, the "edited" state is SAVED right away (one conditional write,
+        the request stays pending), before any further GET / plan / lookup, so no later
+        failure or read can bring back Applied / Total checked / Undo. -> note or None."""
+        a = self._applied()
+        if (not a or a.get("status") != "applied" or not a.get("after_updated_at")
+                or int(a.get("estimate_id") or 0) != int(est_id or 0)):
+            return None
+        if (current is not None and current.get("deleted_at") in (None, "", False)
+                and self.ef.fingerprint(current) == a["after_updated_at"]):
+            return None
+        self.save("attention", FILL_EDITED_SINCE, preview_id=None,
+                  applied={**a, "status": "edited", "after_updated_at": None,
+                           "edited_since": _now_iso()},
+                  pending=self.rec.get("pending"))
+        return FILL_EDITED_SINCE
+
+    def _check_applied(self):
+        """F-131: Check again re-reads the estimate of a verified Apply (the one Undo is
+        offered for, even after a relink) first; see _note_read. -> note or None."""
+        a = self._applied()
+        if not a or a.get("status") != "applied" or not a.get("after_updated_at"):
+            return None
+        est_id = int(a.get("estimate_id") or 0)
+        return self._note_read(est_id, _get_estimate(self.cfg, est_id))
+
+    def plan(self, note=None):
+        ef = self.ef
+        unresolved = self._unresolved()
+        keep = {}
+        edited = self._check_applied()
+        if edited:
+            note = " ".join(n for n in (note, edited) if n)
+        if unresolved:
+            applied, rnote, attention = self._reconcile(unresolved)
+            if attention is not None:
+                return attention
+            if applied.get("status") == "checked_later":
+                keep = {"applied": applied}
+            else:
+                keep = {"applied": None, "undone": applied}
+            note = " ".join(n for n in (note, rnote) if n) or None
+        estimates = _list_estimates(self.cfg)
+        pick = ef.pick_target(estimates, self.int_cid, self.rec.get("chosen_estimate_id"))
+        pre = f"{note} " if note else ""
+        if pick["state"] == "none":
+            return self.save("no_estimate", pre + FILL_NO_ESTIMATE, estimate=None, candidates=[],
+                             plan=None, fingerprint=None, preview_id=None, **keep)
+        if pick["state"] == "choose":
+            return self.save("needs_estimate", pre + FILL_CHOOSE, estimate=None,
+                             candidates=pick["candidates"], plan=None, fingerprint=None,
+                             preview_id=None, **keep)
+        est = _get_estimate(self.cfg, pick["target_id"])
+        # The same rule for this read: it may be the applied estimate, edited since the first GET.
+        if not edited and self._note_read(pick["target_id"], est):
+            note = " ".join(n for n in (note, FILL_EDITED_SINCE) if n)
+            pre = f"{note} "
+        problem = _est_problem(est, self.int_cid)
+        if problem:
+            return self.save("attention", pre + problem, error=problem, preview_id=None, **keep)
+        return self._preview(est, None, candidates=pick["candidates"], note=note, **keep)
+
+    # --- apply ------------------------------------------------------------------------------
+
+    def _put(self, body):
+        """-> (status|None, payload, err|None, delivered: bool)."""
+        req = {"method": "PUT", "path": f"/estimates/{self.est_id}", "body": body}
+        try:
+            status, payload = _fill_http("PUT", req["path"], body, self.cfg)
+        except _NotDelivered as exc:
+            report(message="FieldPulse estimate fill not delivered", level="warning",
+                   step="cart_fill", mode=self.mode)
+            return None, None, str(exc), False
+        except _OutcomeUnknown:
+            report(message="FieldPulse estimate fill, outcome unknown", level="warning",
+                   step="cart_fill", mode=self.mode)
+            return None, None, "no answer", True
+        logger.info("[%s] FieldPulse estimate %s PUT -> HTTP %s", self.cart_id, self.est_id, status)
+        if _fill_ok(status, payload):
+            return status, payload, None, True
+        report(message=f"FieldPulse estimate fill failed (HTTP {status})", level="warning",
+               step="cart_fill", http_status=status, mode=self.mode)
+        return status, payload, _error_text(status, payload), True
+
+    def _read_back(self):
+        try:
+            return _get_estimate(self.cfg, self.est_id)
+        except _FillError:
+            return None
+
+    def apply(self, choices, expect=None):
+        ef = self.ef
+        plan = self.rec.get("plan")
+        if not isinstance(plan, dict) or self.rec.get("fingerprint") is None:
+            return self.refuse("Check the estimate first.")
+        if self._unresolved():
+            return self.refuse(FILL_UNRESOLVED_FIRST, "attention")
+        # F-124: only the preview the user approved, on the estimate they saw.
+        exp = expect if isinstance(expect, dict) else {}
+        if (not self.rec.get("preview_id") or exp.get("preview_id") != self.rec.get("preview_id")
+                or ef._int(exp.get("estimate_id")) != self.est_id):
+            return self.refuse(FILL_REVIEW_AGAIN)
+        allowed, why = _send_gate(self.cfg, self.int_cid)
+        if self.mode != "dry_run" and not allowed:
+            return self.refuse(f"Not changed: {_not_sent_reason(self.cfg, why)}.")
+        fresh = _get_estimate(self.cfg, self.est_id)
+        problem = _est_problem(fresh, self.int_cid)
+        if problem:
+            return self.refuse(problem, "attention")
+        if ef.fingerprint(fresh) != self.rec.get("fingerprint"):
+            return self._preview(fresh, FILL_STALE)          # re-plan, NO write
+        # F-130: once an Apply turned picks into a plan (shown with them resolved), a retry of
+        # the SAME preview keeps those stored picks; picks sent with this request replace the
+        # stored one for the same product (the route accepts only products still shown as
+        # "Which line?", so they never clash with a resolved one). No picks sent = stored only.
+        stored = self.rec.get("choices") if isinstance(self.rec.get("choices"), dict) else {}
+        use = {**stored, **(choices if isinstance(choices, dict) else {})}
+        try:
+            plan2 = ef.build_plan(fresh, self.products, use)
+            body = ef.build_put_body(fresh, plan2)
+        except ValueError as exc:
+            return self.refuse(f"Not changed: {exc}")
+        if not plan2["change_count"]:
+            return self.save("preview", "Nothing to change: no line would be different.",
+                             plan=plan2, choices=use)
+        now = datetime.now(timezone.utc).isoformat()
+        request = {"method": "PUT", "path": f"/estimates/{self.est_id}", "body": body,
+                   "mode": self.mode, "at": now}
+        if self.mode == "dry_run":
+            return self.save("dry_run", FILL_DRY_RUN, plan=plan2, choices=use,
+                             last={"request": request, "response": None, "http_status": None})
+        snapshot_id = self.store.save_estimate_snapshot(self.user_id, self.cart_id, self.est_id,
+                                                        fresh, "before_apply")
+        customer = self.cart.get("customer") if isinstance(self.cart.get("customer"), dict) else {}
+        applied = {"estimate_id": self.est_id, "snapshot_id": snapshot_id, "at": now,
+                   "before_updated_at": ef.fingerprint(fresh), "after_updated_at": None,
+                   "mode": self.mode, "customer_id": self.int_cid,
+                   "customer_name": customer.get("display_name"),
+                   "estimate": ef.summary(fresh), "op": "apply",
+                   # What these lines were before (shown with "Fix it by hand").
+                   "saved_lines": [{"line_title": m.get("line_title"), "title": m.get("title"),
+                                    "description": m.get("old_description"),
+                                    "unit_cost": m.get("old_unit_cost")}
+                                   for m in plan2["matched"] if m.get("changes")]}
+        prior_applied = self.rec.get("applied")
+        prior_preview = self.rec.get("preview_id")     # still valid while nothing changed
+        # Recorded BEFORE the PUT: a worker that dies mid-request leaves "applying" + the
+        # snapshot id behind (the page then says to check the estimate; Check again verifies).
+        self.save("applying", "Changing the estimate in FieldPulse…", plan=plan2, choices=use,
+                  preview_id=None, applied={**applied, "status": "sending"},
+                  last={"request": request, "response": None, "http_status": None})
+        if not self.saved:          # F-132: no durable record of this write -> never send it
+            return self._gone()
+        status, payload, err, delivered = self._put(body)
+        response = _clip_response(status, payload) if status is not None else None
+        last = {"request": request, "response": response, "http_status": status}
+        if not delivered:
+            return self.save("failed", f"Not changed: couldn't reach FieldPulse ({err}). "
+                             "Press Apply again.", error="Not changed: couldn't reach FieldPulse.",
+                             applied=prior_applied, last=last, preview_id=prior_preview)
+        after = self._read_back()
+        if after is None:
+            msg = FILL_NOT_CHECKED
+            return self.save("attention", msg, error=msg, last=last,
+                             applied={**applied, "status": "unchecked"})
+        protected = ef.check_unchanged(fresh, after)
+        if protected:
+            return self._restore(fresh, applied, last, protected)
+        if err:
+            if ef.fingerprint(after) != ef.fingerprint(fresh):
+                msg = (f"FieldPulse answered with an error ({err}), but the estimate changed. "
+                       "Check it in FieldPulse, or press Undo.")
+                return self.save("attention", msg, error=msg, last=last,
+                                 applied={**applied, "status": "unclear",
+                                          "after_updated_at": ef.fingerprint(after)})
+            msg = f"Not changed: FieldPulse refused the change ({err})."
+            return self.save("failed", msg, error=msg, last=last, applied=prior_applied,
+                             preview_id=prior_preview)
+        try:
+            back = ef.build_put_body(after)
+        except ValueError:
+            back = {}
+        # Fields outside the lines that FieldPulse changed by itself (the docs' write test saw
+        # commission_recipient_id set by a PUT): named, never silently accepted.
+        side = sorted(k for k in body if k != "line_items"
+                      and not ef.bodies_match(back.get(k), body.get(k)))
+        diffs = ef.verify_write(fresh, body, after)     # line text + my price as sent
+        rec_applied = {**applied, "after_updated_at": ef.fingerprint(after),
+                       "checked": list(FILL_CHECKED), "as_planned": not diffs,
+                       "side_changes": side}
+        fields = {"last": {**last, "diffs": diffs} if diffs else last,
+                  "estimate": ef.summary(after), "fingerprint": ef.fingerprint(after)}
+        if diffs:
+            msg = FILL_APPLIED_DIFFERS.format(diffs=_diff_text(diffs))
+            return self.save("attention", msg, error=msg,
+                             applied={**rec_applied, "status": "differs"}, **fields)
+        message = FILL_APPLIED
+        if side:
+            message += f" FieldPulse also changed: {', '.join(side)}. Check the estimate."
+        return self.save("applied", message, applied={**rec_applied, "status": "applied"},
+                         **fields)
+
+    def _restore(self, fresh, applied, last, diffs):
+        """Our PUT changed something that must never change: PUT the snapshot back, then the
+        same strict check as Undo (everything equal to the saved copy)."""
+        ef = self.ef
+        logger.error("[%s] estimate %s changed after the fill (%d difference(s)): restoring",
+                     self.cart_id, self.est_id, len(diffs))
+        report(message="FieldPulse estimate changed after the fill; restoring", level="error",
+               step="cart_fill", mode=self.mode)
+        restore_body = ef.build_put_body(fresh)
+        # Still "sending" (saved before the Apply PUT): a crash from here on leaves no Undo.
+        status, payload, err, _delivered = self._put(restore_body)
+        after = self._read_back()
+        # F-125: restored = EVERY field of the saved copy, not only the checked ones.
+        left = (ef.restore_diffs(fresh, after) if after is not None
+                else ["The estimate couldn't be read back."])
+        last = {**last, "diffs": diffs, "restore_diffs": left,
+                "restore_request": {"method": "PUT", "path": f"/estimates/{self.est_id}",
+                                    "body": restore_body},
+                "restore_response": _clip_response(status, payload) if status is not None else None}
+        total_moved = any(d.startswith(("Total", "Subtotal")) for d in diffs)
+        if not left:
+            msg = FILL_RESTORED if total_moved else FILL_RESTORED_OTHER
+            return self.save("attention", msg, error=msg, last=last, preview_id=None,
+                             applied={**applied, "status": "restored", "after_updated_at": None},
+                             estimate=ef.summary(after), fingerprint=None, plan=None)
+        msg = f"{FILL_NOT_RESTORED} {FILL_FIX_BY_HAND}" if after is None else \
+            f"{FILL_NOT_RESTORED} Still different: {_diff_text(left)} Press Undo, or fix it by hand."
+        return self.save("attention", msg, error=msg, last=last, preview_id=None,
+                         applied={**applied, "status": "restore_failed",
+                                  "after_updated_at": ef.fingerprint(after) if after else None})
+
+    # --- undo -------------------------------------------------------------------------------
+
+    def undo(self, expect=None):
+        ef = self.ef
+        applied = self._applied() or {}
+        state = self.rec.get("state") or "applied"
+        if not applied.get("snapshot_id") or not applied.get("after_updated_at"):
+            return self.refuse("Nothing to undo.", state)
+        exp = expect if isinstance(expect, dict) else {}
+        if ef._int(exp.get("estimate_id")) != self.est_id or \
+                ef._int(exp.get("snapshot_id")) != ef._int(applied.get("snapshot_id")):
+            msg = FILL_UNDO_REVIEW
+            return self.save(state, msg, error=msg)
+        # F-123: everything about this undo comes from the write it undoes (the saved copy
+        # and the customer it was written for), never from the cart's current link.
+        snap, target_cid = self._snapshot(applied)
+        if snap is None:
+            return self.refuse("The saved copy of the estimate is missing; undo by hand.",
+                               "attention")
+        allowed, why = _send_gate(self.cfg, target_cid)
+        if not allowed:
+            msg = f"Not undone: {_not_sent_reason(self.cfg, why)}."
+            return self.save(state, msg, error=msg)
+        current = _get_estimate(self.cfg, self.est_id)
+        if current is None or current.get("deleted_at") not in (None, "", False):
+            return self.refuse("The estimate is no longer in FieldPulse.", "attention")
+        if ef._int(current.get("customer_id")) != target_cid:
+            msg = "That estimate isn't on the customer it was filled for any more; undo by hand."
+            return self.save(state, msg, error=msg)
+        if ef.fingerprint(current) != applied["after_updated_at"]:
+            # F-128: edited since the app's own read-back -> Undo is never safe again.
+            return self.save("attention", FILL_UNDO_EDITED, error=FILL_UNDO_EDITED,
+                             applied={**applied, "after_updated_at": None,
+                                      "status": "edited" if applied.get("status") == "applied"
+                                      else applied.get("status"),
+                                      "edited_since": _now_iso()})
+        try:
+            body = ef.build_put_body(snap)
+        except ValueError as exc:
+            return self.refuse(f"Not undone: {exc}", "attention")
+        self.store.save_estimate_snapshot(self.user_id, self.cart_id, self.est_id, current,
+                                          "before_undo")
+        request = {"method": "PUT", "path": f"/estimates/{self.est_id}", "body": body,
+                   "mode": self.mode, "at": datetime.now(timezone.utc).isoformat(), "undo": True}
+        prior_preview = self.rec.get("preview_id")
+        # F-127: recorded BEFORE the PUT. A job that dies from here on leaves "sending" with
+        # no known state: never "applied", no Undo, Check again only reads.
+        self.save("applying", "Undoing the change in FieldPulse…", preview_id=None,
+                  applied={**applied, "status": "sending", "op": "undo",
+                           "after_updated_at": None},
+                  last={"request": request, "response": None, "http_status": None})
+        if not self.saved:          # F-132
+            return self._gone()
+        status, payload, err, delivered = self._put(body)
+        last = {"request": request, "http_status": status,
+                "response": _clip_response(status, payload) if status is not None else None}
+        if not delivered:
+            msg = f"Not undone: couldn't reach FieldPulse ({err}). Try again."
+            return self.save(state, msg, error=msg, last=last, applied=applied,
+                             preview_id=prior_preview)
+        after = self._read_back()
+        if after is None:
+            diffs = ["The estimate couldn't be read back."]
+        else:
+            try:
+                diffs = ef.restore_diffs(snap, after)
+            except ValueError:
+                diffs = ["The saved copy couldn't be compared."]
+        if not diffs and not err:
+            undone = {**applied, "status": "undone",
+                      "undone_at": datetime.now(timezone.utc).isoformat()}
+            if target_cid == self.int_cid:
+                return self._preview(after, FILL_UNDONE, applied=None, last=last, undone=undone)
+            # Relinked since: the undone estimate is another customer's; preview the current one.
+            self.save("preview", FILL_UNDONE, applied=None, last=last, undone=undone,
+                      estimate=None, plan=None, fingerprint=None, preview_id=None)
+            return self.plan(note=FILL_UNDONE)
+        msg = FILL_UNDO_MISMATCH if not err else f"Undo may not have worked ({err}). {FILL_UNDO_MISMATCH}"
+        if diffs:
+            msg += f" Different: {_diff_text(diffs)}"
+        msg += " Press Undo again, or fix it by hand." if after else f" {FILL_FIX_BY_HAND}"
+        return self.save("attention", msg, error=msg, last={**last, "diffs": diffs},
+                         preview_id=None,
+                         applied={**applied, "status": "undo_unclear",
+                                  "after_updated_at": ef.fingerprint(after) if after else None})
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat()

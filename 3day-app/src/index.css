@@ -1529,6 +1529,18 @@ code { font-size: 12px; overflow-wrap: anywhere; }
 .fp-list-held { background: #e8eef7; color: #2f4f7a; }
 .fp-list-refused { background: #fbe3e1; color: #a0322a; }
 .fp-list-superseded { background: #eceae6; color: #55524c; }
+/* E6 fill estimate (carts) */
+.fp-list-applied { background: #e2f3e8; color: #1e7a45; }
+.fp-list-preview { background: #e8eef7; color: #2f4f7a; }
+.fp-list-working { background: #fbf2cf; color: #856404; }
+.fill-desc { white-space: pre-line; }
+.fill-desc.is-empty { color: #77736c; font-style: italic; }
+.fill-arrow { padding: 0 4px; }
+.fill-flag { display: block; margin-bottom: 2px; }
+.fill-choose, .fill-ambiguous { margin: 8px 0; }
+.fill-choose select, .fill-choice select { max-width: 100%; margin: 4px 8px 4px 0; }
+.fill-choice { margin: 6px 0; }
+.fill-choice label { display: block; font-weight: 600; }
 .doc-flag {
   display: inline-block; margin: 0 4px 2px 0; padding: 1px 6px; border-radius: var(--radius-sm);
   background: #fbf2cf; color: #856404; font-size: 12px; white-space: nowrap;

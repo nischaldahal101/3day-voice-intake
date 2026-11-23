@@ -128,7 +128,7 @@ class FakeCartDB:
                "status": "needs_customer", "fieldpulse_customer_id": None,
                "customer": None, "customer_match": None, "fieldpulse": None,
                "fieldpulse_history": [], "superseded_by": None,
-               "superseded_final_customer": None}
+               "superseded_final_customer": None, "estimate_fill": None}
         self.carts[row["id"]] = row
         return dict(row), True
 
@@ -144,6 +144,11 @@ class FakeCartDB:
                   "match_state": (c["customer_match"] or {}).get("state"),
                   "fieldpulse_status": (c["fieldpulse"] or {}).get("status"),
                   "fieldpulse_at": (c["fieldpulse"] or {}).get("at"),
+                  "fill_state": (c.get("estimate_fill") or {}).get("state"),
+                  "fill_at": (c.get("estimate_fill") or {}).get("at"),
+                  "fill_pending_at": ((c.get("estimate_fill") or {}).get("pending") or {}).get("at"),
+                  "fill_applied": ((c.get("estimate_fill") or {}).get("applied") or {}).get("status")
+                  == "applied",
                   "superseded_by": self._live(c)["superseded_by"]}
                  for c in rows[offset:offset + limit]]
         return {"items": items, "total": len(rows)}
@@ -152,9 +157,13 @@ class FakeCartDB:
         c = self.carts.get(cart_id)
         return self._live(c) if c and c["clerk_user_id"] == user_id else None
 
-    def delete_ferguson_cart(self, user_id, cart_id):
+    def delete_ferguson_cart(self, user_id, cart_id, unresolved=()):
         c = self.get_ferguson_cart(user_id, cart_id)
         if c:
+            applied = (c.get("estimate_fill") or {}).get("applied")
+            if f"cart:{cart_id}" in (self.leases or {}) or (
+                    isinstance(applied, dict) and applied.get("status") in unresolved):
+                raise cp.jobs.CartFillBusy("busy")       # F-132, same rule as the SQL
             del self.carts[cart_id]
         return c
 
@@ -270,13 +279,69 @@ class FakeCartDB:
                 old["superseded_by"] = supersede[1]
         return row["resync"], row["resync_manual"], row["resync_cart_id"]
 
+    # --- E6: jobs.py's fill record / snapshot / lease rules ------------------------------
+    snapshots = None
+    leases = None
+
+    def set_cart_fill(self, user_id, cart_id, record, started_at):
+        c = self.carts.get(cart_id)
+        if not c or c["clerk_user_id"] != user_id:
+            return False
+        new = json.loads(json.dumps(record))
+        old = c.get("estimate_fill") or {}
+        pend = old.get("pending")
+        if isinstance(pend, dict) and str(pend.get("at") or "") > str(started_at or ""):
+            new.update(pending=pend, chosen_estimate_id=old.get("chosen_estimate_id"))
+        c["estimate_fill"] = new
+        return True
+
+    _UNSET = object()
+
+    def set_cart_fill_pending(self, user_id, cart_id, pending, chosen_estimate_id=_UNSET):
+        c = self.carts.get(cart_id)
+        if not c or c["clerk_user_id"] != user_id:
+            return False
+        rec = dict(c.get("estimate_fill") or {})
+        rec["pending"] = json.loads(json.dumps(pending))
+        if chosen_estimate_id is not FakeCartDB._UNSET:
+            rec["chosen_estimate_id"] = chosen_estimate_id
+        c["estimate_fill"] = rec
+        return True
+
+    def save_estimate_snapshot(self, user_id, cart_id, estimate_id, estimate, reason):
+        if self.snapshots is None:
+            self.snapshots = {}
+        sid = len(self.snapshots) + 1
+        self.snapshots[sid] = {"id": sid, "user": user_id, "cart_id": cart_id,
+                               "estimate_id": int(estimate_id), "reason": reason,
+                               "estimate": json.loads(json.dumps(estimate))}
+        return sid
+
+    def get_estimate_snapshot(self, user_id, snapshot_id):
+        s = (self.snapshots or {}).get(int(snapshot_id))
+        return dict(s) if s and s["user"] == user_id else None
+
+    def claim_fill_lease(self, key, holder, seconds):
+        if self.leases is None:
+            self.leases = {}
+        if self.leases.get(key) not in (None, holder):
+            return False
+        self.leases[key] = holder
+        return True
+
+    def release_fill_lease(self, key, holder):
+        if (self.leases or {}).get(key) == holder:
+            del self.leases[key]
+
     def patched(self):
         stack = ExitStack()
         for name in ("get_cart_alias", "ensure_cart_alias", "get_cart_alias_user",
                      "find_cart_by_sha", "create_ferguson_cart", "list_ferguson_carts",
                      "get_ferguson_cart", "delete_ferguson_cart", "set_cart_customer",
                      "claim_cart_slot", "mark_cart_sending", "set_cart_fieldpulse",
-                     "finish_cart_slot", "set_cart_item_types"):
+                     "finish_cart_slot", "set_cart_item_types", "set_cart_fill",
+                     "set_cart_fill_pending", "save_estimate_snapshot", "get_estimate_snapshot",
+                     "claim_fill_lease", "release_fill_lease"):
             stack.enter_context(mock.patch.object(cp.jobs, name, getattr(self, name),
                                                   create=True))
         return stack
@@ -313,10 +378,12 @@ class Base(unittest.TestCase):
         st.enter_context(mock.patch.object(
             cp.queue_setup, "enqueue_cart_match",
             lambda u, c: self.queued.append((u, c)), create=True))
-        self.sends = []                                   # E4 cart sends queued
+        self.sends = []                                   # E6 cart fill jobs queued
+        self.send_expects = []                            # ... and what each one expects
         st.enter_context(mock.patch.object(
-            cp.queue_setup, "enqueue_cart_send",
-            lambda u, c, m=False: self.sends.append((u, c, m)), create=True))
+            cp.queue_setup, "enqueue_cart_fill",
+            lambda u, c, a, ch=None, ex=None: (self.sends.append((u, c, a, ch)),
+                                               self.send_expects.append(ex)), create=True))
         st.enter_context(mock.patch.object(
             cp.customer_source, "list_customers",
             side_effect=AssertionError("customer search outside a match test")))
@@ -835,7 +902,8 @@ class TestCartsForUsers(Base):
             "id": self.a1, "received_at": self.db.carts[self.a1]["received_at"],
             "project_name": "Testproject", "item_count": 2, "subtotal": "1502.76", "ok": True,
             "warning_count": 0, "status": "needs_customer", "customer_name": None,
-            "match_state": "pending", "fieldpulse_state": "not_sent", "superseded_by": None})
+            "match_state": "pending", "fieldpulse_state": "not_sent", "fill_state": "not_filled",
+        "superseded_by": None})
         with self.as_user(USER_B):
             ids = [i["id"] for i in self.client.get("/carts").get_json()["items"]]
         self.assertEqual(ids, [self.b1])
@@ -1183,7 +1251,8 @@ class TestObservability(unittest.TestCase):
         rules = {r.rule for r in orchestrator.app.url_map.iter_rules()}
         for r in ("/inbound/cart", "/carts", "/carts/address", "/carts/<cart_id>",
                   "/carts/<cart_id>/match", "/carts/<cart_id>/customer",
-                  "/carts/<cart_id>/send"):
+                  "/carts/<cart_id>/send", "/carts/<cart_id>/fill",
+                  "/carts/<cart_id>/fill/<action>"):
             self.assertIn(r, rules)
 
 

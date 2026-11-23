@@ -48,8 +48,8 @@ import vendor_documents
 from customer_source import list_catalog_items
 from documents_panel import customer_display_name
 from extractor import ExtractionError, extract_consultation, match_catalog_items
-from fieldpulse_sync import (consultation_reference, sync_cart, sync_consultation,
-                             sync_vendor_materials)
+import fieldpulse_sync
+from fieldpulse_sync import consultation_reference, sync_consultation, sync_vendor_materials
 from jobs import (JobError, get_job, get_vendor_document, save_manual_send,
                   update_job_status, update_vendor_document)
 from observability import init_sentry, report, traced_job
@@ -358,36 +358,29 @@ def match_cart_customer(user_id, cart_id):
     return carts_panel.match_cart(user_id, cart_id)
 
 
-def queue_cart_send(user_id, cart_id, manual=False):
-    """Queue one cart's FieldPulse send (stage E4). Best effort: True if queued."""
-    try:
-        queue_setup.enqueue_cart_send(user_id, cart_id, manual)
-        return True
-    except Exception as exc:  # noqa: BLE001 — Redis down etc.
-        logger.error("[%s] could not queue the cart send: %s", cart_id, type(exc).__name__)
-        report(exc, "Could not queue cart send", job_id=cart_id)
-        return False
+@traced_job
+def fill_cart_estimate(user_id, cart_id, action="plan", choices=None, expect=None):
+    """Stage E6: one step of filling the linked customer's EXISTING estimate from a Ferguson
+    cart (fieldpulse_sync.fill_cart_estimate; never raises): "plan" = read-only preview,
+    "apply" = change only the planned lines' description + unit_cost (cart write-mode gate),
+    "undo" = put the saved copy back. Never creates an estimate or a material list."""
+    import carts_panel   # here, not at import: the worker boots without the cart chain
+    if action in ("plan", "apply"):
+        # Product types (they pick the estimate line): decided ONCE per cart (one Claude call,
+        # stored on the cart) before the first plan, reused by every later plan/apply. AI
+        # trouble -> null types (those products show as "not on the estimate"); only a DB
+        # error raises here, before anything is read or changed.
+        carts_panel.ensure_item_types(user_id, cart_id)
+    out = fieldpulse_sync.fill_cart_estimate(user_id, cart_id, action, choices, expect)
+    logger.info("[%s] cart estimate %s: %s", cart_id, action, out.get("status"))
+    return out.get("status")
 
 
 @traced_job
 def send_cart_to_fieldpulse(user_id, cart_id, manual=False):
-    """Stage E4: send one linked Ferguson cart as a DRAFT estimate + a material list
-    (fieldpulse_sync.sync_cart; never raises, gated by FIELDPULSE_CART_WRITE_MODE, else FIELDPULSE_WRITE_MODE). A run that
-    found the project's slot busy is picked up here as ONE follow-up run for the newest
-    cart that asked (its request stays flagged in the DB until a run claims it)."""
-    import carts_panel   # here, not at import: the worker boots without the cart chain
-    # Product types for the "<Type> - <Room>" titles: decided ONCE per cart (one Claude call,
-    # stored on the cart) BEFORE anything is built, so every send/PUT of this cart uses the
-    # same titles. AI trouble -> null types, the send still goes ahead; only a DB error
-    # raises here (nothing sent; the same DB error would stop the send anyway).
-    carts_panel.ensure_item_types(user_id, cart_id)
-    out = sync_cart(user_id, cart_id, manual=manual)
-    logger.info("[%s] cart FieldPulse send: %s (%s)", cart_id, out.get("status"),
-                "manual" if manual else "automatic")
-    follow = out.get("follow_up")
-    if follow:
-        queue_cart_send(user_id, follow.get("cart_id") or cart_id, bool(follow.get("manual")))
-    return out.get("status")
+    """Stage E4 (retired 2026-11-22): an E4 send still sitting in the queue at deploy time
+    now only makes a read-only E6 preview. Nothing is created in FieldPulse."""
+    return fill_cart_estimate(user_id, cart_id, "plan")
 
 
 def _read_vendor_pdf(doc_id, data, customer_name):
