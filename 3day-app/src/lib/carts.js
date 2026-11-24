@@ -194,6 +194,7 @@ export const FLAG_TEXT = {
   kept_text: 'Your text on this line was kept; the product was added below it',
   no_price: 'No price in the cart, so your cost was not changed',
   already_filled: 'Already filled in',
+  remembered: 'Placed like last time',
 }
 
 export function flagTexts(flags) {
@@ -226,6 +227,23 @@ export function productLabel(p) {
   return name + room
 }
 
+// E6b: the AI's guess for a product, shown next to it in the Fill card.
+export function typeGuessText(p) {
+  const t = p && typeof p === 'object' && typeof p.item_type === 'string' ? p.item_type.trim() : ''
+  return t ? `Looks like: ${t}` : 'Type not identified'
+}
+
+// E6b: the "Which line?" options for one ambiguous product: its own candidates first
+// ("Suggested"), then every other fillable line of the plan (plan.lines; the server already
+// left out the Final Price Adjustment). A plan stored before E6b has no lines: suggested only.
+export function lineOptions(plan, entry) {
+  const ok = (c) => c && typeof c === 'object' && typeof c.key === 'string' && c.key
+  const suggested = (entry && Array.isArray(entry.candidates) ? entry.candidates : []).filter(ok)
+  const seen = new Set(suggested.map((c) => c.key))
+  const all = plan && Array.isArray(plan.lines) ? plan.lines.filter(ok) : []
+  return { suggested, others: all.filter((c) => !seen.has(c.key)) }
+}
+
 // "Cabinet line" key -> "Faucet - Bathroom (Mechanicals / Subcontracts)".
 export function lineLabel(c) {
   if (!c || typeof c !== 'object') return DASH
@@ -252,8 +270,8 @@ export function undoPrompt(applied) {
   const who = typeof a.customer_name === 'string' && a.customer_name.trim() ? a.customer_name.trim() : null
   return 'Undo the change on this estimate?\n\n' +
     `Estimate: ${estimateLabel(est)}\n` + (who ? `Customer: ${who}\n` : '') + '\n' +
-    'It is put back exactly as it was before Apply. If someone edited it since, the app ' +
-    "won't undo it (do it by hand in FieldPulse)."
+    'It is put back exactly as it was before Apply. If someone changed it since (status, ' +
+    "lines, prices or text), the app won't undo it (do it by hand in FieldPulse)."
 }
 
 // F-134: the "Fix it by hand" view (an earlier write that can't be confirmed or was edited
@@ -265,7 +283,14 @@ export function fixByHandText(applied) {
   const id = e.id ?? a.estimate_id
   const label = typeof e.title === 'string' && e.title.trim() ? e.title.trim()
     : (id != null ? `Estimate ${id}` : 'the estimate')
-  return `The app can't undo its earlier change to ${label} automatically. ` +
+  // R6: what was changed in FieldPulse since (plain words from the server), when known.
+  const what = Array.isArray(a.edited_changes)
+    ? a.edited_changes.filter((c) => typeof c === 'string' && c.trim()).map((c) => c.trim()) : []
+  const changed = what.length
+    ? `It was changed in FieldPulse after the app filled it: ${what.slice(0, 5).join('; ')}` +
+      (what.length > 5 ? `; and ${what.length - 5} more.` : '.') + ' '
+    : ''
+  return changed + `The app can't undo its earlier change to ${label} automatically. ` +
     'Fix it by hand in FieldPulse if needed. Before the app changed it, these lines were:'
 }
 

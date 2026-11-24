@@ -6,6 +6,7 @@ Run: /tmp/vi-cartmode/bin/python -m unittest test_estimate_fill
 """
 
 import copy
+import json
 import unittest
 from decimal import Decimal
 
@@ -149,24 +150,39 @@ class TestMatching(unittest.TestCase):
         self.assertEqual(p["matched"], [])
         self.assertIn("another room", p["ambiguous"][0]["reason"])
 
-    def test_none_is_not_on_estimate_never_added(self):
+    def test_no_line_or_no_type_is_pickable_never_added(self):
+        # E6b: no type / no line of that type -> "Which line?" with no suggestion (any line
+        # may be picked, default Skip); nothing is ever added.
         p = self.plan([product("t", "Toilet"), product("x", None), product("y", "Spaceship")])
-        self.assertEqual([n["product"]["ref"] for n in p["not_on_estimate"]], ["t", "x", "y"])
-        self.assertEqual(p["matched"], [])
-        self.assertIn("type couldn't be identified", p["not_on_estimate"][1]["reason"])
+        self.assertEqual([a["product"]["ref"] for a in p["ambiguous"]], ["t", "x", "y"])
+        self.assertEqual([a["candidates"] for a in p["ambiguous"]], [[], [], []])
+        self.assertEqual((p["matched"], p["not_on_estimate"]), ([], []))
+        self.assertIn("type couldn't be identified", p["ambiguous"][1]["reason"])
+        self.assertIn("No Toilet line", p["ambiguous"][0]["reason"])
+        # An estimate with no fillable line at all: still never added.
+        est = bath_estimate()
+        est["line_items"] = [est["line_items"][2]]                 # only the adjustment
+        p = self.plan([product("x", None)], est)
+        self.assertEqual([n["product"]["ref"] for n in p["not_on_estimate"]], ["x"])
+        self.assertEqual(p["lines"], [])
 
     def test_keyword_fallback_skips_mapped_lines(self):
         est = bath_estimate()
         est["line_items"][1]["line_components"].append(comp("Toilet - Comfort Height", 7100001))
         p = self.plan([product("t", "Toilet"), product("u", "Tub")], est)
         self.assertEqual(p["matched"][0]["title"], "Toilet - Comfort Height")
-        # "Tub" never lands on the mapped "Tub/Shower Fixtures and Valve" line.
-        self.assertEqual(p["not_on_estimate"][0]["product"]["ref"], "u")
+        # "Tub" never lands on the mapped "Tub/Shower Fixtures and Valve" line by itself.
+        self.assertEqual(p["ambiguous"][0]["product"]["ref"], "u")
+        self.assertEqual(p["ambiguous"][0]["candidates"], [])
 
     def test_final_price_adjustment_never_matches(self):
         est = bath_estimate()
         p = self.plan([product("x", "Appliance")], est)
-        self.assertEqual(p["not_on_estimate"][0]["product"]["ref"], "x")
+        self.assertEqual(p["ambiguous"][0]["product"]["ref"], "x")
+        self.assertNotIn("2.0", [c["key"] for c in p["lines"]])
+        self.assertEqual(len(p["lines"]), 7)
+        with self.assertRaises(ValueError):
+            self.plan([product("x", "Appliance")], est, choices={"x": "2.0"})
 
     def test_two_products_one_line_both_ambiguous_then_choice(self):
         prods = [product("a", "Shower Valve", model="V-1"), product("b", "Showerhead", model="S-2")]
@@ -180,9 +196,17 @@ class TestMatching(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.plan(prods, choices={"a": "1.0", "b": "1.0"})
         with self.assertRaises(ValueError):
-            self.plan(prods, choices={"a": "0.0"})                    # not a candidate
+            self.plan(prods, choices={"a": "2.0"})                    # the adjustment line
         with self.assertRaises(ValueError):
-            self.plan([product("c", "Faucet", room="Kitchen")], choices={"c": "1.2"})  # not ambiguous
+            self.plan(prods, choices={"a": "9.9"})                    # no such line
+        p3 = self.plan(prods, choices={"a": "0.0", "b": "1.0"})       # E6b: ANY fillable line
+        self.assertEqual({m["product"]["ref"]: m["title"] for m in p3["matched"]},
+                         {"a": "Onyx/Swan Shower w/base", "b": "Tub/Shower Fixtures and Valve"})
+        # E6b: a matched product takes a pick too (same line = confirmed; "x" no such product).
+        same = self.plan([product("c", "Faucet", room="Kitchen")], choices={"c": "1.2"})
+        self.assertTrue(same["matched"][0]["chosen"])
+        with self.assertRaises(ValueError):
+            self.plan([product("c", "Faucet", room="Kitchen")], choices={"x": "1.2"})
 
     def test_blank_template_is_replaced(self):
         p = self.plan([product("c", "Shower Valve", brand="Testbrand", model="TV-9",
@@ -233,6 +257,120 @@ class TestMatching(unittest.TestCase):
         m = self.plan([product("c", "Shower Valve", price="412.5")])["matched"][0]
         self.assertEqual((m["old_unit_cost"], m["new_unit_cost"]), ("300.00", "412.50"))
         self.assertTrue(m["cost_changes"])
+
+
+class TestFewerPicks(unittest.TestCase):
+    """E6b (2026-11-23): every line pickable, the AI guess shown, per-user line memory."""
+
+    def delta_kallista(self, kallista_type):
+        return [product("item0", "Faucet", room="Master Bath", brand="Delta", model="3545-DST",
+                        finish="Chrome", price="210.00"),
+                product("item1", kallista_type, room="Master Bath", brand="Kallista",
+                        model="P24483-CR", finish="Polished Chrome", price="380.00")]
+
+    def test_both_called_faucet_kallista_pickable_onto_valve_line(self):
+        prods = self.delta_kallista("Faucet")
+        p = ef.build_plan(bath_estimate(), prods)
+        self.assertEqual([a["product"]["ref"] for a in p["ambiguous"]], ["item0", "item1"])
+        for a in p["ambiguous"]:
+            self.assertEqual([c["title"] for c in a["candidates"]], ["Faucet - Bathroom"])
+            self.assertEqual(a["product"]["item_type"], "Faucet")
+        keys = {c["title"]: c["key"] for c in p["lines"]}
+        p2 = ef.build_plan(bath_estimate(), prods,
+                           {"item0": keys["Faucet - Bathroom"],
+                            "item1": keys["Tub/Shower Fixtures and Valve"]})
+        got = {m["product"]["ref"]: m["title"] for m in p2["matched"]}
+        self.assertEqual(got, {"item0": "Faucet - Bathroom",
+                               "item1": "Tub/Shower Fixtures and Valve"})
+        self.assertEqual(ef.picks_to_remember(p2), {"delta|3545 dst": 8880612,
+                                                    "kallista|p24483 cr": 8880618})
+
+    def test_kallista_not_identified_delta_matched_zero_picks(self):
+        p = ef.build_plan(bath_estimate(), self.delta_kallista(None))
+        self.assertEqual([(m["product"]["ref"], m["title"]) for m in p["matched"]],
+                         [("item0", "Faucet - Bathroom")])
+        a = p["ambiguous"][0]
+        self.assertEqual((a["product"]["ref"], a["candidates"]), ("item1", []))
+        self.assertIsNone(a["product"]["item_type"])
+        keys = {c["title"]: c["key"] for c in p["lines"]}
+        p2 = ef.build_plan(bath_estimate(), self.delta_kallista(None),
+                           {"item1": keys["Tub/Shower Fixtures and Valve"]})
+        self.assertEqual(len(p2["matched"]), 2)
+        with self.assertRaises(ValueError):            # the faucet line is Delta's
+            ef.build_plan(bath_estimate(), self.delta_kallista(None),
+                          {"item1": keys["Faucet - Bathroom"]})
+
+    def test_remembered_line_beats_the_ai_type(self):
+        mem = {ef.memory_key("Kallista", "P24483-CR"): 8880618}
+        p = ef.build_plan(bath_estimate(), self.delta_kallista("Faucet"), remembered=mem)
+        got = {m["product"]["ref"]: (m["title"], m["flags"][:1]) for m in p["matched"]}
+        self.assertEqual(got, {"item0": ("Faucet - Bathroom", []),
+                               "item1": ("Tub/Shower Fixtures and Valve", ["remembered"])})
+        self.assertEqual(p["ambiguous"], [])
+        self.assertEqual(p["memory"], mem)
+        self.assertEqual(ef.picks_to_remember(p), {})           # not a user pick
+        # Not on this estimate -> the type decides as before; memory for others is dropped.
+        est = bath_estimate()
+        del est["line_items"][1]["line_components"][0]
+        p = ef.build_plan(est, self.delta_kallista("Faucet"),
+                          remembered={**mem, "other|x 1": 8880603})
+        self.assertEqual(p["memory"], mem)
+        self.assertEqual([a["product"]["ref"] for a in p["ambiguous"]], ["item0", "item1"])
+
+    def test_remembered_room_narrowing(self):
+        mem = {ef.memory_key("Testbrand", "TB-100"): 8880612}
+        est = bath_estimate()
+        comps = est["line_items"][1]["line_components"]
+        comps.append(comp("Faucet - Bathroom", 8880612, ""))
+        comps[-1]["title"] = "Faucet - Kitchen island"          # same item id, kitchen title
+        p = ef.build_plan(est, [product("a", None, room="Kitchen")], remembered=mem)
+        self.assertEqual(p["matched"][0]["title"], "Faucet - Kitchen island")
+        self.assertIn("remembered", p["matched"][0]["flags"])
+        p = ef.build_plan(est, [product("a", None, room="Upstairs")], remembered=mem)
+        self.assertEqual(len(p["ambiguous"][0]["candidates"]), 2)
+        self.assertIn("last time", p["ambiguous"][0]["reason"])
+
+    def test_matched_row_can_move_skip_and_free_its_line(self):
+        prods = [product("a", "Faucet", room="Bath", brand="Delta", model="3545-DST"),
+                 product("b", "Shower Valve", brand="Kallista", model="P24483-CR")]
+        p = ef.build_plan(bath_estimate(), prods)
+        keys = {m["product"]["ref"]: m["key"] for m in p["matched"]}
+        self.assertEqual(keys, {"a": "1.1", "b": "1.0"})
+        # Swap them: each move frees the line the other takes.
+        sw = ef.build_plan(bath_estimate(), prods, {"a": "1.0", "b": "1.1"})
+        self.assertEqual({m["product"]["ref"]: m["title"] for m in sw["matched"]},
+                         {"a": "Tub/Shower Fixtures and Valve", "b": "Faucet - Bathroom"})
+        self.assertTrue(all(m["chosen"] for m in sw["matched"]))
+        self.assertEqual(ef.picks_to_remember(sw), {"delta|3545 dst": 8880618,
+                                                    "kallista|p24483 cr": 8880612})
+        # Move onto a line another (unmoved) product keeps -> refused.
+        with self.assertRaises(ValueError):
+            ef.build_plan(bath_estimate(), prods, {"a": "1.0"})
+        # Move onto a free line; skip; the adjustment / unknown keys refused.
+        mv = ef.build_plan(bath_estimate(), prods, {"a": "0.1"})
+        self.assertEqual({m["product"]["ref"]: m["title"] for m in mv["matched"]},
+                         {"a": "Niche", "b": "Tub/Shower Fixtures and Valve"})
+        sk = ef.build_plan(bath_estimate(), prods, {"b": "skip"})
+        self.assertEqual([x["product"]["ref"] for x in sk["skipped"]], ["b"])
+        self.assertEqual(ef.picks_to_remember(sk), {})
+        for bad in ("2.0", "9.9", 5):
+            with self.assertRaises(ValueError):
+                ef.build_plan(bath_estimate(), prods, {"a": bad})
+        # A remembered match moved by the user loses the "remembered" flag.
+        mem = {ef.memory_key("Delta", "3545-DST"): 8880612}
+        r = ef.build_plan(bath_estimate(), prods, {"a": "0.1"}, remembered=mem)
+        m = next(x for x in r["matched"] if x["product"]["ref"] == "a")
+        self.assertNotIn("remembered", m["flags"])
+
+    def test_memory_key_and_bad_memory(self):
+        self.assertEqual(ef.memory_key(" Delta ", "3545-DST"), "delta|3545 dst")
+        self.assertEqual(ef.memory_key(None, "3545 dst"), "|3545 dst")
+        self.assertIsNone(ef.memory_key("Delta", None))
+        self.assertIsNone(ef.memory_key("Delta", " - "))
+        bad = {ef.memory_key("Testbrand", "TB-100"): ef.FINAL_ADJUSTMENT_ITEM_ID}
+        p = ef.build_plan(bath_estimate(), [product("a", "Faucet", room="Bath")], remembered=bad)
+        self.assertEqual(p["memory"], {})
+        self.assertEqual(p["matched"][0]["flags"], [])
 
 
 class TestPutBody(unittest.TestCase):
@@ -336,9 +474,57 @@ class TestCheck(unittest.TestCase):
         self.assertNotEqual(ef.check_unchanged(before, None), [])
 
     def test_bodies_match_numbers_as_numbers(self):
-        a = {"x": "100.00", "l": [{"q": 1}]}
-        self.assertTrue(ef.bodies_match(a, {"x": 100, "l": [{"q": "1"}]}))
-        self.assertFalse(ef.bodies_match(a, {"x": "100.01", "l": [{"q": 1}]}))
+        a = {"tax_rate": "7.00", "line_items": [{"line_components": [{"quantity": 1}]}]}
+        self.assertTrue(ef.bodies_match(
+            a, {"tax_rate": 7, "line_items": [{"line_components": [{"quantity": "1"}]}]}))
+        self.assertFalse(ef.bodies_match(
+            a, {"tax_rate": "7.01", "line_items": [{"line_components": [{"quantity": 1}]}]}))
+
+    def test_f136_text_fields_compare_as_exact_text(self):
+        # F-136: numeric-looking TEXT is text; only number fields are numbers.
+        self.assertFalse(ef.bodies_match({"reference": "123"}, {"reference": "00123"}))
+        self.assertFalse(ef.bodies_match("123", "00123", "reference"))
+        self.assertFalse(ef.bodies_match("1.50", "1.5", "notes"))
+        self.assertTrue(ef.bodies_match(" 123\r\n", "123", "reference"))   # outer spaces only
+        self.assertTrue(ef.bodies_match(None, "", "notes"))
+        self.assertTrue(ef.bodies_match(123, "123", "sku"))      # same text, other JSON type
+        # Money / quantity / ids keep FieldPulse's number formatting tolerance.
+        for key, a, b in (("unit_cost", "250.00", 250), ("unit_price", "1800", 1800.0),
+                          ("quantity", "1", 1), ("item_id", "8880612", 8880612),
+                          ("tax_rate", "7.00", 7), ("due_date", "1767225600", 1767225600),
+                          ("total", "18500.00", 18500)):
+            with self.subTest(key=key):
+                self.assertTrue(ef.bodies_match(a, b, key))
+        self.assertFalse(ef.bodies_match("250.00", "250.01", "unit_cost"))
+        # Flags: 1 == true, "false" == false.
+        self.assertTrue(ef.bodies_match(True, 1, "taxable"))
+        self.assertTrue(ef.bodies_match("false", False, "is_hidden"))
+        self.assertFalse(ef.bodies_match(True, False, "is_optional"))
+
+    def test_f136_check_unchanged_sku_title_leading_zeros(self):
+        before = bath_estimate()
+        before["line_items"][0]["line_components"][1]["sku"] = "123"
+        after = copy.deepcopy(before)
+        after["line_items"][0]["line_components"][1]["sku"] = "00123"
+        self.assertTrue(any("SKU" in d for d in ef.check_unchanged(before, after)))
+        after = copy.deepcopy(before)
+        after["line_items"][0]["line_components"][1]["unit_price"] = 200   # "200.00" echo
+        after["line_items"][0]["line_components"][1]["unit_cost"] = 100.0
+        self.assertEqual(ef.check_unchanged(before, after), [])
+
+    def test_f136_restore_diffs_reference_and_description(self):
+        saved = bath_estimate(reference="123")
+        saved["line_items"][0]["line_components"][1]["description"] = "123"
+        after = copy.deepcopy(saved)
+        after["reference"] = "00123"
+        self.assertTrue(any(d.startswith("reference") for d in ef.restore_diffs(saved, after)))
+        after = copy.deepcopy(saved)
+        after["line_items"][0]["line_components"][1]["description"] = "00123"
+        self.assertNotEqual(ef.restore_diffs(saved, after), [])
+        after = copy.deepcopy(saved)
+        after["tax_rate"] = 7                                 # number echo, not a difference
+        after["line_items"][0]["line_components"][1]["unit_cost"] = 100
+        self.assertEqual(ef.restore_diffs(saved, after), [])
 
     def test_unwrap_and_pages(self):
         self.assertEqual(ef.unwrap({"error": False, "response": {"id": 5}}), {"id": 5})
@@ -474,6 +660,106 @@ class TestRound4Checks(unittest.TestCase):
                 if c.get("sku") is None:
                     c["sku"] = ""
         self.assertEqual(ef.check_unchanged(self.saved, a), [])
+
+
+class TestR6ContentChanges(unittest.TestCase):
+    """R6: "did anyone change the content" (updated_at and fields outside the PUT body
+    ignored), in plain words."""
+
+    def setUp(self):
+        self.est = bath_estimate(status_id=ef.SENT_STATUS)
+        self.written = ef.written_content(self.est)
+
+    def changes(self, **edit):
+        cur = copy.deepcopy(self.est)
+        cur.update(edit)
+        return cur, ef.content_changes(self.written, cur)
+
+    def comp_of(self, est, title):
+        return next(c for ln in est["line_items"] for c in ln["line_components"]
+                    if c["title"] == title)
+
+    def test_written_is_json_safe_and_has_the_checked_fields(self):
+        self.assertEqual(json.loads(json.dumps(self.written)), self.written)
+        self.assertEqual(self.written["status_id"], ef.SENT_STATUS)
+        self.assertEqual(self.written["total"], "18500.00")
+        self.assertIsNone(ef.written_content({"line_items": []}))       # no tax rate
+        self.assertIsNone(ef.written_content(None))
+
+    def test_sync_bump_and_fields_outside_the_body_are_not_changes(self):
+        cur, ch = self.changes(updated_at="2026-11-23 18:00:00", qbo_sync_token="7",
+                               cost_total="9999.00", contract_id=1, created_at="x")
+        self.assertEqual(ch, [])
+        for ln in cur["line_items"]:                 # regenerated row ids don't count
+            for i, c in enumerate(ln["line_components"]):
+                c["id"] = 5550000 + i
+        self.assertEqual(ef.content_changes(self.written, cur), [])
+        # Same values in other spellings (FieldPulse echo): not a change either.
+        cur["tax_rate"] = 7
+        self.comp_of(cur, "Niche")["unit_cost"] = 100
+        self.assertEqual(ef.content_changes(self.written, cur), [])
+
+    def test_status_change_named_plainly(self):
+        _cur, ch = self.changes(status_id=ef.ACCEPTED_STATUS)
+        self.assertEqual(ch, ["the status changed (Sent → Accepted)"])
+
+    def test_line_text_cost_price_and_counts(self):
+        cur = copy.deepcopy(self.est)
+        self.comp_of(cur, "Faucet - Bathroom")["description"] = "Mike's own words"
+        self.comp_of(cur, "Niche")["unit_cost"] = "120.00"
+        self.comp_of(cur, "Plumbing")["unit_price"] = "1900.00"
+        cur["total"] = "18600.00"
+        ch = ef.content_changes(self.written, cur)
+        self.assertIn("the Faucet - Bathroom line's text changed", ch)
+        self.assertIn("the Niche line's my price changed ($100.00 → $120.00)", ch)
+        self.assertIn("the Plumbing line's price changed ($1800.00 → $1900.00)", ch)
+        self.assertIn("the total changed ($18500.00 → $18600.00)", ch)
+        cur = copy.deepcopy(self.est)
+        cur["line_items"][1]["line_components"].pop()
+        self.assertEqual(ef.content_changes(self.written, cur),
+                         ["a line was added to or removed from the Mechanicals / Subcontracts group"])
+        cur = copy.deepcopy(self.est)
+        cur["line_items"].pop()
+        self.assertEqual(ef.content_changes(self.written, cur),
+                         ["a group of lines was added or removed (3 → 2 groups)"])
+
+    def test_other_body_fields_and_deleted(self):
+        _cur, ch = self.changes(notes="New customer note", due_date="2026-12-31")
+        self.assertEqual(ch, ["the due date changed", "the notes changed"])
+        self.assertEqual(ef.content_changes(self.written, None), ["the estimate was deleted"])
+        self.assertEqual(self.changes(deleted_at="2026-11-23 10:00:00")[1],
+                         ["the estimate was deleted"])
+        with self.assertRaises(ValueError):
+            ef.content_changes({"total": 1}, self.est)
+
+    def test_f136_numeric_looking_text_is_a_change(self):
+        est = bath_estimate(status_id=ef.SENT_STATUS, reference="123")
+        self.comp_of(est, "Niche")["sku"] = "123"
+        self.comp_of(est, "Niche")["description"] = "123"
+        written = ef.written_content(est)
+        for field, label in (("reference", "the reference changed"),):
+            cur = copy.deepcopy(est)
+            cur[field] = "00123"
+            self.assertEqual(ef.content_changes(written, cur), [label])
+        cur = copy.deepcopy(est)
+        self.comp_of(cur, "Niche")["sku"] = "00123"
+        self.assertEqual(ef.content_changes(written, cur),
+                         ["the Niche line's item details changed"])
+        cur = copy.deepcopy(est)
+        self.comp_of(cur, "Niche")["description"] = "00123"
+        self.assertEqual(ef.content_changes(written, cur), ["the Niche line's text changed"])
+        # Money in FieldPulse's other spelling is still not a change.
+        cur = copy.deepcopy(est)
+        self.comp_of(cur, "Niche")["unit_cost"] = 100
+        self.comp_of(cur, "Niche")["unit_price"] = "200"
+        cur["total"] = 18500
+        self.assertEqual(ef.content_changes(written, cur), [])
+
+    def test_changes_text(self):
+        self.assertEqual(ef.changes_text(["a"]), "a")
+        self.assertEqual(ef.changes_text(["a", "b", "c", "d", "e"]),
+                         "a; b; c; and 2 more changes")
+        self.assertEqual(ef.changes_text(["a", "b", "c", "d"]), "a; b; c; and 1 more change")
 
 
 if __name__ == "__main__":

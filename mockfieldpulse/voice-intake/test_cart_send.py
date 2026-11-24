@@ -333,7 +333,8 @@ class TestApply(Base):
         url = f"/carts/{cart}/fill/apply"
         b = lambda ch: self.screen_body("apply", cart, choices=ch)  # noqa: E731
         self.assertEqual(self.post(url, body=b({"item1": "9.9"}))[0], 400)
-        self.assertEqual(self.post(url, body=b({"item0": "1.2"}))[0], 400)
+        self.assertEqual(self.post(url, body=b({"item0": "1.2", "item1": "1.2"}))[0], 400)
+        self.assertEqual(self.post(url, body=b({"item9": "1.2"}))[0], 400)       # no such product
         self.assertEqual(self.post(url, body=b({"item1": "1.1"}))[0], 400)  # taken
         code, _ = self.post(url, body=b({"item1": "1.2"}))
         self.assertEqual(code, 202)
@@ -453,9 +454,13 @@ class TestUndo(Base):
 
     def test_undo_refused_when_edited_since(self):
         self.applied()
-        self.stored()["updated_at"] = "2026-11-22 11:59:00"
+        # R6: a CONTENT change (Mike accepted it in FieldPulse), not just an updated_at bump.
+        self.stored().update(updated_at="2026-11-22 11:59:00", status_id=ef.SENT_STATUS)
         out = self.run_fill("undo")
-        self.assertEqual(self.rec()["error"], fs.FILL_UNDO_EDITED)
+        self.assertEqual(self.rec()["error"], fs.FILL_UNDO_EDITED_WHAT.format(
+            what="the status changed (Accepted → Sent)"))
+        self.assertEqual(self.rec()["applied"]["edited_changes"],
+                         ["the status changed (Accepted → Sent)"])
         self.assertEqual(out["status"], "attention")
         self.assertEqual(self.fp.puts(), [])
         view = self.detail()["fill"]
@@ -733,7 +738,9 @@ class TestItemTypes(Base):
                 self.assertEqual([it["item_type"] for it in parsed["items"]], [None, None])
         self.fp.add(estimate(901, CID_INT))
         self.assertEqual(fs.fill_cart_estimate(tc.USER_A, self.c1, "plan")["status"], "preview")
-        self.assertEqual(len(self.rec()["plan"]["not_on_estimate"]), 2)   # no type -> not matched
+        plan = self.rec()["plan"]                         # no type -> not matched, pickable
+        self.assertEqual((len(plan["ambiguous"]), plan["matched"]), (2, []))
+        self.assertTrue(all(a["candidates"] == [] for a in plan["ambiguous"]))
 
     def test_no_api_key_is_unavailable(self):
         import sys
@@ -1128,7 +1135,7 @@ class TestRound3Findings(Base):
 
     def test_f128_edit_after_a_verified_apply_removes_undo_for_good(self):
         self.applied_ok()
-        self.stored()["updated_at"] = "2026-11-22 12:30:00"
+        self.stored().update(updated_at="2026-11-22 12:30:00", notes="Mike's note")
         self.run_fill("undo")
         self.assertEqual(self.fp.puts()[1:], [])
         view = self.detail()["fill"]
@@ -1345,7 +1352,7 @@ class TestRound4Findings(Base):
     def test_f131_refused_undo_after_an_edit_is_not_applied_either(self):
         self.planned()
         self.run_fill("apply")
-        self.stored()["updated_at"] = "2026-11-22 12:30:00"
+        self.stored().update(updated_at="2026-11-22 12:30:00", reference="QBO-1")
         self.assertEqual(self.run_fill("undo")["status"], "attention")
         f = self.detail()["fill"]
         self.assertFalse(f["verified"])
@@ -1383,7 +1390,7 @@ class TestRound4Findings(Base):
         code, _ = self.post(f"/carts/{self.c1}/customer", body={"customer_id": 102},
                             customers=[{"id": 102, "display_name": "Other customer"}])
         self.assertEqual(code, 200)
-        self.stored().update(updated_at="2026-11-23 12:00:00")
+        self.stored().update(updated_at="2026-11-23 12:00:00", total="20000.00")
         self.fp.list_error = (503, {"error": True})
         self.fp.calls.clear()
         self.run_fill("plan")
@@ -1415,7 +1422,7 @@ class TestRound4Findings(Base):
         """The edited record is in the store (request still pending) BEFORE the list read."""
         self.planned()
         self.assertEqual(self.run_fill("apply")["status"], "applied")
-        self.stored()["updated_at"] = "2026-11-23 12:00:00"
+        self.stored().update(updated_at="2026-11-23 12:00:00", status_id=ef.SENT_STATUS)
         original = self.fp.__call__
         seen = []
 
@@ -1507,6 +1514,363 @@ class TestRound4Findings(Base):
                 f = self.detail()["fill"]
                 self.assertFalse(f["verified"])
                 self.assertEqual(len(self.fp.puts()), 2)            # Apply + automatic restore
+
+
+class TestE6bFewerPicks(Base):
+    """E6b: any fillable line is pickable; a verified Apply's picks are remembered per user
+    (brand+model -> item id) and used ahead of the AI type in the next plan."""
+    KEY = "otherbrand co|ob 200 nodrain"
+
+    def ambiguous_cart(self):
+        cart = self.new_cart(types=("Faucet", "Faucet"))
+        self.cart(cart)["parsed"]["items"][1]["room"] = "Upstairs"     # no room hint
+        if 901 not in self.fp.estimates:
+            self.fp.add(estimate(901, CID_INT))
+        self.assertEqual(self.run_fill("plan", cart_id=cart)["status"], "preview")
+        self.assertEqual([a["product"]["ref"] for a in self.rec(cart)["plan"]["ambiguous"]],
+                         ["item1"])
+        return cart
+
+    def memory(self):
+        return dict(self.db.memory or {})
+
+    def test_route_accepts_any_fillable_line_refuses_adjustment_and_unknown(self):
+        cart = self.ambiguous_cart()
+        plan = self.rec(cart)["plan"]
+        self.assertNotIn("2.0", {c["key"] for c in plan["lines"]})
+        url = f"/carts/{cart}/fill/apply"
+        b = lambda ch: self.screen_body("apply", cart, choices=ch)  # noqa: E731
+        self.assertEqual(self.post(url, body=b({"item1": "2.0"}))[0], 400)    # adjustment
+        self.assertEqual(self.post(url, body=b({"item1": "7.7"}))[0], 400)    # unknown
+        self.assertEqual(self.post(url, body=b({"item1": "1.1"}))[0], 400)    # item0's line
+        code, _ = self.post(url, body=b({"item1": "1.0"}))     # not a suggestion: allowed
+        self.assertEqual(code, 202)
+        self.assertEqual(self.run_fill("apply", {"item1": "1.0"}, cart_id=cart)["status"],
+                         "applied")
+        self.assertEqual(self.comp(901, "Tub/Shower Fixtures and Valve")["description"],
+                         "Brand- Otherbrand Co\nModel- OB-200-NODRAIN\nColor- Polished White")
+        self.assertEqual(self.memory(), {(tc.USER_A, self.KEY): 8880618})
+        self.assertEqual({m for m, _ in self.fp.methods()}, {"GET", "PUT"})    # never POST
+
+    def test_memory_only_after_verified_apply_and_used_next_plan(self):
+        cart = self.ambiguous_cart()
+        # dry run: recorded, nothing remembered
+        with mock.patch.dict(os.environ, {"FIELDPULSE_CART_WRITE_MODE": "dry_run"}):
+            self.assertEqual(self.run_fill("apply", {"item1": "1.2"}, cart_id=cart)["status"],
+                             "dry_run")
+        self.assertEqual(self.memory(), {})
+        # refused by the gate: nothing remembered
+        with mock.patch.dict(os.environ, {"FIELDPULSE_CART_WRITE_MODE": "test_customer_only",
+                                          "FIELDPULSE_TEST_CUSTOMER_ID": "999"}):
+            self.assertEqual(self.run_fill("apply", {"item1": "1.2"}, cart_id=cart)["status"],
+                             "refused")
+        self.assertEqual(self.memory(), {})
+        # written but the read-back differs (unverified): nothing remembered
+        def drift(e):
+            e["line_items"][1]["line_components"][2]["description"] = "FieldPulse ate it"
+        self.fp.after_put = drift
+        self.assertEqual(self.run_fill("apply", {"item1": "1.2"}, cart_id=cart)["status"],
+                         "attention")
+        self.fp.after_put = None
+        self.assertEqual(self.rec(cart)["applied"]["status"], "differs")
+        self.assertEqual(self.memory(), {})
+        # A fresh estimate + a verified Apply: remembered.
+        self.fp.estimates.clear()
+        self.fp.add(estimate(901, CID_INT))
+        self.db.carts.pop(cart)
+        cart = self.ambiguous_cart()
+        self.assertEqual(self.run_fill("apply", {"item1": "1.2"}, cart_id=cart)["status"],
+                         "applied")
+        self.assertEqual(self.memory(), {(tc.USER_A, self.KEY): 8880607})
+        # Next cart, same products: placed like last time, zero picks.
+        self.fp.estimates.clear()
+        self.fp.add(estimate(901, CID_INT))
+        nxt = self.new_cart(types=("Faucet", "Faucet"))
+        self.cart(nxt)["parsed"]["items"][1]["room"] = "Upstairs"
+        self.assertEqual(self.run_fill("plan", cart_id=nxt)["status"], "preview")
+        plan = self.rec(nxt)["plan"]
+        self.assertEqual(plan["ambiguous"], [])
+        m = next(x for x in plan["matched"] if x["product"]["ref"] == "item1")
+        self.assertEqual((m["title"], m["flags"][0]), ("Faucet - Kitchen", "remembered"))
+        self.assertEqual(plan["memory"], {self.KEY: 8880607})
+        # Apply uses the plan's stored memory, not a fresh read (memory changed meanwhile).
+        self.db.memory[(tc.USER_A, self.KEY)] = 8880618
+        self.assertEqual(self.run_fill("apply", cart_id=nxt)["status"], "applied")
+        self.assertEqual(self.comp(901, "Faucet - Kitchen")["description"],
+                         "Brand- Otherbrand Co\nModel- OB-200-NODRAIN\nColor- Polished White")
+        # Another user has no memory.
+        self.assertEqual(self.db.get_fill_memory("user_other", [self.KEY]), {})
+
+    def test_matched_row_moved_by_user_route_worker_and_memory(self):
+        cart = self.ambiguous_cart()                    # item0 matched on 1.1, item1 "Which line?"
+        url = f"/carts/{cart}/fill/apply"
+        b = lambda ch: self.screen_body("apply", cart, choices=ch)  # noqa: E731
+        self.assertEqual(self.post(url, body=b({"item0": "2.0"}))[0], 400)       # adjustment
+        self.assertEqual(self.post(url, body=b({"item0": "0.0", "item1": "0.0"}))[0], 400)
+        # Moving item0 frees 1.1, so item1 may take it in the same Apply.
+        code, _ = self.post(url, body=b({"item0": "1.0", "item1": "1.1"}))
+        self.assertEqual(code, 202)
+        out = self.run_fill("apply", {"item0": "1.0", "item1": "1.1"}, cart_id=cart)
+        self.assertEqual(out["status"], "applied")
+        self.assertEqual(self.comp(901, "Tub/Shower Fixtures and Valve")["description"],
+                         "Brand- Testbrand\nModel- TB-100\nColor- White")
+        self.assertEqual(self.comp(901, "Faucet - Bathroom")["description"],
+                         "Brand- Otherbrand Co\nModel- OB-200-NODRAIN\nColor- Polished White")
+        mem = self.memory()
+        self.assertEqual(mem[(tc.USER_A, self.KEY)], 8880612)
+        self.assertEqual(mem[(tc.USER_A, "testbrand|tb 100")], 8880618)    # moved row = user pick
+
+    def test_no_picks_payload_unchanged_and_plain_message(self):
+        cart = self.ambiguous_cart()
+        msg = self.rec(cart)["message"]
+        self.assertEqual(msg, "Preview ready: 1 line to fill; 1 product needs you to pick its "
+                              "line (skipped if you don't). Nothing is changed until you press "
+                              "Apply.")
+        self.assertEqual(self.post(f"/carts/{cart}/fill/apply",
+                                   body=self.screen_body("apply", cart, choices={}))[0], 202)
+        self.assertEqual(self.sends[-1][3], {})
+        self.assertEqual(self.run_fill("apply", {}, cart_id=cart)["status"], "applied")
+        self.assertEqual(self.memory(), {})                 # no user pick -> nothing stored
+
+    def test_preview_message_counts_only_real_decisions(self):
+        m = fs._preview_message
+        self.assertEqual(m({"change_count": 2, "ambiguous": [{"candidates": []}]}),
+                         "Preview ready: 2 lines to fill; 1 product has no suggested line and "
+                         "will be skipped unless you pick one. Apply works without any picks. "
+                         "Nothing is changed until you press Apply.")
+        self.assertEqual(m({"change_count": 1, "ambiguous": []}),
+                         "Preview ready: 1 line to fill. Apply works without any picks. "
+                         "Nothing is changed until you press Apply.")
+        t = m({"change_count": 0, "ambiguous": [{"candidates": [{"key": "1.1"}]},
+                                                {"candidates": [{"key": "1.1"}]},
+                                                {"candidates": []}, {"candidates": []}]})
+        self.assertIn("2 products need you to pick their line", t)
+        self.assertIn("2 products have no suggested line", t)
+        self.assertNotIn("without any picks", t)
+
+    def test_memory_read_failure_falls_back_to_type(self):
+        with mock.patch.object(self.db, "get_fill_memory", side_effect=RuntimeError("db")):
+            cart = self.ambiguous_cart()
+        self.assertEqual(self.rec(cart)["plan"]["memory"], {})
+
+
+class TestR6ContentRule(Base):
+    """R6 (AITEST 2026-11-23): the QuickBooks sync bumps updated_at after a verified Apply.
+    Undo / Check again ask "did anyone change the CONTENT", not "was it touched"."""
+
+    def applied(self, status=ef.ACCEPTED_STATUS):
+        self.fp.add(estimate(901, CID_INT, status=status))
+        self.run_fill("plan")
+        self.assertEqual(self.run_fill("apply")["status"], "applied")
+        self.assertIsInstance(self.rec()["applied"]["written"], dict)
+        self.n_puts = len(self.fp.puts())
+
+    def sync_bump(self):
+        self.stored().update(updated_at="2026-11-23 18:00:00", qbo_sync_token="42",
+                             cost_total="1.00")
+
+    def assert_undo_refused(self, what):
+        out = self.run_fill("undo")
+        self.assertEqual(out["status"], "attention")
+        self.assertEqual(len(self.fp.puts()), self.n_puts)            # nothing written
+        msg = self.rec()["error"]
+        self.assertIn(what, msg)
+        self.assertTrue(any(what in c for c in self.rec()["applied"]["edited_changes"]))
+        self.assertTrue(msg.startswith("The estimate was edited after the app changed it ("))
+        f = self.detail()["fill"]
+        self.assertEqual(f["applied"]["status"], "edited")
+        self.assertFalse(f["can_undo"])
+        self.assertTrue(f["fix_by_hand"])
+        self.assertTrue(any(what in c for c in f["applied"]["edited_changes"]))
+        self.assertIn(what, f["error"])                                # shown on the card
+
+    def test_written_is_the_verified_read_back(self):
+        self.applied()
+        self.assertTrue(ef.bodies_match(self.rec()["applied"]["written"]["body"],
+                                        ef.build_put_body(self.stored())))
+        self.assertEqual(ef.content_changes(self.rec()["applied"]["written"], self.stored()), [])
+
+    def test_sync_bump_check_again_keeps_applied_then_undo_works(self):
+        self.applied()
+        self.sync_bump()
+        self.run_fill("plan")
+        f = self.detail()["fill"]
+        self.assertEqual(f["applied"]["status"], "applied")
+        self.assertTrue(f["verified"])
+        self.assertTrue(f["can_undo"])
+        self.assertFalse(f["fix_by_hand"])
+        self.assertNotIn("edited_since", self.rec()["applied"])
+        self.assertEqual(self.post(f"/carts/{self.c1}/fill/undo",
+                                   body=self.screen_body("undo"))[0], 202)
+        out = self.run_fill("undo")
+        self.assertEqual(out["status"], "preview")
+        self.assertEqual(self.rec()["message"], fs.FILL_UNDONE)
+        self.assertEqual(self.fp.puts()[-1], ef.build_put_body(
+            estimate(901, CID_INT)))                                    # the saved copy
+        self.assertEqual([v["reason"] for v in self.db.snapshots.values()],
+                         ["before_apply", "before_undo"])
+
+    def test_sync_bump_then_undo_without_check_again(self):
+        self.applied()
+        self.sync_bump()
+        self.assertEqual(self.run_fill("undo")["status"], "preview")
+        self.assertEqual(self.rec()["message"], fs.FILL_UNDONE)
+
+    def test_status_change_sent_to_accepted_refused_and_named(self):
+        self.applied(status=ef.SENT_STATUS)
+        self.stored().update(status_id=ef.ACCEPTED_STATUS, updated_at="2026-11-23 18:00:00")
+        self.assert_undo_refused("the status changed (Sent → Accepted)")
+
+    def test_description_change_refused(self):
+        self.applied()
+        self.sync_bump()
+        self.comp(901, "Faucet - Bathroom")["description"] = "Mike rewrote this"
+        self.assert_undo_refused("the Faucet - Bathroom line's text changed")
+
+    def test_unit_cost_change_refused(self):
+        self.applied()
+        self.comp(901, "Faucet - Bathroom")["unit_cost"] = "1.00"
+        self.assert_undo_refused("the Faucet - Bathroom line's my price changed")
+
+    def test_unit_price_change_refused(self):
+        self.applied()
+        self.comp(901, "Plumbing")["unit_price"] = "1.00"
+        self.assert_undo_refused("the Plumbing line's price changed ($1800.00 → $1.00)")
+
+    def test_line_count_change_refused(self):
+        self.applied()
+        self.stored()["line_items"][1]["line_components"].pop()
+        self.assert_undo_refused("a line was added to or removed from the Mechanicals / "
+                                 "Subcontracts group")
+
+    def test_check_again_content_change_marks_edited_and_names_it(self):
+        self.applied()
+        self.stored().update(status_id=ef.SENT_STATUS, updated_at="2026-11-23 18:00:00")
+        self.run_fill("plan")
+        f = self.detail()["fill"]
+        self.assertEqual(f["applied"]["status"], "edited")
+        self.assertFalse(f["can_undo"])
+        self.assertTrue(f["fix_by_hand"])
+        self.assertIn("the status changed (Accepted → Sent)", f["message"])
+        self.assertEqual(f["applied"]["edited_changes"], ["the status changed (Accepted → Sent)"])
+        # Never offered again, even once the content is back.
+        self.stored()["status_id"] = ef.ACCEPTED_STATUS
+        self.run_fill("plan")
+        self.assertFalse(self.detail()["fill"]["can_undo"])
+
+    def test_check_again_deleted_estimate_named(self):
+        self.applied()
+        self.stored()["deleted_at"] = "2026-11-23 18:00:00"
+        self.run_fill("plan")
+        self.assertEqual(self.rec()["applied"]["edited_changes"], ["the estimate was deleted"])
+        self.assertEqual(self.rec()["applied"]["status"], "edited")
+
+    def test_old_record_without_written_keeps_the_updated_at_rule(self):
+        self.applied()
+        self.rec()["applied"].pop("written")
+        self.sync_bump()                                    # content unchanged
+        out = self.run_fill("undo")
+        self.assertEqual(out["status"], "attention")
+        self.assertEqual(self.rec()["error"], fs.FILL_UNDO_EDITED)
+        self.assertEqual(len(self.fp.puts()), self.n_puts)
+        self.assertEqual(self.rec()["applied"]["status"], "edited")
+
+    def test_old_record_check_again_keeps_the_updated_at_rule(self):
+        self.applied()
+        self.rec()["applied"].pop("written")
+        self.sync_bump()
+        self.run_fill("plan")
+        self.assertEqual(self.rec()["applied"]["status"], "edited")
+        self.assertIn(fs.FILL_EDITED_SINCE, self.rec()["message"])
+        self.assertFalse(self.detail()["fill"]["can_undo"])
+
+    def test_written_only_used_while_status_is_applied(self):
+        """A record in another status (e.g. a failed Undo: undo_unclear) keeps updated_at."""
+        self.applied()
+        a = self.rec()["applied"]
+        a["status"] = "undo_unclear"
+        self.sync_bump()
+        self.assertEqual(self.run_fill("undo")["status"], "attention")
+        self.assertEqual(self.rec()["error"], fs.FILL_UNDO_EDITED)
+        self.assertEqual(len(self.fp.puts()), self.n_puts)
+
+    # F-136: numeric-looking TEXT is text ("123" -> "00123" is an edit); money stays numeric.
+    def test_f136_reference_leading_zeros_refuses_undo(self):
+        self.fp.add(estimate(901, CID_INT, reference="123"))
+        self.run_fill("plan")
+        self.assertEqual(self.run_fill("apply")["status"], "applied")
+        self.n_puts = len(self.fp.puts())
+        self.stored().update(reference="00123", updated_at="2026-11-23 18:00:00")
+        self.assert_undo_refused("the reference changed")
+        self.assertEqual(self.stored()["reference"], "00123")          # the edit is kept
+
+    def test_f136_untouched_sku_and_description_check_again_then_undo(self):
+        for field, what in (("sku", "the Niche line's item details changed"),
+                            ("description", "the Niche line's text changed")):
+            with self.subTest(field=field):
+                self.setUp()
+                est = estimate(901, CID_INT)
+                next(c for ln in est["line_items"] for c in ln["line_components"]
+                     if c["title"] == "Niche")[field] = "123"
+                self.fp.add(est)
+                self.run_fill("plan")
+                self.assertEqual(self.run_fill("apply")["status"], "applied")
+                self.n_puts = len(self.fp.puts())
+                self.comp(901, "Niche")[field] = "00123"
+                self.run_fill("plan")                                  # Check again
+                f = self.detail()["fill"]
+                self.assertEqual(f["applied"]["status"], "edited")
+                self.assertFalse(f["can_undo"])
+                self.assertIn(what, f["applied"]["edited_changes"])
+                self.run_fill("undo")
+                self.assertEqual(len(self.fp.puts()), self.n_puts)
+                self.assertEqual(self.comp(901, "Niche")[field], "00123")
+
+    def test_f136_money_echo_still_not_an_edit(self):
+        self.applied()
+        self.sync_bump()
+        self.comp(901, "Niche")["unit_cost"] = 100                     # "100.00" as a number
+        self.comp(901, "Plumbing")["unit_price"] = "1800"
+        self.stored()["tax_rate"] = 7
+        self.run_fill("plan")
+        self.assertTrue(self.detail()["fill"]["can_undo"])
+        self.assertEqual(self.run_fill("undo")["status"], "preview")
+        self.assertEqual(self.rec()["message"], fs.FILL_UNDONE)
+
+    # F-137: direct Undo on a deleted / gone estimate marks the record edited at once.
+    def test_f137_direct_undo_on_deleted_or_missing_estimate(self):
+        for how in ("soft", "404"):
+            with self.subTest(how=how):
+                self.setUp()
+                self.applied()
+                if how == "soft":
+                    self.stored()["deleted_at"] = "2026-11-23 18:00:00"
+                else:
+                    del self.fp.estimates[901]
+                out = self.run_fill("undo")
+                self.assertEqual(out["status"], "attention")
+                self.assertEqual(len(self.fp.puts()), self.n_puts)     # nothing written
+                a = self.rec()["applied"]
+                self.assertEqual(a["status"], "edited")
+                self.assertIsNone(a["after_updated_at"])
+                self.assertEqual(a["edited_changes"], ["the estimate was deleted"])
+                self.assertEqual(self.rec()["error"], fs.FILL_UNDO_GONE)
+                f = self.detail()["fill"]
+                self.assertFalse(f["verified"])
+                self.assertFalse(f["can_undo"])
+                self.assertTrue(f["fix_by_hand"])
+                # A second Undo has nothing to undo; still no PUT.
+                self.run_fill("undo")
+                self.assertEqual(len(self.fp.puts()), self.n_puts)
+
+    def test_differs_apply_stores_no_written(self):
+        self.fp.add(estimate(901, CID_INT))
+        self.run_fill("plan")
+        self.fp.after_put = lambda e: e["line_items"][1]["line_components"][1].update(
+            description="trimmed by FieldPulse")
+        self.run_fill("apply")
+        self.assertEqual(self.rec()["applied"]["status"], "differs")
+        self.assertNotIn("written", self.rec()["applied"])
 
 
 if __name__ == "__main__":

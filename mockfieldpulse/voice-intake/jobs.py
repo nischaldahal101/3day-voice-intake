@@ -518,6 +518,17 @@ CREATE TABLE IF NOT EXISTS fill_leases (
     holder       TEXT NOT NULL,
     lease_until  TIMESTAMPTZ NOT NULL
 );
+-- Stage E6b (2026-11-23, additive): per-user "which line" memory. One row per (Clerk user,
+-- normalized vendor brand|model, estimate_fill.memory_key) -> the pricebook item id of the
+-- estimate line the user picked for it, written ONLY after that Apply was verified. No
+-- customer data (no names, ids, prices).
+CREATE TABLE IF NOT EXISTS fill_line_memory (
+    clerk_user_id  TEXT NOT NULL,
+    product_key    TEXT NOT NULL,
+    item_id        BIGINT NOT NULL,
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (clerk_user_id, product_key)
+);
 """
 
 
@@ -2167,6 +2178,41 @@ def claim_fill_lease(key: str, holder: str, seconds: int) -> bool:
             ok = cur.fetchone() is not None
         conn.commit()
     return ok
+
+
+def get_fill_memory(user_id: str, keys) -> dict:
+    """E6b: {product_key: item_id} of THIS user's remembered lines for `keys`."""
+    keys = [str(k)[:200] for k in keys or [] if k][:500]
+    if not user_id or not keys:
+        return {}
+    with pool.connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT product_key, item_id FROM fill_line_memory "
+                    "WHERE clerk_user_id = %s AND product_key = ANY(%s)", [user_id, keys])
+        rows = cur.fetchall()
+    return {r["product_key"]: int(r["item_id"]) for r in rows}
+
+
+def remember_fill_lines(user_id: str, pairs: dict) -> int:
+    """E6b: upsert {product_key: item_id} for THIS user (latest pick wins) -> rows written.
+    Called only after a verified Apply (fieldpulse_sync)."""
+    rows = [(str(k)[:200], int(v)) for k, v in (pairs or {}).items()
+            if k and isinstance(v, int) and not isinstance(v, bool) and v > 0][:500]
+    if not user_id or not rows:
+        return 0
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            for key, item_id in rows:
+                cur.execute(
+                    """
+                    INSERT INTO fill_line_memory (clerk_user_id, product_key, item_id)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (clerk_user_id, product_key) DO UPDATE
+                       SET item_id = EXCLUDED.item_id, updated_at = now()
+                    """,
+                    [user_id, key, item_id],
+                )
+        conn.commit()
+    return len(rows)
 
 
 def release_fill_lease(key: str, holder: str) -> None:

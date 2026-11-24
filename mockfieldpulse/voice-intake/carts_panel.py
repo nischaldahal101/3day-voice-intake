@@ -975,7 +975,8 @@ def _fill_view(cart):
     can_apply = bool(linked and not problem and not working and plan and state in
                      ("preview", "dry_run", "refused", "failed") and rec.get("preview_id")
                      and isinstance(rec.get("estimate"), dict) and not unresolved
-                     and (plan.get("change_count") or plan.get("ambiguous")))
+                     and (plan.get("change_count") or plan.get("ambiguous")
+                          or plan.get("matched")))
     # R3 (F-127/F-128): after_updated_at exists only after a read-back in the same job as the
     # app's own write; the worker also re-checks the estimate still has exactly that.
     can_undo = bool(linked and not working and applied and applied.get("snapshot_id")
@@ -998,7 +999,8 @@ def _fill_view(cart):
         "applied": ({k: applied.get(k) for k in ("estimate_id", "at", "status", "checked",
                                                   "as_planned", "side_changes", "snapshot_id",
                                                   "mode", "estimate", "customer_id",
-                                                  "customer_name", "saved_lines")}
+                                                  "customer_name", "saved_lines",
+                                                  "edited_changes")}
                     if applied else None),
         "verified": bool(applied and applied.get("status") == "applied"),
         "problem": problem,
@@ -1033,31 +1035,47 @@ def _queue_fill(user_id, cart_id, action, choices=None, expect=None):
 
 
 def _choices(body, plan):
-    """{ref: key | "skip"} from the request, checked against the stored plan's ambiguous
-    products -> (choices, error)."""
+    """{ref: key | "skip"} from the request, checked against the stored plan -> (choices,
+    error). A product shown as "Which line?" OR (E6b) a matched one may go on ANY fillable
+    line (plan["lines"], never the Final Price Adjustment; a plan stored before E6b: an
+    ambiguous product's candidates only, matched products can't be moved) or "skip". The
+    resulting placement (matched products not picked stay on their line; a moved one frees
+    its line) must put at most one product on each line."""
     raw = body.get("choices") if isinstance(body, dict) else None
     if raw is None:
         return {}, None
     if not isinstance(raw, dict) or len(raw) > 200:
         return None, "'choices' must map each product to a line or \"skip\"."
-    options = {a["product"]["ref"]: {c.get("key") for c in a.get("candidates") or []
-                                     if isinstance(c, dict)}
-               for a in (plan or {}).get("ambiguous") or []
+    plan = plan or {}
+    lines = plan.get("lines")
+    every = ({c.get("key") for c in lines if isinstance(c, dict) and c.get("key")}
+             if isinstance(lines, list) else None)
+    options = {a["product"]["ref"]: (every if every is not None else
+                                     {c.get("key") for c in a.get("candidates") or []
+                                      if isinstance(c, dict)})
+               for a in plan.get("ambiguous") or []
                if isinstance(a, dict) and isinstance(a.get("product"), dict)}
-    taken = {m.get("key") for m in (plan or {}).get("matched") or [] if isinstance(m, dict)}
+    placed = {}                 # matched product ref -> its line, before the picks
+    for m in plan.get("matched") or []:
+        if isinstance(m, dict) and isinstance(m.get("product"), dict):
+            ref = m["product"].get("ref")
+            placed[ref] = m.get("key")
+            if every is not None:
+                options[ref] = every
     out = {}
     for ref, pick in raw.items():
         if not isinstance(ref, str) or ref not in options:
-            return None, "A line was picked for a product that doesn't need one. Check again."
+            return None, "A line was picked for a product that can't take one. Check again."
         if pick in (None, ""):
             continue
         if pick != "skip" and (not isinstance(pick, str) or pick not in options[ref]):
             return None, "A picked line isn't one of the choices. Check again."
-        if pick != "skip" and pick in taken:
-            return None, "Two products can't fill the same line. Pick a different line or Skip."
-        if pick != "skip":
-            taken.add(pick)
         out[ref] = pick
+    final = [out.get(ref, key) for ref, key in placed.items()]
+    final += [pick for ref, pick in out.items() if ref not in placed]
+    used = [k for k in final if k and k != "skip"]
+    if len(used) != len(set(used)):
+        return None, "Two products can't fill the same line. Pick a different line or Skip."
     return out, None
 
 

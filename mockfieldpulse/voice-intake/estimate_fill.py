@@ -13,9 +13,13 @@ Entry points (all pure; FieldPulse JSON in, plain dicts out):
         -> {"state": "target"|"choose"|"none", "target_id", "candidates": [summary...], "chosen"}
     summary(estimate)                        {id, title, status_id, status, total, created_at, updated_at}
     fingerprint(estimate)                    the estimate's `updated_at` (string) or None
-    build_plan(estimate, products, choices=None)
+    picks_to_remember(plan)                  {memory_key: item_id} of the user's picks in a plan
+    memory_key(brand, model)                 the per-user line-memory key ("brand|model",
+                                             normalized) or None (no model)
+    build_plan(estimate, products, choices=None, remembered=None)
         -> {"estimate_id", "fingerprint", "matched": [...], "ambiguous": [...],
-            "not_on_estimate": [...], "skipped": [...], "change_count"}
+            "not_on_estimate": [...], "skipped": [...], "lines": [...], "memory": {...},
+            "change_count"}
         raises ValueError for invalid `choices` (a readable sentence)
     build_put_body(estimate, plan=None)      the full PUT /estimates/<id> body: the GET with
                                              ONLY the planned description / unit_cost changes
@@ -25,7 +29,7 @@ Entry points (all pure; FieldPulse JSON in, plain dicts out):
                                              group fields, every component unit_price +
                                              quantity + identity: item_id, title, pricing
                                              method, sku, taxable, type)
-    bodies_match(a, b)                       two PUT bodies equal (numbers compared as numbers)
+    bodies_match(a, b, key=None)             two PUT bodies equal (number fields as numbers, text exact)
 
 Product (input) = {ref, item_type, room, brand, model, finish, quantity (int|None),
 unit_price (Decimal|None), source}. `ref` is the caller's stable id for the product.
@@ -35,10 +39,21 @@ Rules (Mike, 2026-11-22):
     else by keywords in the component title (only components whose item id no mapped type
     owns, so "Tub" can never land on the "Tub/Shower Fixtures and Valve" line). Several
     candidates -> narrowed by room (Bathroom / Kitchen in the component or line title).
-  - Exactly one candidate -> matched. Several -> ambiguous (the user picks or skips). None ->
-    not_on_estimate (never added). Two products on one line -> both ambiguous (no silent
-    merge). One candidate whose room clearly disagrees (a Kitchen product, only a
-    "... - Bathroom" line) -> ambiguous too, so the user confirms.
+  - Exactly one candidate -> matched. Several -> ambiguous (the user picks or skips). None
+    (type unknown, or no line of that type) -> ambiguous too, with no suggestion: the user may
+    put it on any line or leave it out (E6b, 2026-11-23). Two products on one line -> both
+    ambiguous (no silent merge). One candidate whose room clearly disagrees (a Kitchen
+    product, only a "... - Bathroom" line) -> ambiguous too, so the user confirms.
+    not_on_estimate only when the estimate has no fillable line at all (never added).
+  - "Which line?" offers EVERY fillable component (plan["lines"], all but the Final Price
+    Adjustment); a product's own candidates are shown first as suggestions. A pick is
+    valid when it is one of plan["lines"] and no other product fills that line. A MATCHED
+    product takes a pick too (move to another line, freeing its own, or "skip"); a pick is
+    "chosen" = a user pick for the line memory.
+  - E6b memory: `remembered` = {memory_key: item_id} of this user's earlier VERIFIED picks.
+    A product whose remembered item id is on the estimate goes to that line BEFORE its type
+    (flag "remembered" = "Placed like last time"; room narrowing as usual). The map used is
+    stored in plan["memory"] so an Apply rebuilds exactly the plan the user saw.
   - Only `description` and `unit_cost` ("my price") of a matched component may change. Never
     quantity, unit_price, title, item_id or price_update_method. Quantity differs -> flag only.
     No product price -> cost untouched + flag.
@@ -428,28 +443,68 @@ def _change(p, comp):
             "product": _product_view(p)}
 
 
-def build_plan(estimate, products, choices=None):
+def memory_key(brand, model):
+    """The line-memory key of a product: normalized "brand|model" (no customer data), or
+    None when there is no model (a brand alone says nothing about the line)."""
+    m = _norm(model)
+    if not m:
+        return None
+    return f"{_norm(brand)}|{m}"[:200]
+
+
+def _remembered_for(prods, remembered):
+    """{memory_key: item_id} of `remembered` limited to these products' keys."""
+    if not isinstance(remembered, dict):
+        return {}
+    out = {}
+    for p in prods:
+        k = memory_key(p["brand"], p["model"])
+        iid = _int(remembered.get(k)) if k else None
+        if iid and iid != FINAL_ADJUSTMENT_ITEM_ID:
+            out[k] = iid
+    return out
+
+
+def build_plan(estimate, products, choices=None, remembered=None):
     """The preview: which product fills which line, and how. `choices` = {ref: key | "skip"}
-    for products that are ambiguous without choices (anything else -> ValueError)."""
+    for products that are ambiguous without choices (anything else -> ValueError); a key
+    may be ANY fillable line (plan["lines"]). `remembered` = {memory_key: item_id}."""
     comps = _all_components(estimate)
     by_key = {c["key"]: c for c in comps}
+    usable = [c for c in comps if c["item_id"] != FINAL_ADJUSTMENT_ITEM_ID]
+    usable_keys = {c["key"] for c in usable}
     prods = [_product(p) for p in products or []]
+    memory = _remembered_for(prods, remembered)
     entries = []
     for p in prods:
-        found, why = _candidates(p, comps)
+        mk = memory_key(p["brand"], p["model"])
+        found = [c for c in usable if c["item_id"] == memory[mk]] if mk in memory else []
+        why, kind = None, "remembered" if found else "type"
         if not found:
-            entries.append({"p": p, "status": "not_on_estimate", "reason": why, "cands": []})
+            found, why = _candidates(p, comps)
+        if not found:
+            if usable:
+                entries.append({"p": p, "status": "ambiguous", "cands": [],
+                                "reason": f"{why} Pick a line for it, or leave it out."})
+            else:
+                entries.append({"p": p, "status": "not_on_estimate", "reason": why, "cands": []})
             continue
         found, conflict = _narrow(p, found)
+        what = "remembered" if kind == "remembered" else p["item_type"]
         if len(found) == 1 and not conflict:
-            entries.append({"p": p, "status": "matched", "key": found[0]["key"], "cands": found})
+            entries.append({"p": p, "status": "matched", "key": found[0]["key"], "cands": found,
+                            "remembered": kind == "remembered"})
         elif conflict:
             entries.append({"p": p, "status": "ambiguous", "cands": found,
-                            "reason": f"The only {p['item_type']} line is for another room. "
-                                      "Pick it to use it anyway, or skip."})
+                            "reason": ("The line used last time is for another room. "
+                                       if kind == "remembered" else
+                                       f"The only {what} line is for another room. ")
+                                      + "Pick it to use it anyway, or another line, or skip."})
         else:
             entries.append({"p": p, "status": "ambiguous", "cands": found,
-                            "reason": f"More than one {p['item_type']} line on this estimate."})
+                            "reason": ("More than one line like the one used last time."
+                                       if kind == "remembered" else
+                                       f"More than one {what} line on this estimate.")})
     # Two products on one line: both ambiguous (never a silent merge).
     counts = {}
     for e in entries:
@@ -460,18 +515,20 @@ def build_plan(estimate, products, choices=None):
             e.update(status="ambiguous",
                      reason="More than one product from this cart matches this line. "
                             "Pick which one fills it, skip the others.")
-    # The user's picks, only for products that are ambiguous.
+    # The user's picks: for "Which line?" products AND (E6b) matched ones (a matched product
+    # moved to another line frees its old one; "skip" leaves it out). Validated against
+    # every fillable line; two products on one line are refused below.
     choices = choices if isinstance(choices, dict) else {}
     by_ref = {e["p"]["ref"]: e for e in entries}
     for ref, pick in choices.items():
         e = by_ref.get(str(ref))
-        if e is None or e["status"] != "ambiguous":
-            raise ValueError("A line choice was made for a product that doesn't need one. "
+        if e is None or e["status"] not in ("ambiguous", "matched"):
+            raise ValueError("A line choice was made for a product that can't take one. "
                              "Check the estimate again.")
         if pick == "skip":
             e.update(status="skipped", reason="Skipped by you.")
-        elif pick in {c["key"] for c in e["cands"]}:
-            e.update(status="matched", key=pick, chosen=True)
+        elif isinstance(pick, str) and pick in usable_keys:
+            e.update(status="matched", key=pick, chosen=True, remembered=False)
         else:
             raise ValueError("A chosen line isn't one of the choices any more. "
                              "Check the estimate again.")
@@ -483,12 +540,15 @@ def build_plan(estimate, products, choices=None):
                                  "line or Skip one of them.")
             taken[e["key"]] = e
     plan = {"estimate_id": _int((estimate or {}).get("id")), "fingerprint": fingerprint(estimate),
-            "matched": [], "ambiguous": [], "not_on_estimate": [], "skipped": []}
+            "matched": [], "ambiguous": [], "not_on_estimate": [], "skipped": [],
+            "lines": [_candidate_view(c) for c in usable], "memory": memory}
     for e in entries:
         view = _product_view(e["p"])
         if e["status"] == "matched":
             ch = _change(e["p"], by_key[e["key"]])
             ch["chosen"] = bool(e.get("chosen"))
+            if e.get("remembered"):
+                ch["flags"].insert(0, "remembered")
             plan["matched"].append(ch)
         elif e["status"] == "ambiguous":
             plan["ambiguous"].append({"product": view, "reason": e["reason"],
@@ -497,6 +557,22 @@ def build_plan(estimate, products, choices=None):
             plan[e["status"]].append({"product": view, "reason": e["reason"]})
     plan["change_count"] = sum(1 for m in plan["matched"] if m["changes"])
     return plan
+
+
+def picks_to_remember(plan):
+    """{memory_key: item_id} for the lines the USER picked in `plan` (matched + chosen, a
+    real item id, not the Final Price Adjustment). The caller stores it only after that
+    plan's write was verified."""
+    out = {}
+    for m in (plan or {}).get("matched") or []:
+        if not isinstance(m, dict) or not m.get("chosen"):
+            continue
+        prod = m.get("product") if isinstance(m.get("product"), dict) else {}
+        k = memory_key(prod.get("brand"), prod.get("model"))
+        iid = _int(m.get("item_id"))
+        if k and iid and iid != FINAL_ADJUSTMENT_ITEM_ID:
+            out[k] = iid
+    return out
 
 
 # --- PUT body ---------------------------------------------------------------------------------------
@@ -585,11 +661,33 @@ _COMPONENT_CHECKED = (("item_id", "pricebook item"), ("title", "title"),
                       ("taxable", "taxable"), ("type", "item type"))
 
 
-def _field(value):
-    """One line field for comparing: None == "", text trimmed, numbers as numbers."""
-    if value is None:
+# F-136: how each field is compared. Only these are numbers (money, quantities, rates, ids,
+# the due date as epoch seconds), so FieldPulse's "250.00" == 250. Flags compare as true/false
+# (1 == true). EVERYTHING else is text, compared as exact text (outer spaces / Windows line ends
+# ignored): "00123" is not "123" in a reference, SKU, title or description.
+_NUMBER_KEYS = frozenset({
+    "total", "subtotal", "tax_rate", "status_id", "status_workflow_id", "customer_id", "job_id",
+    "project_id", "due_date", "commission_recipient_id", "commission_percent", "line_number",
+    "line_quantity", "group_number", "id", "item_id", "quantity", "unit_price", "unit_cost",
+    "automatic_markup_percentage"})
+_FLAG_KEYS = frozenset({"taxable", "is_optional", "is_selected", "is_hidden"})
+_FLAG_WORDS = {"1": True, "true": True, "0": False, "false": False}
+
+
+def _field(value, key):
+    """One field's value for comparing, by what the field `key` is (F-136): None == "";
+    a number field as a number; a flag as true/false; any other field as text."""
+    if value is None or (isinstance(value, str) and not value.strip()):
         return ""
-    return _canon(_text(value) if isinstance(value, str) else value)
+    if key in _NUMBER_KEYS:
+        return _dec(value)
+    if key in _FLAG_KEYS:
+        if isinstance(value, bool):
+            return value
+        return _FLAG_WORDS.get(str(value).strip().casefold(), _text(value))
+    if isinstance(value, bool):
+        return value
+    return _text(value)
 
 
 def check_unchanged(before, after):
@@ -612,7 +710,7 @@ def check_unchanged(before, after):
     for li, (bl, al) in enumerate(zip(b_lines, a_lines)):
         name = bl.get("line_title") or f"Line {li + 1}"
         for k, label in _LINE_CHECKED:          # F-129: the group fields too
-            if _field(bl.get(k)) != _field(al.get(k)):
+            if _field(bl.get(k), k) != _field(al.get(k), k):
                 diffs.append(f"{name}: {label} changed from {bl.get(k)} to {al.get(k)}.")
         bc, ac = _components(bl), _components(al)
         if len(bc) != len(ac):
@@ -624,27 +722,25 @@ def check_unchanged(before, after):
                     diffs.append(f"{b.get('title') or 'An item'}: {label} changed from "
                                  f"{b.get(k)} to {a.get(k)}.")
             for k, label in _COMPONENT_CHECKED:
-                if _field(b.get(k)) != _field(a.get(k)):
+                if _field(b.get(k), k) != _field(a.get(k), k):
                     diffs.append(f"{b.get('title') or 'An item'}: {label} changed from "
                                  f"{b.get(k)} to {a.get(k)}.")
     return diffs
 
 
-def _canon(value):
+def _canon(value, key=None):
+    """A whole value (body, line, list) for comparing: each field by its key (_field)."""
     if isinstance(value, dict):
-        return {k: _canon(v) for k, v in value.items()}
+        return {k: _canon(v, k) for k, v in value.items()}
     if isinstance(value, list):
-        return [_canon(v) for v in value]
-    if isinstance(value, (int, float, Decimal)) and not isinstance(value, bool):
-        return _dec(value)
-    if isinstance(value, str) and re.fullmatch(r"-?[0-9]+(\.[0-9]+)?", value.strip()):
-        return _dec(value)
-    return value
+        return [_canon(v, key) for v in value]
+    return _field(value, key)
 
 
-def bodies_match(a, b):
-    """Two PUT bodies equal, numbers compared as numbers ("100.00" == 100)."""
-    return _canon(a) == _canon(b)
+def bodies_match(a, b, key=None):
+    """Two PUT bodies (or one field `key` of them) equal: number fields as numbers
+    ("100.00" == 100), text fields as exact text (F-136)."""
+    return _canon(a, key) == _canon(b, key)
 
 
 def _text(value):
@@ -699,8 +795,131 @@ def restore_diffs(saved, after):
     except ValueError:
         return diffs + ["The estimate read back couldn't be compared field by field."]
     for k in body:
-        if k != "line_items" and not bodies_match(back.get(k), body.get(k)):
+        if k != "line_items" and not bodies_match(back.get(k), body.get(k), k):
             diffs.append(f"{k} is {back.get(k)!r}, the saved copy has {body.get(k)!r}.")
     if not diffs and not bodies_match(back, body):
         diffs.append("Other line fields differ from the saved copy.")
     return diffs
+
+
+# --- R6: "did anyone change the content" (not "was it touched") ---------------------------------
+# FieldPulse's QuickBooks sync (or a Save in QBO) bumps an estimate's updated_at without changing
+# anything we wrote, so Undo / "edited since" for a VERIFIED Apply compare CONTENT instead: the
+# estimate right after that Apply (read back and verified in the same job) against the estimate
+# now. Recorded from the read-back, not the raw PUT body: it equals the PUT body on everything
+# verify_write checked, and a top-level field FieldPulse set by itself on that PUT (side_changes)
+# would otherwise look like an edit forever.
+
+_TOP_LABELS = {"customer_id": "the customer", "job_id": "the job", "project_id": "the project",
+               "title": "the estimate title", "tax_rate": "the tax rate",
+               "status_workflow_id": "the status workflow", "notes": "the notes",
+               "internal_notes": "the internal notes", "reference": "the reference",
+               "due_date": "the due date", "commission_recipient_id": "the commission",
+               "commission_type": "the commission", "commission_percent": "the commission"}
+
+
+def written_content(after):
+    """The content an estimate read back right after a verified write has, in a JSON-safe
+    form to store with the write record: its PUT body (every field we write, component id =
+    item id, so regenerated row ids don't count) + total, subtotal, status_id and accepted
+    date. None when it can't be built (then the caller keeps the updated_at rule)."""
+    if not isinstance(after, dict):
+        return None
+    try:
+        body = build_put_body(after)
+    except ValueError:
+        return None
+    return {"body": body, **{k: after.get(k) for k in
+                             ("total", "subtotal", "status_id", "estimate_accept_at")}}
+
+
+def _was_now(a, b, money=False):
+    if money and _money(a) is not None and _money(b) is not None:
+        return f" (${_money(a)} → ${_money(b)})"
+    if a in (None, "") or b in (None, "") or isinstance(a, (dict, list)) or len(str(a)) > 40:
+        return ""
+    return f" ({a} → {b})"
+
+
+def content_changes(written, current):
+    """What is different now (`current`, a GET; None = gone) from `written` (written_content
+    of the read-back after our verified write), in plain words for the user, e.g. "the status
+    changed (Sent → Accepted)", "the Faucet - Bathroom line's text changed". The same fields
+    as verify_write / restore_diffs (totals, status, accepted date, line + item counts, every
+    line and component field incl. description + my price, every other PUT-body field);
+    updated_at and top-level fields outside the PUT body are ignored. [] = same content.
+    ValueError when `written` isn't a stored record."""
+    if not isinstance(written, dict) or not isinstance(written.get("body"), dict):
+        raise ValueError("No stored content to compare.")
+    if not isinstance(current, dict) or current.get("deleted_at") not in (None, "", False):
+        return ["the estimate was deleted"]
+    try:
+        now = build_put_body(current)
+    except ValueError:
+        return ["the estimate couldn't be read completely"]
+    was, out = written["body"], []
+
+    def add(text):
+        if text not in out:
+            out.append(text)
+
+    a, b = written.get("status_id"), current.get("status_id")
+    if _field(a, "status_id") != _field(b, "status_id"):
+        add(f"the status changed ({status_label(a)} → {status_label(b)})")
+    for k, label in (("total", "the total"), ("subtotal", "the subtotal")):
+        if _field(written.get(k), k) != _field(current.get(k), k):
+            add(f"{label} changed{_was_now(written.get(k), current.get(k), money=True)}")
+    if (_field(written.get("estimate_accept_at"), "estimate_accept_at")
+            != _field(current.get("estimate_accept_at"), "estimate_accept_at")):
+        add("the accepted date changed")
+    for k in sorted((set(was) | set(now)) - {"line_items", "status_id"}):
+        if _field(was.get(k), k) != _field(now.get(k), k):
+            add(f"{_TOP_LABELS.get(k, k.replace('_', ' '))} changed")
+    w_lines, n_lines = _lines(was), _lines(now)
+    if len(w_lines) != len(n_lines):
+        add(f"a group of lines was added or removed ({len(w_lines)} → {len(n_lines)} groups)")
+        return out
+    for li, (wl, nl) in enumerate(zip(w_lines, n_lines)):
+        group = f"the {wl.get('line_title') or nl.get('line_title') or f'group {li + 1}'} group"
+        for k in sorted(set(wl) | set(nl)):
+            if k == "line_components" or _field(wl.get(k), k) == _field(nl.get(k), k):
+                continue
+            if k == "line_title":
+                add(f"{group}'s title changed{_was_now(wl.get(k), nl.get(k))}")
+            elif k == "line_quantity":
+                add(f"{group}'s quantity changed{_was_now(wl.get(k), nl.get(k))}")
+            elif k == "line_description":
+                add(f"{group}'s text changed")
+            else:
+                add(f"{group}'s layout changed")
+        wc, nc = _components(wl), _components(nl)
+        if len(wc) != len(nc):
+            add(f"a line was added to or removed from {group}")
+            continue
+        for ci, (w, n) in enumerate(zip(wc, nc)):
+            # The estimate "line" Mike sees is the component (e.g. "Faucet - Bathroom").
+            name = f"the {w.get('title') or n.get('title') or f'item {ci + 1} of {group}'} line"
+            for k in sorted(set(w) | set(n)):
+                if _field(w.get(k), k) == _field(n.get(k), k):
+                    continue
+                if k == "description":
+                    add(f"{name}'s text changed")
+                elif k == "unit_cost":
+                    add(f"{name}'s my price changed{_was_now(w.get(k), n.get(k), money=True)}")
+                elif k == "unit_price":
+                    add(f"{name}'s price changed{_was_now(w.get(k), n.get(k), money=True)}")
+                elif k == "quantity":
+                    add(f"{name}'s quantity changed{_was_now(w.get(k), n.get(k))}")
+                elif k == "title":
+                    add(f"{name}'s title changed{_was_now(w.get(k), n.get(k))}")
+                else:
+                    add(f"{name}'s item details changed")
+    return out
+
+
+def changes_text(changes, n=3):
+    """["a", "b", "c", "d"] -> "a; b; c; and 1 more change"."""
+    items = [str(c) for c in changes or []]
+    shown = "; ".join(items[:n])
+    more = len(items) - n
+    return shown + (f"; and {more} more change{'s' if more != 1 else ''}" if more > 0 else "")

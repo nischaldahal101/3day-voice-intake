@@ -7,8 +7,8 @@ import { fmtDateTime, isObj, str } from '../lib/admin.js'
 import {
   DASH, applyPrompt, autoFillWait, cartBadge, cartMoney, costChangeText, deleteCartPrompt, estimateLabel, fixByHandText,
   expiryText, fillStateLabel, fillWait, fillWaitStep, flagTexts, fpStateLabel, groupByRoom, itemTitle,
-  itemTypeView, lineLabel, lineTotal, matchPending, matchText, productLabel, qtyText, safeLink, undoPrompt,
-  waitKey,
+  itemTypeView, lineLabel, lineOptions, lineTotal, matchPending, matchText, productLabel, qtyText, safeLink,
+  typeGuessText, undoPrompt, waitKey,
 } from '../lib/carts.js'
 import CustomerPicker from './CustomerPicker.jsx'
 
@@ -97,10 +97,24 @@ function Desc({ text }) {
   return t ? <span className="fill-desc">{t}</span> : <span className="fill-desc is-empty">(empty)</span>
 }
 
+// E6b: a product with the AI's type guess next to it.
+function ProductName({ p }) {
+  const guess = typeGuessText(p)
+  const known = isObj(p) && typeof p.item_type === 'string' && p.item_type.trim()
+  return (
+    <>
+      {productLabel(p)}{' '}
+      <span className={known ? 'admin-note fill-type' : 'cart-type-flag fill-type'}>{guess}</span>
+    </>
+  )
+}
+
 function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose, onApply, onUndo, onRefresh }) {
   const f = isObj(d.fill) ? d.fill : {}
   const plan = isObj(f.plan) ? f.plan : null
   const matched = plan && Array.isArray(plan.matched) ? plan.matched.filter(isObj) : []
+  // F-135: a preview stored before E6b has no plan.lines; the server refuses moves/skips on it.
+  const canMove = !!(plan && Array.isArray(plan.lines))
   const ambiguous = plan && Array.isArray(plan.ambiguous) ? plan.ambiguous.filter(isObj) : []
   const missing = plan && Array.isArray(plan.not_on_estimate) ? plan.not_on_estimate.filter(isObj) : []
   const skipped = plan && Array.isArray(plan.skipped) ? plan.skipped.filter(isObj) : []
@@ -109,7 +123,9 @@ function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose, onAppl
   const applied = isObj(f.applied) ? f.applied : null
   const attention = f.state === 'attention'
   const text = str(f.problem) || str(f.error) || str(f.message)
-  const changes = matched.filter((m) => m.changes)
+  const refOf = (m) => (isObj(m.product) ? str(m.product.ref) : '')
+  // E6b: a matched row the user moved or skipped is a pick; its planned change no longer counts.
+  const changes = matched.filter((m) => m.changes && !(choices && choices[refOf(m)]))
   const picked = Object.values(choices || {}).filter((v) => v && v !== 'skip').length
   const working = f.busy || busy
   return (
@@ -158,6 +174,9 @@ function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose, onAppl
         </div>
       )}
 
+      {matched.length > 0 && f.can_apply && !canMove && (
+        <p className="admin-note">To move or skip a matched line, press Check again first.</p>
+      )}
       {matched.length > 0 && (
         <div className="doc-lines-wrap">
           <table className="doc-lines">
@@ -165,10 +184,35 @@ function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose, onAppl
               <tr><th>Estimate line</th><th>Product</th><th>Line text</th><th className="num">My price</th><th>Notes</th></tr>
             </thead>
             <tbody>
-              {matched.map((m) => (
+              {matched.map((m) => {
+                const ref = refOf(m)
+                const { suggested, others } = lineOptions(plan, { candidates: [m] })
+                const pick = (choices && choices[ref]) || ''
+                return (
                 <tr key={m.key}>
-                  <td data-label="Estimate line">{lineLabel(m)}</td>
-                  <td data-label="Product">{productLabel(m.product)}</td>
+                  <td data-label="Estimate line">
+                    {f.can_apply && ref && canMove ? (
+                      <>
+                        <select aria-label={`Line for ${productLabel(m.product)}`} value={pick || m.key}
+                          disabled={working} onChange={(e) => setChoice(ref, e.target.value === m.key ? '' : e.target.value)}>
+                          <optgroup label="Matched line">
+                            {suggested.map((c) => <option key={c.key} value={c.key}>{lineLabel(c)}</option>)}
+                          </optgroup>
+                          {others.length > 0 && (
+                            <optgroup label="Other lines">
+                              {others.map((c) => <option key={c.key} value={c.key}>{lineLabel(c)}</option>)}
+                            </optgroup>
+                          )}
+                          <option value="skip">Skip this product</option>
+                        </select>
+                        {pick && (
+                          <span className="admin-note"> {pick === 'skip' ? 'Will be left out.'
+                            : 'Moved: it fills the picked line the same way when you press Apply; its old line stays as it is.'}</span>
+                        )}
+                      </>
+                    ) : lineLabel(m)}
+                  </td>
+                  <td data-label="Product"><ProductName p={m.product} /></td>
                   <td data-label="Line text">
                     {m.description_changes ? <><Desc text={m.old_description} /> <span className="fill-arrow">→</span> <Desc text={m.new_description} /></>
                       : <><Desc text={m.old_description} /> (no change)</>}
@@ -179,7 +223,8 @@ function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose, onAppl
                     {!m.changes && !flagTexts(m.flags).length ? 'No change' : null}
                   </td>
                 </tr>
-              ))}
+                )
+              })}
             </tbody>
           </table>
         </div>
@@ -187,18 +232,27 @@ function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose, onAppl
 
       {ambiguous.length > 0 && (
         <div className="fill-ambiguous">
-          <p className="admin-note"><strong>Which line?</strong> These products could go on more than one line (or
-            share a line). Pick the line, or Skip. Products without a pick are left out.</p>
+          <p className="admin-note"><strong>Which line?</strong> The app isn&rsquo;t sure where these products go.
+            Pick any line of the estimate (suggested lines first), or leave it on Skip. Products on Skip are left out.</p>
           {ambiguous.map((a) => {
             const ref = isObj(a.product) ? str(a.product.ref) : ''
-            const opts = Array.isArray(a.candidates) ? a.candidates.filter(isObj) : []
+            const { suggested, others } = lineOptions(plan, a)
             return (
               <div key={ref} className="fill-choice">
-                <label htmlFor={`fill-${ref}`}>{productLabel(a.product)}</label>
+                <label htmlFor={`fill-${ref}`}><ProductName p={a.product} /></label>
                 <select id={`fill-${ref}`} value={(choices && choices[ref]) || ''} disabled={working || !f.can_apply}
                   onChange={(e) => setChoice(ref, e.target.value)}>
-                  <option value="">Not picked</option>
-                  {opts.map((c) => <option key={c.key} value={c.key}>{lineLabel(c)}</option>)}
+                  <option value="">Skip (not picked)</option>
+                  {suggested.length > 0 && (
+                    <optgroup label="Suggested">
+                      {suggested.map((c) => <option key={c.key} value={c.key}>{lineLabel(c)}</option>)}
+                    </optgroup>
+                  )}
+                  {others.length > 0 && (
+                    <optgroup label={suggested.length > 0 ? 'Other lines' : 'All lines'}>
+                      {others.map((c) => <option key={c.key} value={c.key}>{lineLabel(c)}</option>)}
+                    </optgroup>
+                  )}
                   <option value="skip">Skip this product</option>
                 </select>
                 {str(a.reason) && <span className="admin-note"> {str(a.reason)}</span>}
@@ -213,7 +267,7 @@ function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose, onAppl
           <p className="admin-note"><strong>Not on the estimate</strong> (never added; add a line in FieldPulse by hand if needed):</p>
           <ul className="doc-checks">
             {missing.map((n, i) => (
-              <li key={i} className="doc-check doc-check-warn">{productLabel(n.product)}: {str(n.reason) || 'No matching line.'}</li>
+              <li key={i} className="doc-check doc-check-warn"><ProductName p={n.product} />: {str(n.reason) || 'No matching line.'}</li>
             ))}
           </ul>
         </div>

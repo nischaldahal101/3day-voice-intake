@@ -282,6 +282,7 @@ class FakeCartDB:
     # --- E6: jobs.py's fill record / snapshot / lease rules ------------------------------
     snapshots = None
     leases = None
+    memory = None           # E6b: (user, product_key) -> item_id
 
     def set_cart_fill(self, user_id, cart_id, record, started_at):
         c = self.carts.get(cart_id)
@@ -329,6 +330,16 @@ class FakeCartDB:
         self.leases[key] = holder
         return True
 
+    def get_fill_memory(self, user_id, keys):
+        return {k: v for (u, k), v in (self.memory or {}).items() if u == user_id and k in keys}
+
+    def remember_fill_lines(self, user_id, pairs):
+        if self.memory is None:
+            self.memory = {}
+        for k, v in pairs.items():
+            self.memory[(user_id, k)] = int(v)
+        return len(pairs)
+
     def release_fill_lease(self, key, holder):
         if (self.leases or {}).get(key) == holder:
             del self.leases[key]
@@ -341,7 +352,8 @@ class FakeCartDB:
                      "claim_cart_slot", "mark_cart_sending", "set_cart_fieldpulse",
                      "finish_cart_slot", "set_cart_item_types", "set_cart_fill",
                      "set_cart_fill_pending", "save_estimate_snapshot", "get_estimate_snapshot",
-                     "claim_fill_lease", "release_fill_lease"):
+                     "claim_fill_lease", "release_fill_lease", "get_fill_memory",
+                     "remember_fill_lines"):
             stack.enter_context(mock.patch.object(cp.jobs, name, getattr(self, name),
                                                   create=True))
         return stack

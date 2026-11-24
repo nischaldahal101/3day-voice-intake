@@ -7,7 +7,7 @@ import {
   FILL_STATE_LABEL, fillStateLabel, fillBusy, flagTexts, costChangeText, estimateLabel, productLabel, lineLabel,
   applyPrompt, undoPrompt, fixByHandText,
   FILL_WAIT_MAX_ERRORS, FILL_WAIT_MAX_POLLS, autoFillExpected, autoFillWait, fillWait, fillWaitStep,
-  shouldWaitForFill, waitKey,
+  shouldWaitForFill, waitKey, typeGuessText, lineOptions,
 } from './carts.js'
 
 test('hashes', () => {
@@ -113,7 +113,7 @@ test('E4 (history) labels and E6 fill labels, busy, texts, prompts', () => {
   assert.ok(a.includes('2 line(s)') && a.includes('customer price') && a.includes('Undo'))
   // F-123: Undo names the estimate the change was MADE on (applied), not the current preview.
   const u = undoPrompt({ estimate_id: 901, estimate: { ...est, id: 901, title: 'Old estimate' }, customer_name: 'Pat Doe' })
-  assert.ok(u.includes('edited it since') && u.includes('Old estimate') && u.includes('Customer: Pat Doe'))
+  assert.ok(u.includes('changed it since (status, lines, prices or text)') && u.includes('Old estimate') && u.includes('Customer: Pat Doe'))
   assert.ok(undoPrompt({ estimate_id: 901 }).includes('Estimate 901'))
   assert.ok(undoPrompt(null).includes('Estimate: —'))
 })
@@ -204,4 +204,34 @@ test('F-134: fixByHandText names the earlier estimate and promises only no autom
   assert.ok(!/won.t change it again/.test(t))
   assert.ok(fixByHandText({ estimate_id: 901 }).includes('Estimate 901'))
   assert.ok(fixByHandText(null).includes('the estimate'))
+})
+
+test('E6b: type guess text and every-line options (suggested first)', () => {
+  assert.equal(typeGuessText({ item_type: 'Faucet' }), 'Looks like: Faucet')
+  assert.equal(typeGuessText({ item_type: null }), 'Type not identified')
+  assert.equal(typeGuessText({ item_type: '  ' }), 'Type not identified')
+  assert.equal(typeGuessText(null), 'Type not identified')
+  const plan = { lines: [{ key: '1.0', title: 'Tub/Shower Fixtures and Valve' }, { key: '1.1', title: 'Faucet - Bathroom' },
+    { key: '0.0', title: 'Niche' }, null, { title: 'no key' }] }
+  const o = lineOptions(plan, { candidates: [{ key: '1.1', title: 'Faucet - Bathroom' }] })
+  assert.deepEqual(o.suggested.map((c) => c.key), ['1.1'])
+  assert.deepEqual(o.others.map((c) => c.key), ['1.0', '0.0'])
+  const none = lineOptions(plan, { candidates: [] })
+  assert.deepEqual(none.suggested, [])
+  assert.equal(none.others.length, 3)
+  // A plan stored before E6b (no lines): suggestions only.
+  assert.deepEqual(lineOptions({}, { candidates: [{ key: '1.1' }] }).others, [])
+  assert.deepEqual(lineOptions(null, null), { suggested: [], others: [] })
+  assert.deepEqual(flagTexts(['remembered']), ['Placed like last time'])
+})
+
+test('R6: fixByHandText names what was changed in FieldPulse when known', () => {
+  const t = fixByHandText({ estimate_id: 901, estimate: { id: 901, title: 'Bath remodel' },
+    edited_changes: ['the status changed (Sent → Accepted)', ' ', 7] })
+  assert.ok(t.startsWith('It was changed in FieldPulse after the app filled it: the status changed (Sent → Accepted). '))
+  assert.ok(t.includes("can't undo its earlier change to Bath remodel"))
+  const many = fixByHandText({ edited_changes: ['a', 'b', 'c', 'd', 'e', 'f', 'g'] })
+  assert.ok(many.includes('a; b; c; d; e; and 2 more.'))
+  assert.ok(!fixByHandText({ edited_changes: [] }).includes('changed in FieldPulse after'))
+  assert.ok(!fixByHandText({ edited_changes: 'x' }).includes('changed in FieldPulse after'))
 })

@@ -1727,6 +1727,15 @@ FILL_UNDO_EDITED = ("The estimate was edited after the app changed it, so the ap
 FILL_EDITED_SINCE = ("The estimate was changed in FieldPulse after the app filled it, so Undo "
                      "is no longer offered. Fix it by hand if needed: the lines as they were "
                      "before the app changed them are below.")
+# R6: the same two messages naming what changed (plain words, estimate_fill.content_changes).
+FILL_UNDO_EDITED_WHAT = ("The estimate was edited after the app changed it ({what}), so the app "
+                         "won't undo it. Fix it by hand in FieldPulse: the lines as they were "
+                         "before the app changed them are below.")
+FILL_EDITED_SINCE_WHAT = ("The estimate was changed in FieldPulse after the app filled it ({what}), "
+                          "so Undo is no longer offered. Fix it by hand if needed: the lines as "
+                          "they were before the app changed them are below.")
+FILL_UNDO_GONE = ("The estimate is no longer in FieldPulse, so the app won't undo its change "
+                  "and Undo is no longer offered.")
 FILL_UNDONE = "Undone: the estimate is back to how it was before Apply."
 FILL_UNDO_MISMATCH = ("Undo was sent, but the estimate doesn't match the saved copy exactly. "
                       "Check it in FieldPulse (the saved copy is in Details for troubleshooting).")
@@ -1758,6 +1767,10 @@ FILL_RECONCILED_ORIGINAL = ("The earlier change isn't on the estimate: it matche
 # Round 4 (F-131): "edited" = a verified Apply whose estimate changed since (seen by Check
 # again or a refused Undo): not unresolved (Apply allowed on a new preview), never "Applied",
 # no Undo; the page shows "Fix it by hand".
+# E6b (2026-11-23): the preview reads this user's line memory (jobs.get_fill_memory, best
+# effort) and stores the map used in plan["memory"]; Apply rebuilds with that map, never a
+# fresh read. The user's picks are remembered (jobs.remember_fill_lines) ONLY after the
+# verified "applied" save in _FillCtx.apply, nowhere else.
 FILL_UNRESOLVED = ("sending", "unchecked", "unclear", "differs", "restore_failed",
                    "undo_unclear")
 FILL_UNRESOLVED_APPLY = ("sending", "unchecked")   # an Apply that was never read back
@@ -1944,10 +1957,42 @@ def _fill(user_id, cart_id, action, choices, started, expect=None):
         store.release_fill_lease(cart_key, holder)
 
 
+def _edited_msg(with_what, plain, changes):
+    """R6: the "edited" message, naming what changed when it is known."""
+    import estimate_fill
+    return with_what.format(what=estimate_fill.changes_text(changes)) if changes else plain
+
+
 def _diff_text(diffs, n=3):
     shown = " ".join(str(d) for d in (diffs or [])[:n])
     more = len(diffs or []) - n
     return shown + (f" (+{more} more)" if more > 0 else "")
+
+
+def _n(count, one, many):
+    return f"{count} {one if count == 1 else many}"
+
+
+def _preview_message(plan):
+    """E6b: plain words for a preview. Only products with suggested lines the app couldn't
+    choose between count as "must decide"; products with no suggested line are skipped unless
+    picked; say so when Apply works with no picks at all."""
+    fill = plan.get("change_count") or 0
+    amb = [a for a in plan.get("ambiguous") or [] if isinstance(a, dict)]
+    decide = sum(1 for a in amb if a.get("candidates"))
+    none = len(amb) - decide
+    parts = [_n(fill, "line to fill", "lines to fill")]
+    if decide:
+        parts.append(_n(decide, "product needs", "products need") + " you to pick "
+                     + ("its line (skipped if you don't)" if decide == 1
+                        else "their line (skipped if you don't)"))
+    if none:
+        parts.append(_n(none, "product has", "products have")
+                     + " no suggested line and will be skipped unless you pick one")
+    text = "Preview ready: " + "; ".join(parts) + "."
+    if fill and not decide:
+        text += " Apply works without any picks."
+    return text + " Nothing is changed until you press Apply."
 
 
 class _FillCtx:
@@ -2065,16 +2110,14 @@ class _FillCtx:
     def _preview(self, est, message, candidates=None, note=None, **extra):
         import uuid
         ef = self.ef
-        plan = ef.build_plan(est, self.products)
+        plan = ef.build_plan(est, self.products, remembered=self._memory())
         fields = {"estimate": ef.summary(est), "plan": plan, "fingerprint": ef.fingerprint(est),
                   "preview_id": uuid.uuid4().hex, **extra}
         if candidates is not None:
             fields["candidates"] = candidates
         if message is None:
             if plan["change_count"] or plan["ambiguous"]:
-                message = (f"Preview ready: {plan['change_count']} line(s) to fill"
-                           + (f", {len(plan['ambiguous'])} need your choice" if plan["ambiguous"] else "")
-                           + ". Nothing is changed until you press Apply.")
+                message = _preview_message(plan)
             elif plan["matched"]:
                 message = "Nothing to change: the matching lines are already filled in."
             else:
@@ -2082,6 +2125,31 @@ class _FillCtx:
         if note:
             message = f"{note} {message}"
         return self.save("preview", message, **fields)
+
+    def _memory(self):
+        """E6b: this user's remembered lines for the cart's products ({memory_key: item_id}).
+        Best effort: a read failure means no memory (the plan falls back to the type)."""
+        keys = sorted({k for k in (self.ef.memory_key(p.get("brand"), p.get("model"))
+                                   for p in self.products or []) if k})
+        if not keys:
+            return {}
+        try:
+            return self.store.get_fill_memory(self.user_id, keys) or {}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[%s] line memory unavailable (%s)", self.cart_id, type(exc).__name__)
+            return {}
+
+    def _remember(self, plan):
+        """E6b: after a VERIFIED Apply only (never dry run / refused / unverified): store the
+        user's picks (brand+model -> item id). Best effort, never changes the result."""
+        pairs = self.ef.picks_to_remember(plan)
+        if not pairs:
+            return
+        try:
+            self.store.remember_fill_lines(self.user_id, pairs)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[%s] could not store line memory (%s)", self.cart_id,
+                           type(exc).__name__)
 
     def _reconcile(self, applied):
         """F-126/F-128: an earlier write that was never confirmed, READ now (GET only, never a
@@ -2131,25 +2199,46 @@ class _FillCtx:
         msg = FILL_UNRESOLVED_MISMATCH.format(est=est_id, diffs=_diff_text(left)) + tail
         return None, None, self.save("attention", msg, error=msg, applied=kept, preview_id=None)
 
+    def _edited(self, a, current):
+        """R6: was the estimate of write record `a` edited since the app's own read-back?
+        `current` = a GET (None = 404). -> None (not edited) or a list of what changed in
+        plain words ([] = edited, what isn't known). A VERIFIED Apply that stored its content
+        (`written`, from the same-job read-back) compares CONTENT (estimate_fill.
+        content_changes: updated_at and fields outside the PUT body ignored, so the QuickBooks
+        sync's updated_at bump is not an edit). Everything else (records from before R6, any
+        other status) keeps the rule "updated_at is no longer the read-back's"."""
+        ef = self.ef
+        if current is None or current.get("deleted_at") not in (None, "", False):
+            return ["the estimate was deleted"]
+        written = a.get("written") if a.get("status") == "applied" else None
+        if isinstance(written, dict):
+            try:
+                return ef.content_changes(written, current) or None
+            except ValueError:
+                pass
+        return None if ef.fingerprint(current) == a.get("after_updated_at") else []
+
     def _note_read(self, est_id, current):
-        """F-131 (R5): the ONE rule for every read of an estimate during Check again. When
+        """F-131 (R5, R6): the ONE rule for every read of an estimate during Check again. When
         `est_id` is the estimate of a verified Apply (status "applied" + after_updated_at)
-        and `current` (the GET result, None = 404) is gone or its updated_at is no longer the
-        app's own read-back, the "edited" state is SAVED right away (one conditional write,
-        the request stays pending), before any further GET / plan / lookup, so no later
-        failure or read can bring back Applied / Total checked / Undo. -> note or None."""
+        and `current` (the GET result, None = 404) is gone or was edited since (_edited: its
+        content, or for an old record its updated_at), the "edited" state is SAVED right away
+        (one conditional write, the request stays pending), before any further GET / plan /
+        lookup, so no later failure or read can bring back Applied / Total checked / Undo.
+        -> note (names what changed) or None."""
         a = self._applied()
         if (not a or a.get("status") != "applied" or not a.get("after_updated_at")
                 or int(a.get("estimate_id") or 0) != int(est_id or 0)):
             return None
-        if (current is not None and current.get("deleted_at") in (None, "", False)
-                and self.ef.fingerprint(current) == a["after_updated_at"]):
+        changes = self._edited(a, current)
+        if changes is None:
             return None
-        self.save("attention", FILL_EDITED_SINCE, preview_id=None,
+        msg = _edited_msg(FILL_EDITED_SINCE_WHAT, FILL_EDITED_SINCE, changes)
+        self.save("attention", msg, preview_id=None,
                   applied={**a, "status": "edited", "after_updated_at": None,
-                           "edited_since": _now_iso()},
+                           "edited_since": _now_iso(), "edited_changes": changes[:20]},
                   pending=self.rec.get("pending"))
-        return FILL_EDITED_SINCE
+        return msg
 
     def _check_applied(self):
         """F-131: Check again re-reads the estimate of a verified Apply (the one Undo is
@@ -2188,8 +2277,9 @@ class _FillCtx:
                              preview_id=None, **keep)
         est = _get_estimate(self.cfg, pick["target_id"])
         # The same rule for this read: it may be the applied estimate, edited since the first GET.
-        if not edited and self._note_read(pick["target_id"], est):
-            note = " ".join(n for n in (note, FILL_EDITED_SINCE) if n)
+        seen = None if edited else self._note_read(pick["target_id"], est)
+        if seen:
+            note = " ".join(n for n in (note, seen) if n)
             pre = f"{note} "
         problem = _est_problem(est, self.int_cid)
         if problem:
@@ -2252,7 +2342,9 @@ class _FillCtx:
         stored = self.rec.get("choices") if isinstance(self.rec.get("choices"), dict) else {}
         use = {**stored, **(choices if isinstance(choices, dict) else {})}
         try:
-            plan2 = ef.build_plan(fresh, self.products, use)
+            # The memory the user's preview was built with (not a fresh read: the plan must
+            # be exactly the one they saw).
+            plan2 = ef.build_plan(fresh, self.products, use, remembered=plan.get("memory"))
             body = ef.build_put_body(fresh, plan2)
         except ValueError as exc:
             return self.refuse(f"Not changed: {exc}")
@@ -2319,7 +2411,7 @@ class _FillCtx:
         # Fields outside the lines that FieldPulse changed by itself (the docs' write test saw
         # commission_recipient_id set by a PUT): named, never silently accepted.
         side = sorted(k for k in body if k != "line_items"
-                      and not ef.bodies_match(back.get(k), body.get(k)))
+                      and not ef.bodies_match(back.get(k), body.get(k), k))
         diffs = ef.verify_write(fresh, body, after)     # line text + my price as sent
         rec_applied = {**applied, "after_updated_at": ef.fingerprint(after),
                        "checked": list(FILL_CHECKED), "as_planned": not diffs,
@@ -2333,8 +2425,13 @@ class _FillCtx:
         message = FILL_APPLIED
         if side:
             message += f" FieldPulse also changed: {', '.join(side)}. Check the estimate."
-        return self.save("applied", message, applied={**rec_applied, "status": "applied"},
-                         **fields)
+        # R6: the content this verified Apply left on the estimate (Undo / Check again compare
+        # it, not updated_at); None = can't be built -> the updated_at rule stays.
+        out = self.save("applied", message, applied={**rec_applied, "status": "applied",
+                                                     "written": ef.written_content(after)},
+                        **fields)
+        self._remember(plan2)           # verified by verify_write in this job: only here
+        return out
 
     def _restore(self, fresh, applied, last, diffs):
         """Our PUT changed something that must never change: PUT the snapshot back, then the
@@ -2391,18 +2488,23 @@ class _FillCtx:
             msg = f"Not undone: {_not_sent_reason(self.cfg, why)}."
             return self.save(state, msg, error=msg)
         current = _get_estimate(self.cfg, self.est_id)
-        if current is None or current.get("deleted_at") not in (None, "", False):
-            return self.refuse("The estimate is no longer in FieldPulse.", "attention")
-        if ef._int(current.get("customer_id")) != target_cid:
+        gone = current is None or current.get("deleted_at") not in (None, "", False)
+        if not gone and ef._int(current.get("customer_id")) != target_cid:
             msg = "That estimate isn't on the customer it was filled for any more; undo by hand."
             return self.save(state, msg, error=msg)
-        if ef.fingerprint(current) != applied["after_updated_at"]:
-            # F-128: edited since the app's own read-back -> Undo is never safe again.
-            return self.save("attention", FILL_UNDO_EDITED, error=FILL_UNDO_EDITED,
+        changes = self._edited(applied, current)    # gone -> ["the estimate was deleted"]
+        if changes is not None:
+            # F-128 / R6: edited since the app's own read-back (content changed; for an old
+            # record or an unconfirmed write: updated_at moved) -> Undo is never safe again.
+            # F-137: a deleted estimate too, saved the same way (no PUT, Undo never offered again).
+            msg = FILL_UNDO_GONE if gone else \
+                _edited_msg(FILL_UNDO_EDITED_WHAT, FILL_UNDO_EDITED, changes)
+            return self.save("attention", msg, error=msg,
                              applied={**applied, "after_updated_at": None,
                                       "status": "edited" if applied.get("status") == "applied"
                                       else applied.get("status"),
-                                      "edited_since": _now_iso()})
+                                      "edited_since": _now_iso(),
+                                      "edited_changes": changes[:20]})
         try:
             body = ef.build_put_body(snap)
         except ValueError as exc:

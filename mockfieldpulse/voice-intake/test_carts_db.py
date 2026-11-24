@@ -397,7 +397,8 @@ class TestCartsDB(unittest.TestCase):
     def test_schema_objects_known(self):
         rels, cols = self.jobs._schema_objects()
         for r in ("cart_addresses", "ferguson_carts", "idx_ferguson_carts_user",
-                  "cart_fieldpulse_slots", "estimate_snapshots", "fill_leases"):
+                  "cart_fieldpulse_slots", "estimate_snapshots", "fill_leases",
+                  "fill_line_memory"):
             self.assertIn(r, rels)
 
 
@@ -452,6 +453,20 @@ class TestEstimateFillDB(unittest.TestCase):
         self.assertEqual((got["estimate"], got["estimate_id"], got["reason"]),
                          (est, 23800001, "before_apply"))
         self.assertIsNone(J.get_estimate_snapshot(self.ub, sid))
+
+    def test_line_memory_upsert_owner_scoped(self):                           # E6b
+        J = self.jobs
+        self.assertEqual(J.get_fill_memory(self.ua, ["testbrand|tb 100"]), {})
+        self.assertEqual(J.remember_fill_lines(self.ua, {"testbrand|tb 100": 8880618,
+                                                         "bad": True, "": 5}), 1)
+        self.assertEqual(J.get_fill_memory(self.ua, ["testbrand|tb 100", "other|x"]),
+                         {"testbrand|tb 100": 8880618})
+        self.assertEqual(J.get_fill_memory(self.ub, ["testbrand|tb 100"]), {})   # per user
+        J.remember_fill_lines(self.ua, {"testbrand|tb 100": 8880612})            # latest wins
+        self.assertEqual(J.get_fill_memory(self.ua, ["testbrand|tb 100"]),
+                         {"testbrand|tb 100": 8880612})
+        self.assertEqual(J.remember_fill_lines(self.ua, {}), 0)
+        self.assertEqual(J.get_fill_memory(self.ua, []), {})
 
     def test_lease_exclusive_renew_release_expire(self):
         J = self.jobs
