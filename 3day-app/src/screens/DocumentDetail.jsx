@@ -3,7 +3,7 @@ import { ADMIN_ONLY_NOTE, deleteDocument, fetchDocument } from '../lib/api.js'
 import { fmtDateTime, isObj, str } from '../lib/admin.js'
 import {
   DASH, DOC_STATUS_LABEL, canDeleteDocument, deleteDocumentPrompt, docTypeLabel, isReading, money,
-  qty, textOr,
+  onyxOrderView, qty, textOr,
 } from '../lib/documents.js'
 
 const REFRESH_MS = 5000
@@ -126,9 +126,78 @@ function Totals({ totals }) {
   )
 }
 
+// Stage O1: an Onyx order preview. Each kit is ONE row (its parts are included in the kit,
+// never priced); add-ons below. Only labeled cost counts as a price (server: onyx_order).
+function OnyxOrder({ v }) {
+  const note = v.priceNote
+  return (
+    <div className="admin-card">
+      <h3 className="admin-card-title">Onyx order</h3>
+      <dl className="admin-fields">
+        <Field label="Job name" value={v.jobName} />
+        <Field label="Reference" value={v.reference} />
+        <Field label="P.O." value={v.po} />
+        <Field label="Total cost" value={v.totalCost} />
+      </dl>
+      <ul className="doc-checks">
+        <li className={`doc-check doc-check-${note.level}`}>{note.text}</li>
+      </ul>
+      <div className="doc-lines-wrap">
+        <table className="doc-lines">
+          <thead>
+            <tr>
+              <th>#</th><th>Item</th><th>Color / details</th><th className="num">Qty</th>
+              <th className="num">Cost</th><th>Type</th>
+            </tr>
+          </thead>
+          <tbody>
+            {v.kits.map((k, i) => (
+              <tr key={`k${i}`}>
+                <td data-label="#">{k.number || DASH}</td>
+                <td data-label="Item">
+                  <strong>{k.title}</strong>
+                  {k.parts.length > 0 && (
+                    <details className="admin-fold">
+                      <summary>{k.parts.length} part(s) included in the kit</summary>
+                      <ul className="admin-note">
+                        {k.parts.map((p, j) => <li key={j}>{p}</li>)}
+                      </ul>
+                    </details>
+                  )}
+                </td>
+                <td data-label="Color / details">{k.summary}</td>
+                <td data-label="Qty" className="num">1 kit</td>
+                <td data-label="Cost" className="num">{k.cost}</td>
+                <td data-label="Type">{k.type}</td>
+              </tr>
+            ))}
+            {v.items.map((it, i) => (
+              <tr key={`i${i}`}>
+                <td data-label="#">{it.number || DASH}</td>
+                <td data-label="Item">{it.title}{it.itemNo ? ` (${it.itemNo})` : ''}</td>
+                <td data-label="Color / details">{it.colorFinish}</td>
+                <td data-label="Qty" className="num">{it.qty}</td>
+                <td data-label="Cost" className="num">
+                  {it.cost}
+                  {it.perPieceUnclear && <div className="admin-note">for all {it.qty}? check per piece</div>}
+                </td>
+                <td data-label="Type">{it.type}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {!v.kits.length && !v.items.length && (
+        <p className="admin-note">No kits or add-ons were read from this order.</p>
+      )}
+    </div>
+  )
+}
+
 // Body (exported so it can be rendered with fixture data).
 export function DocumentDetailBody({ d, onDelete, deleting, deleteNote, isAdmin = null }) {
   const r = isObj(d.result) ? d.result : null
+  const onyx = r ? onyxOrderView(r) : null
   const canDelete = canDeleteDocument(d)
   const notAdmin = isAdmin === false
   return (
@@ -141,7 +210,22 @@ export function DocumentDetailBody({ d, onDelete, deleting, deleteNote, isAdmin 
         {r && <Totals totals={r.totals} />}
       </div>
       <div className="admin-col admin-col-full">
-        {r && <Lines lines={r.lines} />}
+        {onyx && <OnyxOrder v={onyx} />}
+        {r && !onyx && <Lines lines={r.lines} />}
+        {r && onyx && (
+          <details className="admin-trouble">
+            <summary>Details for troubleshooting</summary>
+            {onyx.linesAsRead.length > 0 ? (
+              <>
+                <p className="admin-note">
+                  Lines as read, NOT checked: their prices and kit parts aren&rsquo;t used in the
+                  material list.
+                </p>
+                <Lines lines={onyx.linesAsRead} />
+              </>
+            ) : <Lines lines={r.lines} />}
+          </details>
+        )}
         <div className="admin-card admin-delete">
           <h3 className="admin-card-title">Delete</h3>
           <p className="admin-note">

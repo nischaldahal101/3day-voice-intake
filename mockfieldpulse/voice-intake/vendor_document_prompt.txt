@@ -24,7 +24,8 @@ OUTPUT: one JSON object, nothing else (no prose, no code fences):
       "line_total": number or null
     }
   ],
-  "totals": {"subtotal": number or null, "tax": number or null, "freight": number or null, "total": number or null}
+  "totals": {"subtotal": number or null, "tax": number or null, "freight": number or null, "total": number or null},
+  "onyx": null or the ONYX object described below
 }
 
 document_type:
@@ -54,6 +55,42 @@ TOTALS
 - tax: printed sales tax. freight: printed freight, shipping or delivery charge.
 - total: printed "Total", "Order Total", "Grand Total", or "Total Cost" (even if it says it does not include tax).
 - Numbers are plain JSON numbers without "$" or commas. Any value not printed is null.
+
+ONYX ORDER PREVIEW (only for an Onyx order preview; for every other document "onyx" is null)
+An Onyx order preview has "ORDER PREVIEW" and "THE ONYX COLLECTION" in its header, a "Reference #", a "P.O.#", "Job Name", "Ordered By" and "Colors on this Order". For it, fill "lines" and "totals" as usual AND fill "onyx":
+{
+  "order_preview": true,
+  "reference": string or null,          (the "Reference #" number as printed)
+  "po": string or null,                 (the "P.O.#" as printed)
+  "order_total": number or null,        (the order's total price, if printed)
+  "order_total_label": string or null,  (that total's label exactly as printed, e.g. "Total Cost (Does NOT Include Sales Tax)")
+  "kits": [
+    {
+      "number": string or null,         (e.g. "#1")
+      "title": string or null,          (the kit's title as printed, e.g. a "... Shower Kit ...")
+      "kit_id": string or null,         (the "Part of Kit: #..." number its parts carry)
+      "price": number or null,          (the kit's printed price, e.g. from "Total Cost for Standard Shower Kit #...: $...")
+      "price_label": string or null,    (that price's label exactly as printed)
+      "base": {"size": string or null, "color": string or null, "finish": string or null, "curb": string or null, "drain": string or null},
+      "walls": {"height": string or null, "color": string or null, "style": string or null},
+      "parts": [{"title": string or null, "item": string or null}]
+    }
+  ],
+  "items": [
+    {
+      "number": string or null, "title": string or null, "item_no": string or null,
+      "part_of_kit": string or null,    (the "Part of Kit: #..." number if printed for it, else null)
+      "color": string or null, "finish": string or null,
+      "quantity": number or null,       (ONLY a printed "Quantity:"; else null)
+      "price": number or null, "price_label": string or null
+    }
+  ]
+}
+Onyx rules:
+- A KIT is a numbered item followed by parts that each say "Part of Kit: #...". Put every such part in that kit's "parts" (title as printed, "item" = its "Item: #..." number). Never put a kit part in "items" and never give a part a price: parts are included in the kit.
+- base: from the shower base part: size as printed (e.g. 60" x 34"), color, finish (e.g. Gloss Smooth), curb (the "Curb Style" or base height as printed), drain (the drain position in the base title, e.g. "Center Drain", "Left Drain"; NOT the "Drain from Rear/Left" measurements). walls: from the wall panels: height (e.g. 84"), color, style (the panel finish/pattern, e.g. Wavy Tile, Shiplap, Gloss Smooth). Anything not printed is null.
+- "items" = every numbered item that is not a kit part (corner seat, caddy, shelf, slab, trim, ...).
+- Prices: copy the amount and its label exactly as printed ("Cost", "Total Cost for Standard Shower Kit #...", "List Price", ...). If no price is printed, both are null. Never treat a list price as a cost and never calculate a price.
 
 PRIVATE INFORMATION — NEVER OUTPUT ANY OF THESE, anywhere in the JSON:
 - payment details: card numbers or last 4 digits, card type, authorization/approval/transaction numbers, payment method

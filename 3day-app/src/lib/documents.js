@@ -112,3 +112,86 @@ export function parseDocumentsHash(hash) {
   if (m) return { view: 'detail', docId: m[1] }
   return null
 }
+
+// --- Onyx order preview (stage O1) ----------------------------------------------------
+// The server stores result.onyx only for an Onyx order preview (onyx_order.read): kits
+// (one row each; parts are included in the kit, never priced) and add-on items. Money is
+// a Decimal string ("1203.57") or null.
+
+export const NO_COST = 'No cost on this PDF'
+
+export const ONYX_PRICE_NOTE = {
+  cost: { level: 'ok', text: 'Prices are your cost, as saved from Onyx.' },
+  list: { level: 'warn', text: "This PDF shows list prices, not your cost. Save it from Onyx with 'my cost'." },
+  none: { level: 'info', text: "This PDF has no prices. Save it from Onyx with 'my cost' to read your cost." },
+  unclear: { level: 'warn', text: "Some prices on this PDF aren't labeled as your cost, so they were left out." },
+}
+
+const s = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null)
+const obj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {})
+const objs = (v) => (Array.isArray(v) ? v.filter((x) => x && typeof x === 'object' && !Array.isArray(x)) : [])
+
+// "1203.57" -> "$1,203.57"; anything else -> "No cost on this PDF".
+export function costText(v) {
+  const t = s(v)
+  if (!t || !/^\d+(\.\d+)?$/.test(t)) return NO_COST
+  return money(Number(t))
+}
+
+// "Looks like: Corner Seat" / "Type not identified" (same words as the cart page).
+export function onyxTypeText(t) {
+  return s(t) ? `Looks like: ${s(t)}` : 'Type not identified'
+}
+
+// 'Base: 60" x 34", White, Gloss Smooth, curb Low Profile, Center drain. Walls: 84", White, Wavy Tile.'
+export function kitSummary(kit) {
+  const b = obj(kit && kit.base)
+  const w = obj(kit && kit.walls)
+  const base = [s(b.size), s(b.color), s(b.finish), s(b.curb) && `curb ${s(b.curb)}`,
+    s(b.drain) && `${s(b.drain)} drain`].filter(Boolean)
+  const walls = [s(w.height), s(w.color), s(w.style)].filter(Boolean)
+  const out = []
+  if (base.length) out.push(`Base: ${base.join(', ')}.`)
+  if (walls.length) out.push(`Walls: ${walls.join(', ')}.`)
+  return out.join(' ') || 'Base and walls not read.'
+}
+
+// The "Onyx order" section of a document, or null for any other document.
+export function onyxOrderView(result) {
+  const r = obj(result)
+  if (!r.onyx || typeof r.onyx !== 'object' || Array.isArray(r.onyx)) return null
+  const o = r.onyx
+  const kind = Object.hasOwn(ONYX_PRICE_NOTE, o.price_kind) ? o.price_kind : 'unclear'
+  return {
+    jobName: s(o.job_name) || DASH,
+    reference: s(o.reference) || DASH,
+    po: s(o.po) || DASH,
+    priceKind: kind,
+    priceNote: ONYX_PRICE_NOTE[kind],
+    kits: objs(o.kits).map((k) => ({
+      title: s(k.title) || (s(k.kit_id) ? `Kit ${s(k.kit_id)}` : 'Kit'),
+      number: s(k.number),
+      summary: kitSummary(k),
+      cost: costText(k.cost),
+      type: onyxTypeText(k.type_guess),
+      parts: objs(k.parts).map((p) => s(p.title) || s(p.item)).filter(Boolean),
+    })),
+    items: objs(o.items).map((it) => {
+      const q = typeof it.quantity === 'number' && Number.isFinite(it.quantity) ? it.quantity : null
+      return {
+        title: s(it.title) || s(it.item_no) || 'Item',
+        number: s(it.number),
+        itemNo: s(it.item_no),
+        colorFinish: [s(it.color), s(it.finish)].filter(Boolean).join(' ') || DASH,
+        qty: q === null ? DASH : String(q),
+        cost: costText(it.cost),
+        perPieceUnclear: q !== null && q > 1 && s(it.cost) !== null && !s(it.unit_cost),
+        type: onyxTypeText(it.type_guess),
+      }
+    }),
+    totalCost: s(o.order_total_cost) ? costText(o.order_total_cost) : NO_COST,
+    // F-139: kits/items couldn't be read: the reader's raw lines, evidence only (not checked,
+    // not in the material list).
+    linesAsRead: objs(o.lines_as_read),
+  }
+}

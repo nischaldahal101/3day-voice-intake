@@ -9,6 +9,8 @@ One entry point:
          lines: [{part_number, name, details, notes, quantity, unit, unit_price, line_total}],
          totals: {subtotal, tax, freight, total},
          checks: [{level: ok|warn|info, code, message}]}
+        + onyx: {...} ONLY for an Onyx order preview (stage O1, onyx_order.py): then `lines`
+          are one per kit + one per add-on and the Onyx checks replace the line math.
 
 Flag, don't fabricate: the model's JSON is never trusted raw. Prices and quantities are
 kept only when printed (the prompt says so and the normaliser drops anything that isn't a
@@ -47,6 +49,7 @@ from pathlib import Path
 import anthropic
 
 import extractor   # reuses MODEL, the shared client and its JSON helpers; loads .env
+import onyx_order  # stage O1: Onyx order previews (pure)
 
 logger = logging.getLogger("voice_intake.vendor_documents")
 
@@ -320,12 +323,29 @@ def _normalize(raw, customer_name):
     raw_totals = raw.get("totals") if isinstance(raw.get("totals"), dict) else {}
     totals = {k: _number(raw_totals.get(k)) for k in _TOTAL_KEYS}
 
-    checks += _math_checks(lines, totals)
+    onyx = None
+    if onyx_order.is_onyx(out["vendor"], raw.get("onyx")):
+        # Stage O1: one line per kit + one per add-on (kit parts are never lines), priced
+        # only by labeled cost; Onyx checks replace the generic line math.
+        onyx = onyx_order.read(_scrub_tree(raw["onyx"]), out["job_name"],
+                               out["document_number"])
+    if onyx is not None:
+        if not onyx["lines"]:
+            # F-139: nothing structured -> the model's lines (unchecked prices, separate kit
+            # parts) are kept only as evidence for troubleshooting, never as lines the
+            # combined vendor material list could use.
+            onyx["onyx"]["lines_as_read"] = [
+                {k: v for k, v in l.items() if k != "_printed_total"} for l in lines]
+        lines = onyx["lines"][:MAX_LINES]
+        checks = [c for c in checks if c["code"] in ("vendor_is_buyer", "job_name_is_buyer")]
+        checks += onyx["checks"]
+    else:
+        checks += _math_checks(lines, totals)
     checks += _job_name_checks(out["job_name"], customer_name)
 
     for line in lines:
-        line.pop("_printed_total")
-    return {
+        line.pop("_printed_total", None)
+    result = {
         "vendor": out["vendor"],
         "document_type": out["document_type"],
         "document_number": out["document_number"],
@@ -335,6 +355,22 @@ def _normalize(raw, customer_name):
         "totals": totals,
         "checks": checks,
     }
+    if onyx is not None:
+        result["onyx"] = onyx["onyx"]     # only Onyx documents get the key (others unchanged)
+    return result
+
+
+def _scrub_tree(value, depth=0):
+    """Every string in the model's onyx object through _scrub (private info), recursively."""
+    if depth > 6:
+        return None
+    if isinstance(value, dict):
+        return {k: _scrub_tree(v, depth + 1) for k, v in value.items() if isinstance(k, str)}
+    if isinstance(value, list):
+        return [_scrub_tree(v, depth + 1) for v in value]
+    if isinstance(value, str):
+        return _scrub(" ".join(value.split()))
+    return value
 
 
 # --- Deterministic checks ------------------------------------------------------------
