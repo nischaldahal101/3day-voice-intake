@@ -151,6 +151,34 @@ _LABEL_WORDS = frozenset((
 _OUR_BLOCK = re.compile(r"Brand- [^\n]*\nModel- [^\n]*\nColor- [^\n]*")
 NOT_LISTED = "Not listed"
 
+# O2 (2026-11-28): Mike's form labels on the "Onyx/Swan Shower w/base" line (8880606), in his
+# order. A vendor product may bring its own fill text (`block`, e.g. onyx_order.fill_products:
+# these labels with the PDF's values, or the "Onyx accessories:" list). F-140 / F-142: the FORMAT
+# of a text is never proof it is ours, and the app keeps no ownership record. For a vendor block:
+# EXACT labels and EXACT template prompts only (F-143/F-144; no word lists for vendor text) -> replaced; text already containing (e.g. equal to)
+# the block we'd write now -> unchanged (no-op); anything else -> kept + our block appended
+# (kept_text, the E6 rule). Trade-off: re-applying a changed PDF to a line filled earlier
+# appends a second block (shown as kept_text in the preview; tidy by hand or Undo).
+# Carts keep HEAD's rule exactly (incl. its Ferguson Brand/Model/Color block replacement).
+SHOWER_LABELS = ("Base Size", "Base Height", "Base Color", "Drain", "Wall Style", "Wall Height",
+                 "Wall Color")
+# F-143: his ONE prompt template (read from his real estimates, 2026-11-28) is
+#   "Base Size- L x W\nBase Height- Low, Mid, High\nBase Color-\nDrain- LH, RH, center\n
+#    Wall Style-\nWall Height-\nWall Color-".
+# Exact template prompts only, per label (case-insensitive, whitespace collapsed, spaces around
+# "x" and "," ignored). Anything else after a label is a real answer ("Drain- LH", "Drain-
+# Left/rear", "Base Height- Low, Mid", "Base Size- 60x36") -> kept + appended (kept_text).
+_TEMPLATE_PROMPTS = {"base size": "lxw", "base height": "low,mid,high", "drain": "lh,rh,center"}
+# F-144: a vendor segment is blank ONLY when it is exactly one of these labels (his current form +
+# the older "Walls ..." form; case / spaces normalised, trailing "-" / ":" / dash stripped) or a
+# label + its exact template prompt. No word lists: "No wall trim" is Mike's note, not a label.
+# Carts keep HEAD's _LABEL_WORDS rule exactly.
+_OLD_SHOWER_LABELS = ("Walls Style", "Walls Color", "Walls Height")
+_VENDOR_LABELS = frozenset(k.casefold() for k in SHOWER_LABELS + _OLD_SHOWER_LABELS)
+_FORM_LABEL = re.compile(r"(?i)(?=\b(?:" + "|".join(re.escape(k) for k in
+                                                   SHOWER_LABELS + _OLD_SHOWER_LABELS)
+                         + r")\s*[-:\u2013\u2014])")
+
 # --- PUT body (docs "Write test on an ACCEPTED estimate", 2026-11-22) -----------------------
 TOP_KEYS = ("customer_id", "job_id", "project_id", "title", "tax_rate", "status_id",
             "status_workflow_id", "notes", "internal_notes", "reference", "due_date",
@@ -331,14 +359,23 @@ def _product(p):
     def text(k):
         v = p.get(k)
         return " ".join(v.split()) if isinstance(v, str) and v.strip() else None
+    # F-141: never cut here (the vendor module sizes its text; a cut would drop items while
+    # their cost stays); a product that can't be written carries `hold` instead.
+    block = p.get("block")
+    block = block.replace("\r\n", "\n").strip() if isinstance(block, str) else None
     return {"ref": str(p.get("ref") or ""), "item_type": text("item_type"),
             "room": text("room"), "brand": text("brand"), "model": text("model"),
             "finish": text("finish"), "quantity": qty, "unit_price": price,
-            "source": text("source")}
+            "source": text("source"),
+            # O2 (vendor documents only; a Ferguson cart has none of these): its own name,
+            # fill text and the reason a missing price was left alone.
+            "title": text("title"), "block": block or None,
+            "price_note": (text("price_note") or "")[:300] or None,
+            "hold": (text("hold") or "")[:300] or None}
 
 
 def _product_view(p):
-    name = " ".join(x for x in (p["brand"], p["model"]) if x) or NOT_LISTED
+    name = p.get("title") or " ".join(x for x in (p["brand"], p["model"]) if x) or NOT_LISTED
     return {"ref": p["ref"], "name": name, "item_type": p["item_type"], "room": p["room"],
             "brand": p["brand"], "model": p["model"], "finish": p["finish"],
             "quantity": p["quantity"], "unit_price": _money(p["unit_price"])}
@@ -384,40 +421,94 @@ def _narrow(p, found):
     return (same or found), False
 
 
-def is_blank_template(text):
+def _squash(text):
+    t = " ".join(str(text or "").casefold().split())
+    return re.sub(r"\s*([x,])\s*", r"\1", t)
+
+
+def _template_prompt(label, value):
+    """F-143: True only for Mike's exact template prompt after this label."""
+    want = _TEMPLATE_PROMPTS.get(" ".join(label.casefold().split()))
+    return want is not None and _squash(value) == want
+
+
+def _labels_only(segment, prompts=True):
+    line = re.sub(r"[\s\-:\u2013\u2014]+$", "", segment.strip())
+    if not line:
+        return True
+    if not prompts:                 # carts: HEAD's rule, unchanged
+        words = [w.strip("#.") for w in re.split(r"[\s,/&]+", line.casefold())]
+        return all(w in _LABEL_WORDS for w in words if w)
+    # F-144: exactly one known label ...
+    if " ".join(line.casefold().split()) in _VENDOR_LABELS:
+        return True
+    # ... or "Base Size- L x W", "Base Height- Low, Mid, High", "Drain- LH, RH, center": exact only.
+    m = re.match(r"(?i)\s*(" + "|".join(re.escape(k) for k in SHOWER_LABELS)
+                 + r")\s*[-:\u2013\u2014]\s*(.*)\Z", segment.strip(), re.S)
+    return bool(m and _template_prompt(m.group(1), m.group(2)))
+
+
+def is_blank_template(text, prompts=True):
     """True when a description is empty or only fill-in labels (no real words of Mike's):
-    every line, without its trailing "-" / ":", is made only of _LABEL_WORDS."""
+    every line, without its trailing "-" / ":", is made only of _LABEL_WORDS (prompts=False,
+    the E6 rule: Ferguson carts keep HEAD's behavior exactly). Vendor blocks (prompts=True,
+    O2): exact labels and exact prompts only, no word lists (F-143/F-144): every segment is
+    empty, exactly one of _VENDOR_LABELS, or a shower label + its EXACT template prompt
+    ("Base Size- L x W", "Base Height- Low, Mid, High", "Drain- LH, RH, center"); several
+    labels on one line are split first (_FORM_LABEL)."""
     t = str(text or "").replace("\r\n", "\n").strip()
     if not t:
         return True
     for raw in t.split("\n"):
-        line = re.sub(r"[\s\-:\u2013\u2014]+$", "", raw.strip())
-        if not line:
-            continue
-        words = [w.strip("#.") for w in re.split(r"[\s,/&]+", line.casefold())]
-        if not all(w in _LABEL_WORDS for w in words if w):
+        parts = ([p for p in _FORM_LABEL.split(raw) if p.strip()] or [raw]) if prompts else [raw]
+        if not all(_labels_only(p, prompts) for p in parts):
             return False
     return True
 
 
 def filled_block(p):
+    if p.get("block"):            # O2: the vendor's own fill text (onyx_order.fill_products)
+        return p["block"]
     return (f"Brand- {p['brand'] or NOT_LISTED}\nModel- {p['model'] or NOT_LISTED}\n"
             f"Color- {p['finish'] or NOT_LISTED}")
+
+
+def _norm_text(text):
+    return "\n".join(line.rstrip() for line in str(text or "").replace("\r\n", "\n").strip()
+                     .split("\n"))
 
 
 def _new_description(old, p):
     """-> (new description, flag or None)."""
     block = filled_block(p)
     text = str(old or "").replace("\r\n", "\n")
-    if block in text:
-        return old if old is not None else "", "already_filled"
-    if is_blank_template(text) or _OUR_BLOCK.fullmatch(text.strip()):
+    vendor = bool(p.get("block"))
+    if block in text or (vendor and _norm_text(block) in _norm_text(text)):
+        return old if old is not None else "", "already_filled"        # no-op: nothing lost
+    if vendor:
+        # O2 (F-142): no ownership record; only blank / labels / prompts are replaced.
+        if is_blank_template(text, prompts=True):
+            return block, None
+        return text.rstrip() + "\n\n" + block, "kept_text"
+    if is_blank_template(text, prompts=False) or _OUR_BLOCK.fullmatch(text.strip()):
         return block, None
     return text.rstrip() + "\n\n" + block, "kept_text"
 
 
 def _change(p, comp):
     flags = []
+    if p.get("hold"):
+        # F-141: the vendor's text can't be written safely (e.g. too many add-ons to fit):
+        # neither the text nor the cost change; the reason is shown.
+        old_cost = _money(comp["unit_cost"])
+        return {"key": comp["key"], "line_index": comp["line_index"],
+                "component_index": comp["component_index"], "item_id": comp["item_id"],
+                "title": comp["title"], "line_title": comp["line_title"],
+                "old_description": comp["description"], "new_description": comp["description"],
+                "old_unit_cost": old_cost, "new_unit_cost": old_cost,
+                "line_quantity": comp["quantity"], "product_quantity": p["quantity"],
+                "description_changes": False, "cost_changes": False, "changes": False,
+                "flags": [p["hold"]], "product": _product_view(p)}
     new_desc, dflag = _new_description(comp["description"], p)
     if dflag:
         flags.append(dflag)
@@ -425,6 +516,8 @@ def _change(p, comp):
     if p["unit_price"] is None:
         new_cost = old_cost
         flags.append("no_price")
+        if p.get("price_note"):
+            flags.append(p["price_note"])     # O2: which add-on / kit had no usable cost
     else:
         new_cost = str(p["unit_price"].quantize(Decimal("0.01")))
     comp_qty = _dec(comp["quantity"])

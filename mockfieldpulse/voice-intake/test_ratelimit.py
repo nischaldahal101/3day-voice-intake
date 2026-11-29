@@ -217,6 +217,9 @@ class TestOrchestratorRoutes(RoutesBase):
             ("POST", "/carts/<cart_id>/send"): F, ("POST", "/carts/<cart_id>/match"): F,
             ("POST", "/carts/<cart_id>/customer"): F,
             ("POST", "/carts/<cart_id>/fill"): F, ("POST", "/carts/<cart_id>/fill/<action>"): F,
+            # O2: an Onyx vendor document fills the estimate (same budget as carts).
+            ("POST", "/documents/<doc_id>/fill"): F, ("POST", "/documents/<doc_id>/fill/estimate"): F,
+            ("POST", "/documents/<doc_id>/fill/<action>"): F,
             ("DELETE", "/admin/consultations/<job_id>"): D, ("DELETE", "/documents/<doc_id>"): D,
             ("DELETE", "/carts/<cart_id>"): D,
             ("POST", "/inbound/cart"): ratelimit.INBOUND,

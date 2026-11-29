@@ -27,10 +27,13 @@ Entry points:
                 onyx.lines_as_read, never in `lines`, so nothing unchecked is listed).
         checks = [{level, code, message}] (warnings only; nothing is ever blocked).
 
-    fill_products(onyx) -> [product]      the estimate_fill.build_plan product shape
-                                          (like ferguson_cart.fill_products), source "onyx"
-    kit_labels(kit) -> {"Base Size": .., "Base Height": .., "Base Color": .., "Drain": ..,
-                        "Wall Style": .., "Wall Height": .., "Wall Color": ..} (null = not on the PDF)
+    fill_products(onyx) -> [product]      O2: the estimate_fill.build_plan product shape
+                                          (like ferguson_cart.fill_products), source "onyx":
+                                          one per kit (Shower Base, Mike's labels as `block`)
+                                          + ONE for all add-ons (Corner Seat / Accessories)
+    kit_labels(kit) -> {"Base Size": .., "Base Height": Low|Mid|High|as printed, "Base Color": ..,
+                        "Drain": .., "Wall Style": .., "Wall Height": .., "Wall Color": ..}
+                        (null = not on the PDF); labels_text(labels) -> his "Label- value" lines
 
 Flag, don't fabricate:
   - A price counts ONLY when its printed label says cost ("Cost:", "Total Cost for ... Kit",
@@ -51,6 +54,8 @@ import math
 import re
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
+from estimate_fill import SHOWER_LABELS   # pure; Mike's shower-line labels
+
 BRAND = "Onyx"
 PRICE_KINDS = ("cost", "list", "none", "unclear")
 MAX_KITS = 50
@@ -69,8 +74,8 @@ _TYPE_RULES = (
     (re.compile(r"\b(?:niche|caddy)\b", re.I), "Niche"),
 )
 
-LABEL_KEYS = ("Base Size", "Base Height", "Base Color", "Drain", "Wall Style", "Wall Height",
-              "Wall Color")
+# Mike's form labels on his "Onyx/Swan Shower w/base" line (estimate_fill owns the template rules).
+LABEL_KEYS = SHOWER_LABELS
 
 MSG_LIST = "This PDF shows list prices, not your cost. Save it from Onyx with 'my cost'."
 MSG_NONE = "This PDF has no prices. Save it from Onyx with 'my cost' to read your cost."
@@ -402,44 +407,113 @@ def _lines(block):
     return lines
 
 
-# --- O2 input (computed and tested in O1, not wired anywhere yet) ----------------------------
+# --- O2: the products that fill the customer's existing estimate (estimate_fill.build_plan) ---
+
+ACCESSORIES_TYPE = "Corner Seat"     # 8880558 "Onyx Corner Seat / Accessories" holds every add-on
+ACCESSORIES_HEAD = "Onyx accessories:"
+# F-141: the longest accessories text we write (FieldPulse's own description limit is not
+# documented; this keeps one estimate line readable). Over it: every row shortened to qty +
+# title; still over it: the line is held (text + cost untouched, flag), never cut.
+ACCESSORIES_MAX_CHARS = 4000
+_SHORT_TITLE = 60
+
+
+def _height(curb):
+    """Mike's "Base Height" options: Low | Mid | High when exactly one is named ("Mid Height",
+    "Low Profile"), else the curb text as printed."""
+    t = _text(curb)
+    if not t:
+        return None
+    found = {name for rx, name in ((r"\blow\b", "Low"), (r"\bmid(?:dle)?\b", "Mid"),
+                                   (r"\bhigh\b", "High")) if re.search(rx, t, re.I)}
+    return found.pop() if len(found) == 1 else t
+
 
 def kit_labels(kit):
-    """Mike's shower-line form values for one stored kit; each None when not on the PDF."""
+    """Mike's shower-line form values for one stored kit (LABEL_KEYS order); each None when
+    not on the PDF."""
     b, w = _dict(_dict(kit).get("base")), _dict(_dict(kit).get("walls"))
+    return {"Base Size": _size(b.get("size")), "Base Height": _height(b.get("curb")),
+            "Base Color": _text(b.get("color")), "Drain": _drain(b.get("drain")),
+            "Wall Style": _text(w.get("style")), "Wall Height": _text(w.get("height")),
+            "Wall Color": _text(w.get("color"))}
 
-    def t(v):
-        return _text(v)
-    return {"Base Size": _size(b.get("size")), "Base Height": t(b.get("curb")),
-            "Base Color": t(b.get("color")), "Drain": _drain(b.get("drain")),
-            "Wall Style": t(w.get("style")), "Wall Height": t(w.get("height")),
-            "Wall Color": t(w.get("color"))}
+
+def labels_text(labels):
+    """'Base Size- 36" x 36"\nBase Height- Mid\n...' (one line per label, LABEL_KEYS order;
+    a missing value keeps the label with nothing after it)."""
+    lab = _dict(labels)
+    return "\n".join(f"{k}- {lab[k]}" if lab.get(k) else f"{k}-" for k in LABEL_KEYS)
 
 
 def _stored_amount(v):
     return amount(v) if isinstance(v, str) else None
 
 
+def _addon_line(it, short=False):
+    name = _text(it.get("title"), "title") or _text(it.get("item_no")) or "Item"
+    q = _qty(it.get("quantity")) or 1
+    if short:
+        return f"- {q} x {name[:_SHORT_TITLE].rstrip()}" + ("…" if len(name) > _SHORT_TITLE else "")
+    look = " ".join(x for x in (_text(it.get("color")), _text(it.get("finish"))) if x)
+    return f"- {q} x {name}" + (f" ({look})" if look else "")
+
+
+def _accessories_text(items):
+    """-> (text listing EVERY add-on, None) or (None, hold reason) when even short rows
+    don't fit ACCESSORIES_MAX_CHARS."""
+    for short in (False, True):
+        text = "\n".join([ACCESSORIES_HEAD] + [_addon_line(it, short) for it in items])
+        if len(text) <= ACCESSORIES_MAX_CHARS:
+            return text, None
+    return None, (f"Too many add-ons to fit on one estimate line ({len(items)}). Fill this line "
+                  "by hand in FieldPulse: its text and your cost were not changed.")
+
+
 def fill_products(onyx):
-    """A stored onyx block -> estimate_fill products: ONE per kit (unit_price = kit cost,
-    quantity 1, item_type "Shower Base", labels) and one per add-on item (unit_price =
-    unit_cost, null when the cost may be for several pieces). source "onyx"."""
+    """A stored onyx block -> estimate_fill products, source "onyx":
+    - ONE per kit: item_type "Shower Base", quantity 1, unit_price = the kit cost (None when
+      the PDF has no cost for it), `block` = Mike's label lines with the PDF's values.
+    - ONE for ALL add-ons together (corner seat, caddy, shelf, trim, slab, ...): item_type
+      "Corner Seat" (his "Onyx Corner Seat / Accessories" line), `block` = one line per add-on,
+      unit_price = the SUM of unit cost x quantity; when ANY add-on has no usable cost
+      (none printed, a list price, or a cost that may be for several pieces) unit_price is None
+      and `price_note` names them (the line's cost is left alone).
+    Never a separate product per add-on (and the Niche guess is not used for placement)."""
     o = _dict(onyx)
     out = []
     for i, k in enumerate(_list(o.get("kits"))):
-        b = _dict(k.get("base"))
+        labels = kit_labels(k)
+        cost = _stored_amount(k.get("cost"))
+        title = _text(k.get("title"), "title")
         out.append({"ref": f"kit{i}", "item_type": KIT_TYPE, "room": None, "brand": BRAND,
-                    "model": _text(k.get("kit_id")), "finish": _text(b.get("color")),
-                    "quantity": 1, "unit_price": _stored_amount(k.get("cost")),
-                    "source": "onyx", "title": _text(k.get("title"), "title"),
-                    "labels": kit_labels(k)})
-    for i, it in enumerate(_list(o.get("items"))):
-        finish = " ".join(x for x in (_text(it.get("color")), _text(it.get("finish"))) if x)
-        guess = it.get("type_guess")
-        out.append({"ref": f"item{i}",
-                    "item_type": guess if guess in ("Corner Seat", "Niche") else None,
-                    "room": None, "brand": BRAND, "model": _text(it.get("item_no")),
-                    "finish": finish or None, "quantity": _qty(it.get("quantity")),
-                    "unit_price": _stored_amount(it.get("unit_cost")), "source": "onyx",
-                    "title": _text(it.get("title"), "title")})
+                    "model": _text(k.get("kit_id")), "finish": labels["Base Color"],
+                    "quantity": 1, "unit_price": cost, "source": "onyx",
+                    "title": title or "Onyx shower kit", "labels": labels,
+                    "block": labels_text(labels),
+                    "price_note": None if cost is not None else
+                    "This PDF has no cost for this kit, so your cost was not changed."})
+    items = _list(o.get("items"))
+    if items:
+        total, missing = Decimal(0), []
+        for it in items:
+            unit = _stored_amount(it.get("unit_cost"))
+            if unit is None:
+                missing.append(_text(it.get("title"), "title") or _text(it.get("item_no"))
+                               or "an add-on")
+            else:
+                total += unit * (_qty(it.get("quantity")) or 1)
+        note = None
+        if missing:
+            names = "; ".join(m[:60] for m in missing[:5]) + (
+                f" and {len(missing) - 5} more" if len(missing) > 5 else "")
+            note = (f"No usable cost on this PDF for: {names}. Your cost was not changed "
+                    "(check whether a cost is per piece, or save the PDF with 'my cost').")
+        text, hold = _accessories_text(items)
+        out.append({"ref": "accessories", "item_type": ACCESSORIES_TYPE, "room": None,
+                    "brand": BRAND, "model": None, "finish": None, "quantity": 1,
+                    # The text and the cost always describe the SAME add-ons (F-141).
+                    "unit_price": None if (missing or hold) else total.quantize(_CENT, ROUND_HALF_UP),
+                    "source": "onyx", "title": f"Onyx accessories ({len(items)})",
+                    "block": text, "price_note": None if hold else note, "hold": hold})
     return out

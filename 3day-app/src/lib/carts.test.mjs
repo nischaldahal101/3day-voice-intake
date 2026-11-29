@@ -235,3 +235,11 @@ test('R6: fixByHandText names what was changed in FieldPulse when known', () => 
   assert.ok(!fixByHandText({ edited_changes: [] }).includes('changed in FieldPulse after'))
   assert.ok(!fixByHandText({ edited_changes: 'x' }).includes('changed in FieldPulse after'))
 })
+
+test('O2: a fill_eligible Onyx document waits for its first preview like a linked cart', () => {
+  assert.equal(autoFillExpected({ status: 'done', fill_eligible: true, fill: { state: 'not_filled' } }), true)
+  assert.equal(autoFillExpected({ status: 'done', fill_eligible: false, fill: {} }), false)
+  assert.equal(autoFillExpected({ status: 'done', fill: {} }), false)
+  assert.equal(autoFillExpected({ status: 'done', fill_eligible: true,
+    fill: { raw_state: 'preview', updated_at: 't1' } }), false)
+})

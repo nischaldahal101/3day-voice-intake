@@ -432,3 +432,13 @@ test('E4: cart send endpoint and message', () => {
   assert.equal(safeExceptionValue(`Send cart failed (HTTP 409): ${NAME}`),
     'Send cart failed (HTTP 409): [redacted]')
 })
+
+test('O2: document estimate fill endpoints are templated', async () => {
+  const { requestUrl } = await import('./sentryPrivacy.js')
+  assert.equal(requestUrl('https://api.example/documents/doc_0123456789ab/fill'), 'https://api.example/documents/[id]/fill')
+  for (const a of ['estimate', 'apply', 'undo']) {
+    assert.equal(requestUrl(`https://api.example/documents/doc_0123456789ab/fill/${a}`),
+      `https://api.example/documents/[id]/fill/${a}`)
+  }
+  assert.equal(requestUrl('https://api.example/documents/customers/18809123'), 'https://api.example/documents/customers/[id]')
+})

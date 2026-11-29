@@ -5,6 +5,7 @@ Run: /tmp/vi-py314/bin/python -m unittest test_onyx_order
 """
 
 import copy
+import os
 import json
 import unittest
 from decimal import Decimal
@@ -145,8 +146,8 @@ class TestRead(unittest.TestCase):
 
     def test_quantity_over_one_keeps_amount_no_unit_cost(self):
         r = oo.read(raw_onyx(kits=[], items=[
-            item('(2) Breeze 96" Long Flat Trim', 60.0, quantity=2),
-            item('#4 (3) Breeze 96" Long Flat Trim', 90.0, item_no="#6000009"),   # count in title
+            item('(2) Mist 96" Long Flat Trim', 60.0, quantity=2),
+            item('#4 (3) Mist 96" Long Flat Trim', 90.0, item_no="#6000009"),   # count in title
         ]))
         a, b = r["onyx"]["items"]
         self.assertEqual((a["quantity"], a["cost"], a["unit_cost"]), (2, "60.00", None))
@@ -206,52 +207,254 @@ class TestRead(unittest.TestCase):
 
 
 class TestProducts(unittest.TestCase):
+    """O2: one product per kit (Mike's labels as the fill text) + ONE for every add-on."""
+
     def setUp(self):
-        self.block = oo.read(raw_onyx(items=[
-            item("Liberty Corner Seat", 50.5),
-            item("Recessed Niche", 20.0, item_no="#6000002", quantity=2),
-            item("Custom Slab", None, None, item_no="#6000003"),
-        ]))["onyx"]
+        self.block = oo.read(raw_onyx(kits=[kit(1234.56, curb="x", base={
+            "size": '36" x 36"', "color": "Glacier", "finish": "Gloss Smooth",
+            "curb": "Mid Height", "drain": "Center Drain"},
+            walls={"height": '75 1/4"', "color": "Mist", "style": "Shiplap"})],
+            items=[item("Mist Gloss Smooth Liberty Corner Caddy", 77.70,
+                        color="Mist", finish="Gloss Smooth"),
+                   item("Liberty Corner Foot Shelf", 20.0, item_no="#6000002")]))["onyx"]
 
-    def test_one_per_kit_and_item(self):
-        ps = oo.fill_products(json.loads(json.dumps(self.block)))   # as stored (JSONB)
-        self.assertEqual([p["ref"] for p in ps], ["kit0", "item0", "item1", "item2"])
-        k = ps[0]
-        self.assertEqual((k["item_type"], k["quantity"], k["unit_price"], k["source"], k["brand"]),
-                         ("Shower Base", 1, Decimal("1111.11"), "onyx", "Onyx"))
-        self.assertEqual(k["labels"], {"Base Size": '60" x 32"', "Base Height": "Low Profile",
-                                       "Base Color": "White", "Drain": "Center",
-                                       "Wall Style": "Wavy Tile", "Wall Height": '84"',
-                                       "Wall Color": "White"})
-        self.assertEqual([p["item_type"] for p in ps[1:]], ["Corner Seat", "Niche", None])
-        self.assertEqual([p["unit_price"] for p in ps[1:]], [Decimal("50.50"), None, None])
-        self.assertEqual(ps[2]["quantity"], 2)
-        self.assertEqual(ps[1]["finish"], "White Gloss Smooth")
+    def products(self, block=None):
+        return oo.fill_products(json.loads(json.dumps(block or self.block)))   # as stored
 
-    def test_labels_null_when_missing(self):
+    def test_kit_labels_text(self):
+        k, acc = self.products()
+        self.assertEqual((k["ref"], k["item_type"], k["quantity"], k["unit_price"], k["source"]),
+                         ("kit0", "Shower Base", 1, Decimal("1234.56"), "onyx"))
+        self.assertEqual(k["block"], 'Base Size- 36" x 36"\nBase Height- Mid\nBase Color- Glacier\n'
+                                     'Drain- Center\nWall Style- Shiplap\nWall Height- 75 1/4"\n'
+                                     'Wall Color- Mist')
+        self.assertIsNone(k["price_note"])
+        self.assertEqual(list(k["labels"]), list(oo.LABEL_KEYS))
+
+    def test_null_label_keeps_label(self):
+        self.assertEqual(oo.labels_text({}), "\n".join(f"{k}-" for k in oo.LABEL_KEYS))
         self.assertEqual(oo.kit_labels({}), dict.fromkeys(oo.LABEL_KEYS))
-        self.assertEqual(list(oo.kit_labels({}).keys()), list(oo.LABEL_KEYS))
+        for curb, want in (("Low Profile", "Low"), ("Mid Height", "Mid"), ("High", "High"),
+                           ("Low/Mid", "Low/Mid"), ("Custom 4 in", "Custom 4 in")):
+            self.assertEqual(oo.kit_labels({"base": {"curb": curb}})["Base Height"], want)
 
-    def test_types_exist_in_estimate_fill_and_plan_reads_them(self):
-        for t in ("Shower Base", "Corner Seat", "Niche"):
-            self.assertIn(t, estimate_fill.TYPE_ITEM_IDS)
-        est = {"id": 1, "line_items": [
-            {"line_title": "Shower", "line_components": [
-                {"item_id": 8880606, "title": "Onyx Shower w/base", "description": "",
-                 "unit_cost": 0, "quantity": 1}]},
-            {"line_title": "Seat", "line_components": [
-                {"item_id": 8880558, "title": "Onyx Corner Seat", "description": "",
-                 "unit_cost": 0, "quantity": 1}]}]}
-        plan = estimate_fill.build_plan(est, oo.fill_products(self.block))
-        matched = {m["product"]["ref"] if "product" in m else m.get("ref") for m in plan["matched"]}
-        self.assertTrue({"kit0", "item0"} <= matched, plan)
+    def test_accessories_one_product_sum(self):
+        _k, acc = self.products()
+        self.assertEqual((acc["ref"], acc["item_type"], acc["quantity"], acc["unit_price"]),
+                         ("accessories", "Corner Seat", 1, Decimal("97.70")))
+        self.assertEqual(acc["block"], "Onyx accessories:\n"
+                         "- 1 x Mist Gloss Smooth Liberty Corner Caddy (Mist Gloss Smooth)\n"
+                         "- 1 x Liberty Corner Foot Shelf (White Gloss Smooth)")
+        self.assertIsNone(acc["price_note"])
+        self.assertEqual(len([p for p in self.products() if p["item_type"] == "Niche"]), 0)
+
+    def test_accessories_quantity_and_missing_cost(self):
+        b = oo.read(raw_onyx(kits=[], items=[
+            item("Corner Seat", 50.0),
+            item('(2) Flat Trim', 60.0, item_no="#6000003"),              # cost maybe for both
+            item("Custom Slab", None, None, item_no="#6000004")]))["onyx"]
+        (acc,) = self.products(b)
+        self.assertIsNone(acc["unit_price"])
+        self.assertIn("Flat Trim", acc["price_note"])
+        self.assertIn("Custom Slab", acc["price_note"])
+        self.assertNotIn("Corner Seat;", acc["price_note"])
+        self.assertIn("- 2 x (2) Flat Trim", acc["block"])
+        # unit cost x quantity when the unit cost is known
+        b2 = json.loads(json.dumps(b))
+        b2["items"] = [dict(b2["items"][0], quantity=3)]
+        (acc2,) = self.products(b2)
+        self.assertEqual(acc2["unit_price"], Decimal("150.00"))
+
+    def test_kit_without_cost_and_two_kits(self):
+        b = oo.read(raw_onyx(kits=[kit(None, None), kit(900.0, kit_id="#7000009", number="#2")]))["onyx"]
+        k1, k2 = self.products(b)
+        self.assertEqual((k1["ref"], k2["ref"]), ("kit0", "kit1"))
+        self.assertIsNone(k1["unit_price"])
+        self.assertIn("no cost for this kit", k1["price_note"])
+        self.assertEqual(k2["unit_price"], Decimal("900.00"))
 
     def test_garbage_block(self):
         self.assertEqual(oo.fill_products(None), [])
         self.assertEqual(oo.fill_products({"kits": "x", "items": [1, None]}), [])
-        ps = oo.fill_products({"kits": [{"cost": 12.5}], "items": [{"type_guess": "Faucet"}]})
-        self.assertIsNone(ps[0]["unit_price"])          # stored money is a string; else null
-        self.assertIsNone(ps[1]["item_type"])           # only Onyx guesses are trusted
+        k, acc = oo.fill_products({"kits": [{"cost": 12.5}], "items": [{"unit_cost": 5}]})
+        self.assertIsNone(k["unit_price"])              # stored money is a string; else null
+        self.assertIsNone(acc["unit_price"])
+
+    def test_plan_on_mikes_template(self):
+        """The Bathroom template (fixture: made-up values): the kit fills the Shower Base line
+        (template labels replaced), the add-ons fill Corner Seat / Accessories ("-")."""
+        est = {"id": 1, "line_items": [{"line_title": "Shower and Glass", "line_components": [
+            {"item_id": 8880606, "title": "Onyx/Swan Shower w/base",
+             "description": "Base Size- L x W\nBase Height- Low, Mid, High\nBase Color-\nDrain-\n"
+                            "Wall Style-\nWall Height-\nWall Color-",
+             "unit_cost": "1600.00", "unit_price": "3200.00", "quantity": 1},
+            {"item_id": 8880558, "title": "Onyx Corner Seat / Accessories", "description": "-",
+             "unit_cost": "300.00", "unit_price": "600.00", "quantity": 1}]}]}
+        plan = estimate_fill.build_plan(est, self.products())
+        by = {m["product"]["ref"]: m for m in plan["matched"]}
+        self.assertEqual(set(by), {"kit0", "accessories"})
+        self.assertEqual(by["kit0"]["new_description"], self.products()[0]["block"])
+        self.assertEqual((by["kit0"]["old_unit_cost"], by["kit0"]["new_unit_cost"]),
+                         ("1600.00", "1234.56"))
+        self.assertEqual(by["kit0"]["flags"], [])
+        self.assertEqual(by["accessories"]["new_unit_cost"], "97.70")
+        self.assertTrue(by["accessories"]["new_description"].startswith("Onyx accessories:"))
+        self.assertEqual(by["kit0"]["product"]["name"], self.products()[0]["title"])
+        self.assertEqual(plan["ambiguous"], [])
+
+    def test_two_kits_one_line_asks(self):
+        b = oo.read(raw_onyx(kits=[kit(), kit(900.0, kit_id="#7000009", number="#2")]))["onyx"]
+        est = {"id": 1, "line_items": [{"line_title": "Shower and Glass", "line_components": [
+            {"item_id": 8880606, "title": "Onyx/Swan Shower w/base", "description": "",
+             "unit_cost": "0", "quantity": 1}]}]}
+        plan = estimate_fill.build_plan(est, self.products(b))
+        self.assertEqual(plan["matched"], [])
+        self.assertEqual({a["product"]["ref"] for a in plan["ambiguous"]}, {"kit0", "kit1"})
+
+    def test_types_exist_in_estimate_fill(self):
+        for t in ("Shower Base", "Corner Seat"):
+            self.assertIn(t, estimate_fill.TYPE_ITEM_IDS)
+
+
+class TestTemplateDetection(unittest.TestCase):
+    """O2: Mike's shower-line label template counts as labels-only; real answers don't."""
+
+    TEMPLATE = ("Base Size- L x W\nBase Height- Low, Mid, High\nBase Color-\nDrain- LH, RH, center\n"
+                "Wall Style-\nWall Height-\nWall Color-")
+    OLD_FORMS = ("Base Height - \nWalls Style - \nWalls Color - \nWalls Height -",
+                 "Base Height - \nBase Color-\nWalls Style - \nWalls Color - \nWalls Height -")
+
+    def test_f143_exact_template_and_old_forms_are_blank(self):
+        T = self.TEMPLATE
+        for text in (T, T.replace("\n", "\r\n"), T.replace("\n", "   \n") + "  ",
+                     "base size-  l  X  w\nBASE HEIGHT- low ,mid,  high\nDrain-lh,rh , CENTER",
+                     "Base Size- L x W Base Height- Low, Mid, High Base Color- Drain- LH, RH, center",
+                     *self.OLD_FORMS, "-", "", "Base Color-\nDrain-",
+                     "BASE COLOR -  Drain- Walls Height \u2013", "walls   style:"):
+            with self.subTest(text=text):
+                self.assertTrue(estimate_fill.is_blank_template(text))
+
+    def test_f143_anything_else_is_a_real_value(self):
+        for text in ("Drain- Left/rear", "Drain- LH", "Drain- center", "Drain- LH, RH",
+                     "Base Height- Low, Mid", "Base Height- Mid, Low, High", "Base Height- Low",
+                     "Base Size- 60x36", "Base Height - Low Profile", "Base Height - Low Profile 60x36",
+                     'Base Height - 1-1/2"', "Base Height- Low, Mid, ...", "Base Size: W x L",
+                     "Wall Style- \u2026", "Drain- Center, Left, Right", "Base Size- 36 x 36",
+                     "Base Size- L x W\nBase Color- Glacier", "Base Size- L x W\nCustomer wants a bench",
+                     self.TEMPLATE.replace("Drain- LH, RH, center", "Drain- Left/rear")):
+            with self.subTest(text=text):
+                self.assertFalse(estimate_fill.is_blank_template(text))
+                p = estimate_fill._product({"ref": "kit0", "block": "Base Size- 9\" x 9\""})
+                new, flag = estimate_fill._new_description(text, p)
+                self.assertEqual(flag, "kept_text")
+                self.assertTrue(new.startswith(text.rstrip()))
+
+    F144_NOTES = ("No wall trim", "Wall trim", "No drain", "Base", "Height", "Wall", "Style",
+                  "Base color wall", "Drain Wall")
+
+    def test_f144_label_word_notes_are_real_text(self):
+        prod = estimate_fill._product({"ref": "kit0", "block": "Base Size- 9\" x 9\""})
+        for note in self.F144_NOTES:
+            for text in (note, self.TEMPLATE + "\n" + note, note + "\n" + self.TEMPLATE):
+                with self.subTest(text=text):
+                    self.assertFalse(estimate_fill.is_blank_template(text))
+                    new, flag = estimate_fill._new_description(text, prod)
+                    self.assertEqual(flag, "kept_text")
+                    self.assertTrue(new.startswith(text))
+        # Ferguson's generic label words are no longer "blank" for a vendor block either.
+        self.assertFalse(estimate_fill.is_blank_template("Brand-\nColor-\nHandles-"))
+        self.assertTrue(estimate_fill.is_blank_template("Brand-\nColor-\nHandles-", prompts=False))
+
+    def test_f143_carts_keep_heads_rule(self):
+        """Without a vendor block (carts) prompts and the plural labels are never blank."""
+        for text in (self.TEMPLATE, "Drain- LH, RH, center", *self.OLD_FORMS):
+            with self.subTest(text=text):
+                self.assertFalse(estimate_fill.is_blank_template(text, prompts=False))
+
+    def test_f140_format_is_not_provenance(self):
+        prod = estimate_fill._product({"ref": "kit0", "item_type": "Shower Base",
+                                       "block": "\n".join(f"{k}- new" for k in estimate_fill.SHOWER_LABELS)})
+        mikes = ("Base Size- 48 x 36\nBase Height- High\nBase Color- Customer approved Sand\n"
+                 "Drain- Left\nWall Style- Keep existing tile\nWall Height- 96 inches\n"
+                 "Wall Color- Match existing")
+        new, flag = estimate_fill._new_description(mikes, prod)
+        self.assertEqual(flag, "kept_text")
+        self.assertTrue(new.startswith(mikes + "\n\n"))
+        # F-142: no ownership record. A full block of the same format with other values is
+        # Mike's (kept + appended); the block we'd write now, exactly (CRLF / trailing spaces
+        # ignored) -> unchanged.
+        other = "\n".join(f"{k}- old" for k in estimate_fill.SHOWER_LABELS)
+        self.assertEqual(estimate_fill._new_description(other, prod)[1], "kept_text")
+        same = prod["block"].replace("\n", "  \r\n") + "\r\n"
+        self.assertEqual(estimate_fill._new_description(same, prod), (same, "already_filled"))
+        acc = estimate_fill._product({"ref": "accessories", "block": "Onyx accessories:\n- 1 x New"})
+        self.assertEqual(estimate_fill._new_description("Onyx accessories:\n- 1 x Old", acc)[1], "kept_text")
+        self.assertEqual(estimate_fill._new_description("-", acc), (acc["block"], None))
+        new, flag = estimate_fill._new_description("Mike: client wants grey grout", prod)
+        self.assertEqual(flag, "kept_text")
+        self.assertEqual(estimate_fill._new_description(new, prod)[1], "already_filled")
+
+    def test_f140_cart_descriptions_same_as_head(self):
+        """A Ferguson product (no vendor block) gets exactly HEAD's _new_description result."""
+        import importlib.util
+        import subprocess
+        import tempfile
+        src = subprocess.run(["git", "show", "HEAD:mockfieldpulse/voice-intake/estimate_fill.py"],
+                             capture_output=True, text=True, check=True,
+                             cwd=os.path.dirname(os.path.abspath(__file__))).stdout
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as f:
+            f.write(src)
+        spec = importlib.util.spec_from_file_location("estimate_fill_head", f.name)
+        head = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(head)
+        os.unlink(f.name)
+        raw = {"ref": "item0", "item_type": "Shower Base", "brand": "Testbrand", "model": "TB-1",
+               "finish": "White", "quantity": 1, "unit_price": None}
+        texts = ("", "-", "Base Size- L x W\nBase Color-",
+                 "Base Size- 48 x 36\nBase Height- High\nBase Color- Sand\nDrain- Left\n"
+                 "Wall Style- Tile\nWall Height- 96\nWall Color- Match",
+                 "Brand- Old\nModel- X\nColor- Red", "brand model color finish notes",
+                 "Mike's own words", "Brand- Testbrand\nModel- TB-1\nColor- White",
+                 "Drain- LH, RH, center", TestTemplateDetection.TEMPLATE, *TestTemplateDetection.OLD_FORMS,
+                 "No wall trim", TestTemplateDetection.TEMPLATE + "\nNo wall trim", "Base color wall")
+        for t in texts:
+            with self.subTest(t=t):
+                self.assertEqual(estimate_fill._new_description(t, estimate_fill._product(raw)),
+                                 head._new_description(t, head._product(raw)))
+
+
+
+class TestF141LongAccessories(unittest.TestCase):
+    def addons(self, n, title="Accessory {i:02d} Liberty Custom Shower Wall Trim Molding Extension"):
+        return [item(title.format(i=i), 10.0, item_no=f"#61{i:05d}") for i in range(1, n + 1)]
+
+    def test_all_rows_kept_cost_matches(self):
+        b = oo.read(raw_onyx(kits=[], items=self.addons(35)))["onyx"]
+        (acc,) = oo.fill_products(b)
+        self.assertEqual(acc["block"].count("\n- "), 35)
+        self.assertIn("Accessory 35", acc["block"])
+        self.assertEqual(acc["unit_price"], Decimal("350.00"))
+        self.assertIsNone(acc["hold"])
+        self.assertLessEqual(len(acc["block"]), oo.ACCESSORIES_MAX_CHARS)
+
+    def test_short_rows_when_long_then_hold(self):
+        b = oo.read(raw_onyx(kits=[], items=self.addons(45, "Accessory {i:02d} " + "Long words " * 20)))["onyx"]
+        (acc,) = oo.fill_products(b)
+        self.assertEqual(acc["block"].count("\n- "), 45)          # every row, shortened
+        self.assertNotIn("(White", acc["block"])
+        self.assertLessEqual(len(acc["block"]), oo.ACCESSORIES_MAX_CHARS)
+        self.assertEqual(acc["unit_price"], Decimal("450.00"))
+        b = oo.read(raw_onyx(kits=[], items=self.addons(150, "Accessory {i:03d} " + "Long words " * 20)))["onyx"]
+        (acc,) = oo.fill_products(b)
+        self.assertIsNone(acc["unit_price"])
+        self.assertIsNone(acc["block"])
+        self.assertIn("Too many add-ons", acc["hold"])
+        est = {"id": 1, "line_items": [{"line_title": "Shower and Glass", "line_components": [
+            {"item_id": 8880558, "title": "Onyx Corner Seat / Accessories", "description": "-",
+             "unit_cost": "300.00", "quantity": 1}]}]}
+        (m,) = estimate_fill.build_plan(est, [acc])["matched"]
+        self.assertEqual((m["changes"], m["new_description"], m["new_unit_cost"]), (False, "-", "300.00"))
+        self.assertIn("Too many add-ons", m["flags"][0])
 
 
 class TestReader(Base):

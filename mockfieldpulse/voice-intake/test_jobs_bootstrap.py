@@ -213,7 +213,8 @@ class SchemaObjectsTests(unittest.TestCase):
                                            ("ferguson_carts", "fieldpulse"),        # E4
                                            ("ferguson_carts", "fieldpulse_history"),
                                            ("ferguson_carts", "superseded_by"),
-                                           ("ferguson_carts", "superseded_final_customer")])
+                                           ("ferguson_carts", "superseded_final_customer"),
+                                           ("vendor_documents", "estimate_fill")])     # O2
 
     def test_unknown_statement_means_always_run_ddl(self):
         sql = self.jobs._SCHEMA_SQL + "\nALTER TABLE consultation_jobs ADD CONSTRAINT x CHECK (true);\n"

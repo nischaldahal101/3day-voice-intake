@@ -313,6 +313,10 @@ def process_vendor_document(doc_id):
     # Rebuild this customer's combined vendor list (its own RQ job; never changes
     # this document's status). The customer snapshot is read from the documents.
     queue_vendor_materials(saved.get("customer_id"), ref=doc_id)
+    # O2: an Onyx order preview -> the read-only preview of filling the customer's existing
+    # estimate (best effort; other vendors never fill).
+    import documents_panel
+    documents_panel.queue_fill_plan(saved)
 
 
 def queue_vendor_materials(customer_id, manual=False, customer=None, ref=None):
@@ -373,6 +377,16 @@ def fill_cart_estimate(user_id, cart_id, action="plan", choices=None, expect=Non
         carts_panel.ensure_item_types(user_id, cart_id)
     out = fieldpulse_sync.fill_cart_estimate(user_id, cart_id, action, choices, expect)
     logger.info("[%s] cart estimate %s: %s", cart_id, action, out.get("status"))
+    return out.get("status")
+
+
+@traced_job
+def fill_document_estimate(doc_id, action="plan", choices=None, expect=None):
+    """Stage O2: one step of filling the customer's EXISTING estimate from an Onyx vendor
+    document (fieldpulse_sync.fill_document_estimate; never raises). Same actions and safety
+    rules as fill_cart_estimate; the Onyx product types are fixed (no AI step)."""
+    out = fieldpulse_sync.fill_document_estimate(doc_id, action, choices, expect)
+    logger.info("[%s] document estimate %s: %s", doc_id, action, out.get("status"))
     return out.get("status")
 
 

@@ -113,3 +113,13 @@ def enqueue_cart_fill(user_id: str, cart_id: str, action: str, choices: dict = N
                                         action, choices, expect, job_timeout=420)
     logger.info("Enqueued cart estimate %s for %s (rq id=%s)", action, cart_id, rq_job.id)
     return rq_job
+
+
+def enqueue_document_fill(doc_id: str, action: str, choices: dict = None, expect: dict = None):
+    """Stage O2: one step of filling the customer's EXISTING estimate from an Onyx vendor
+    document (worker.fill_document_estimate -> fieldpulse_sync.fill_document_estimate): the
+    same actions, `expect` and 420 s budget as enqueue_cart_fill."""
+    rq_job = consultation_queue.enqueue("worker.fill_document_estimate", doc_id, action,
+                                        choices, expect, job_timeout=420)
+    logger.info("Enqueued document estimate %s for %s (rq id=%s)", action, doc_id, rq_job.id)
+    return rq_job

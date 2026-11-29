@@ -296,8 +296,10 @@ export function fixByHandText(applied) {
 
 // F-110 (kept for E6): every link (automatic match or manual) queues a preview, but a linked
 // cart with NO fill record yet = that preview is still to come, so the detail waits for it.
+// O2: an Onyx vendor document the server says can fill (fill_eligible) waits the same way
+// (its preview is queued after the read).
 export function autoFillExpected(d) {
-  if (!d || typeof d !== 'object' || d.status !== 'linked') return false
+  if (!d || typeof d !== 'object' || (d.status !== 'linked' && d.fill_eligible !== true)) return false
   const f = d.fill && typeof d.fill === 'object' ? d.fill : null
   if (!f) return true
   return f.raw_state == null && f.updated_at == null && !f.problem

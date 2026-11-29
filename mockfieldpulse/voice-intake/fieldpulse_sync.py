@@ -1898,63 +1898,159 @@ def _est_problem(est, int_cid):
     return None
 
 
+DOC_FILL_SCOPE = "vendor-documents"     # snapshot owner of document fills (a team view)
+DOC_NOT_READ = "This document hasn't been read yet."
+DOC_NO_CUSTOMER = "This document has no customer."
+DOC_NOT_ONYX = ("Only an Onyx order preview the app could read can fill an estimate. Upload it "
+                "again if it was read with problems.")
+
+
+def document_fill_problem(doc):
+    """O2: why this vendor document can't fill an estimate (a readable sentence), or None.
+    Only a DONE Onyx order preview whose kits / add-ons were read (result.onyx + lines)."""
+    if not isinstance(doc, dict) or doc.get("status") != "done":
+        return DOC_NOT_READ
+    r = doc.get("result") if isinstance(doc.get("result"), dict) else {}
+    if not isinstance(r.get("onyx"), dict) or not r.get("lines"):
+        return DOC_NOT_ONYX
+    return None
+
+
+class _CartSource:
+    """Where a cart's fill lives and what it fills with (stage E6)."""
+    noun, summary_key, memory = "cart", "cart_id", True
+
+    def __init__(self, user_id, cart_id):
+        self.scope, self.id, self.lease_key = user_id, cart_id, f"cart:{cart_id}"
+
+    def load(self, store):
+        return store.get_ferguson_cart(self.scope, self.id)
+
+    def link_problem(self, row):
+        if row.get("status") not in ("linked", "sent") or not row.get("fieldpulse_customer_id"):
+            return "Link a FieldPulse customer first."
+        return None
+
+    def customer_id(self, row):
+        return row.get("fieldpulse_customer_id")
+
+    def content_problem(self, row):
+        return cart_fill_problem(row)
+
+    def products(self, row):
+        import ferguson_cart
+        return ferguson_cart.fill_products(row.get("parsed"))
+
+    def save(self, store, rec, started):
+        return store.set_cart_fill(self.scope, self.id, rec, started)
+
+
+class _DocumentSource:
+    """Stage O2: an Onyx vendor document fills its customer's estimate with the same engine.
+    A team view: its snapshots are owned by DOC_FILL_SCOPE, and it has no line memory (the
+    Onyx placement is fixed: kits -> Shower Base, every add-on -> Corner Seat / Accessories)."""
+    noun, summary_key, memory = "document", "document_id", False
+
+    def __init__(self, doc_id):
+        self.scope, self.id, self.lease_key = DOC_FILL_SCOPE, doc_id, f"doc:{doc_id}"
+
+    def load(self, store):
+        return store.get_vendor_document(self.id)
+
+    def link_problem(self, row):
+        if row.get("status") != "done":
+            return DOC_NOT_READ
+        return None if row.get("customer_id") else DOC_NO_CUSTOMER
+
+    def customer_id(self, row):
+        return row.get("customer_id")
+
+    def content_problem(self, row):
+        return document_fill_problem(row)
+
+    def products(self, row):
+        import onyx_order
+        r = row.get("result") if isinstance(row.get("result"), dict) else {}
+        return onyx_order.fill_products(r.get("onyx"))
+
+    def save(self, store, rec, started):
+        return store.set_document_fill(self.id, rec, started)
+
+
 def fill_cart_estimate(user_id, cart_id, action, choices=None, expect=None):
     """Plan / apply / undo the fill of one cart's estimate. NEVER raises; -> summary
     {status, message, cart_id, mode, action}. `expect` (apply / undo) = what the user saw
     when pressing the button: apply {preview_id, estimate_id}, undo {estimate_id,
     snapshot_id}; anything else (incl. None: a job queued before F-124) -> nothing written."""
+    return _run_fill(_CartSource(user_id, cart_id), action, choices, expect)
+
+
+def fill_document_estimate(doc_id, action, choices=None, expect=None):
+    """Stage O2: the same plan / apply / undo for an Onyx vendor document (record on
+    vendor_documents.estimate_fill, lease "doc:<id>", same write-mode gate as carts:
+    FIELDPULSE_CART_WRITE_MODE, else FIELDPULSE_WRITE_MODE). NEVER raises; -> summary
+    {status, message, document_id, mode, action}."""
+    return _run_fill(_DocumentSource(doc_id), action, choices, expect)
+
+
+def _run_fill(src, action, choices, expect):
     started = datetime.now(timezone.utc).isoformat()
     try:
-        out = _fill(user_id, cart_id, action, choices, started, expect)
+        out = _fill_source(src, action, choices, started, expect)
     except Exception as exc:  # noqa: BLE001 — never fails the worker job loudly
-        logger.exception("[%s] cart estimate fill crashed", cart_id)
-        report(exc, "Cart estimate fill crashed", job_id=cart_id, action=str(action)[:10])
-        out = {"status": "attention", "cart_id": cart_id, "mode": None,
+        logger.exception("[%s] %s estimate fill crashed", src.id, src.noun)
+        report(exc, f"{src.noun.capitalize()} estimate fill crashed", job_id=src.id,
+               action=str(action)[:10])
+        out = {"status": "attention", src.summary_key: src.id, "mode": None,
                "message": "The estimate fill hit an internal error. Nothing more was changed."}
         try:
-            cart = _store().get_ferguson_cart(user_id, cart_id)
-            if cart is not None:
-                rec = dict(cart.get("estimate_fill") or {})
+            row = src.load(_store())
+            if row is not None:
+                rec = dict(row.get("estimate_fill") or {})
                 rec.update(state="attention", message=out["message"], error=out["message"],
                            at=datetime.now(timezone.utc).isoformat(), pending=None,
                            preview_id=None)
-                _store().set_cart_fill(user_id, cart_id, rec, started)
+                src.save(_store(), rec, started)
         except Exception:  # noqa: BLE001
-            logger.exception("[%s] could not record the fill crash", cart_id)
+            logger.exception("[%s] could not record the fill crash", src.id)
     out.setdefault("action", action)
     return out
 
 
 def _fill(user_id, cart_id, action, choices, started, expect=None):
+    """The cart path without the crash handler (tests use it to simulate a worker death)."""
+    return _fill_source(_CartSource(user_id, cart_id), action, choices, started, expect)
+
+
+def _fill_source(src, action, choices, started, expect=None):
     import time
     import uuid
     import estimate_fill
-    import ferguson_cart
-    cfg = _config(cart=True)
+    cfg = _config(cart=True)       # carts AND documents: "estimate fills" share this gate
     mode = cfg["mode"]
     store = _store()
-    base = {"cart_id": cart_id, "mode": mode, "action": action}
+    gone = f"The {src.noun} no longer exists."
+    base = {src.summary_key: src.id, "mode": mode, "action": action}
     if action not in FILL_ACTIONS:
         return {**base, "status": "skipped", "message": "Unknown action."}
-    cart = store.get_ferguson_cart(user_id, cart_id)
-    if cart is None:
-        return {**base, "status": "skipped", "message": "The cart no longer exists."}
+    if src.load(store) is None:
+        return {**base, "status": "skipped", "message": gone}
     holder = uuid.uuid4().hex
-    cart_key = f"cart:{cart_id}"
     deadline = time.monotonic() + _FILL_LEASE_WAIT_S
-    while not store.claim_fill_lease(cart_key, holder, _FILL_LEASE_S):
+    while not store.claim_fill_lease(src.lease_key, holder, _FILL_LEASE_S):
         if time.monotonic() > deadline:
-            logger.warning("[%s] fill %s: another job for this cart is still running", cart_id, action)
+            logger.warning("[%s] fill %s: another job for this %s is still running", src.id,
+                           action, src.noun)
             return {**base, "status": "busy", "message": FILL_BUSY}
         time.sleep(2)
     try:
-        cart = store.get_ferguson_cart(user_id, cart_id)     # fresh, under the lease
-        if cart is None:
-            return {**base, "status": "skipped", "message": "The cart no longer exists."}
-        ctx = _FillCtx(store, cfg, user_id, cart, action, started)
-        return ctx.run(choices, estimate_fill, ferguson_cart, expect)
+        row = src.load(store)       # fresh, under the lease
+        if row is None:
+            return {**base, "status": "skipped", "message": gone}
+        ctx = _FillCtx(store, cfg, src, row, action, started)
+        return ctx.run(choices, estimate_fill, expect)
     finally:
-        store.release_fill_lease(cart_key, holder)
+        store.release_fill_lease(src.lease_key, holder)
 
 
 def _edited_msg(with_what, plain, changes):
@@ -1996,12 +2092,15 @@ def _preview_message(plan):
 
 
 class _FillCtx:
-    """One fill job for one cart (holds the record being written)."""
+    """One fill job for one cart or document (holds the record being written). `src` says
+    where the record lives (_CartSource / _DocumentSource); everything else is shared."""
 
-    def __init__(self, store, cfg, user_id, cart, action, started):
-        self.store, self.cfg, self.user_id, self.cart = store, cfg, user_id, cart
-        self.cart_id, self.action, self.started = cart["id"], action, started
-        self.rec = dict(cart.get("estimate_fill") or {})
+    def __init__(self, store, cfg, src, row, action, started):
+        self.store, self.cfg, self.src, self.row = store, cfg, src, row
+        # user_id = the snapshot / memory owner (the cart's user; DOC_FILL_SCOPE for documents)
+        self.user_id, self.cart_id = src.scope, src.id
+        self.action, self.started = action, started
+        self.rec = dict(row.get("estimate_fill") or {})
         self.mode = cfg["mode"]
 
     def save(self, state, message, error=None, **fields):
@@ -2021,40 +2120,43 @@ class _FillCtx:
         history = [entry] + [h for h in (self.rec.get("history") or []) if isinstance(h, dict)]
         rec.update(state=state, message=message, error=error, mode=self.mode, at=now,
                    pending=fields.get("pending"), history=history[:_FILL_HISTORY])
-        # False = the cart is gone (deleted meanwhile): callers about to write check `saved`.
-        self.saved = bool(self.store.set_cart_fill(self.user_id, self.cart_id, rec, self.started))
+        # False = the cart / document is gone (deleted meanwhile): callers about to write
+        # check `saved`.
+        self.saved = bool(self.src.save(self.store, rec, self.started))
         self.rec = rec
         logger.info("[%s] estimate fill %s: %s (%s)", self.cart_id, self.action, state, self.mode)
-        return {"status": state, "message": error or message, "cart_id": self.cart_id,
+        return {"status": state, "message": error or message, self.src.summary_key: self.cart_id,
                 "mode": self.mode, "action": self.action,
                 "estimate_id": (rec.get("estimate") or {}).get("id")}
 
     def _gone(self):
-        logger.warning("[%s] fill %s: the cart was deleted; nothing sent", self.cart_id, self.action)
-        return {"status": "skipped", "message": "The cart no longer exists. Nothing was changed.",
-                "cart_id": self.cart_id, "mode": self.mode, "action": self.action}
+        logger.warning("[%s] fill %s: the %s was deleted; nothing sent", self.cart_id,
+                       self.action, self.src.noun)
+        return {"status": "skipped",
+                "message": f"The {self.src.noun} no longer exists. Nothing was changed.",
+                self.src.summary_key: self.cart_id, "mode": self.mode, "action": self.action}
 
     def refuse(self, message, state="refused"):
         return self.save(state, message, error=message)
 
-    def run(self, choices, ef, fc, expect=None):
-        self.ef, self.fc = ef, fc
+    def run(self, choices, ef, expect=None):
+        self.ef = ef
         if self.mode == "off":
             return self.save("off", "FieldPulse sync is off. Nothing was read or changed.")
-        cart = self.cart
-        cid = cart.get("fieldpulse_customer_id")
-        if cart.get("status") not in ("linked", "sent") or not cid:
-            return self.refuse("Link a FieldPulse customer first.")
-        self.int_cid = _int_id(cid)
+        row, src = self.row, self.src
+        problem = src.link_problem(row)
+        if problem:
+            return self.refuse(problem)
+        self.int_cid = _int_id(src.customer_id(row))
         if self.int_cid is None:
             return self.refuse(f"{VENDOR_NOT_LINKED}.")
-        problem = cart_fill_problem(cart)
+        problem = src.content_problem(row)
         if problem:
             return self.refuse(problem)
         if not self.cfg["base_url"] or not self.cfg["api_key"]:
             return self.refuse("Can't reach FieldPulse: FIELDPULSE_WRITE_BASE_URL / "
                                "FIELDPULSE_WRITE_API_KEY are not set.", "needs_config")
-        self.products = fc.fill_products(cart.get("parsed"))
+        self.products = src.products(row)
         try:
             if self.action == "plan":
                 return self.plan()
@@ -2121,7 +2223,7 @@ class _FillCtx:
             elif plan["matched"]:
                 message = "Nothing to change: the matching lines are already filled in."
             else:
-                message = "Nothing on this estimate matches the cart's products."
+                message = f"Nothing on this estimate matches the {self.src.noun}'s products."
         if note:
             message = f"{note} {message}"
         return self.save("preview", message, **fields)
@@ -2129,6 +2231,8 @@ class _FillCtx:
     def _memory(self):
         """E6b: this user's remembered lines for the cart's products ({memory_key: item_id}).
         Best effort: a read failure means no memory (the plan falls back to the type)."""
+        if not self.src.memory:
+            return {}           # O2: documents have no line memory (fixed Onyx placement)
         keys = sorted({k for k in (self.ef.memory_key(p.get("brand"), p.get("model"))
                                    for p in self.products or []) if k})
         if not keys:
@@ -2142,7 +2246,7 @@ class _FillCtx:
     def _remember(self, plan):
         """E6b: after a VERIFIED Apply only (never dry run / refused / unverified): store the
         user's picks (brand+model -> item id). Best effort, never changes the result."""
-        pairs = self.ef.picks_to_remember(plan)
+        pairs = self.ef.picks_to_remember(plan) if self.src.memory else None
         if not pairs:
             return
         try:
@@ -2359,7 +2463,7 @@ class _FillCtx:
                              last={"request": request, "response": None, "http_status": None})
         snapshot_id = self.store.save_estimate_snapshot(self.user_id, self.cart_id, self.est_id,
                                                         fresh, "before_apply")
-        customer = self.cart.get("customer") if isinstance(self.cart.get("customer"), dict) else {}
+        customer = self.row.get("customer") if isinstance(self.row.get("customer"), dict) else {}
         applied = {"estimate_id": self.est_id, "snapshot_id": snapshot_id, "at": now,
                    "before_updated_at": ef.fingerprint(fresh), "after_updated_at": None,
                    "mode": self.mode, "customer_id": self.int_cid,
@@ -2478,7 +2582,7 @@ class _FillCtx:
             msg = FILL_UNDO_REVIEW
             return self.save(state, msg, error=msg)
         # F-123: everything about this undo comes from the write it undoes (the saved copy
-        # and the customer it was written for), never from the cart's current link.
+        # and the customer it was written for), never from the cart's / document's current link.
         snap, target_cid = self._snapshot(applied)
         if snap is None:
             return self.refuse("The saved copy of the estimate is missing; undo by hand.",

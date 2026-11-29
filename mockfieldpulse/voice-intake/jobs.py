@@ -518,6 +518,12 @@ CREATE TABLE IF NOT EXISTS fill_leases (
     holder       TEXT NOT NULL,
     lease_until  TIMESTAMPTZ NOT NULL
 );
+-- Stage O2 (2026-11-28, additive): an Onyx vendor document fills the customer's existing
+-- estimate with the SAME engine as a cart (fieldpulse_sync.fill_document_estimate): its record
+-- lives here (same shape as ferguson_carts.estimate_fill). Its snapshots use estimate_snapshots
+-- with clerk_user_id = 'vendor-documents' (a team view) and cart_id = the document id; its job
+-- lease is "doc:<id>" ("est:<id>" is shared with carts).
+ALTER TABLE vendor_documents ADD COLUMN IF NOT EXISTS estimate_fill JSONB;
 -- Stage E6b (2026-11-23, additive): per-user "which line" memory. One row per (Clerk user,
 -- normalized vendor brand|model, estimate_fill.memory_key) -> the pricebook item id of the
 -- estimate line the user picked for it, written ONLY after that Apply was verified. No
@@ -1215,6 +1221,8 @@ def _serialize_document(row):
         "result": row["result"],
         "error": row["error"],
         "stuck": bool(row.get("stuck")),
+        "estimate_fill": (row.get("estimate_fill")
+                          if isinstance(row.get("estimate_fill"), dict) else None),
         "created_at": _iso(row["created_at"]),
         "updated_at": _iso(row["updated_at"]),
     }
@@ -1328,12 +1336,35 @@ def update_vendor_document(doc_id: str, status: str, result: dict = None,
     return _serialize_document(row)
 
 
-def delete_vendor_document(doc_id: str) -> dict | None:
+def _fill_pending_fresh(record, max_age_s=300):
+    """A fill request queued less than 5 min ago (fill_panel.STALE_S) whose job may not hold
+    its lease yet."""
+    from datetime import datetime, timezone
+    pending = record.get("pending") if isinstance(record, dict) else None
+    if not isinstance(pending, dict):
+        return False
+    try:
+        at = datetime.fromisoformat(str(pending.get("at")).replace("Z", "+00:00"))
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return False
+    return (datetime.now(timezone.utc) - at).total_seconds() <= max_age_s
+
+
+DOC_FILL_BUSY = ("Can't delete this document while it is changing the estimate. Wait a minute, "
+                 "then try again.")
+DOC_FILL_UNRESOLVED = ("Can't delete this document yet: a change it sent to FieldPulse isn't "
+                       "confirmed. Press Check again first (this document keeps the saved copy).")
+
+
+def delete_vendor_document(doc_id: str, unresolved=()) -> dict | None:
     """Hard-delete one vendor document row (under a row lock, so a concurrent
     worker update waits, then finds it gone). Refused while queued/processing
-    unless stuck. Never touches R2 or FieldPulse (the caller deletes the PDF).
-    None if it doesn't exist, else {"deleted": False, "reason", "document"} or
-    {"deleted": True, "document"}."""
+    unless stuck, and (O2, like F-132 for carts) while an estimate fill job holds the lease
+    "doc:<id>" or its fill record's applied.status is one of `unresolved`. Never touches R2 or
+    FieldPulse (the caller deletes the PDF). None if it doesn't exist, else {"deleted": False,
+    "reason", "document"} or {"deleted": True, "document"}."""
     with pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(f"SELECT {_DOC_COLUMNS} FROM vendor_documents WHERE id = %s FOR UPDATE",
@@ -1348,6 +1379,15 @@ def delete_vendor_document(doc_id: str) -> dict | None:
                 return {"deleted": False, "document": doc,
                         "reason": "This document is still being read. Wait until it is done "
                                   "or failed, then delete it."}
+            cur.execute("SELECT 1 FROM fill_leases WHERE lease_key = %s AND lease_until > now()",
+                        ["doc:" + doc_id])
+            leased = cur.fetchone() is not None or _fill_pending_fresh(doc.get("estimate_fill"))
+            applied = (doc.get("estimate_fill") or {}).get("applied")
+            if leased or (isinstance(applied, dict)
+                          and applied.get("status") in [str(x) for x in unresolved]):
+                conn.rollback()
+                return {"deleted": False, "document": doc, "fill_busy": True,
+                        "reason": DOC_FILL_BUSY if leased else DOC_FILL_UNRESOLVED}
             cur.execute("DELETE FROM vendor_documents WHERE id = %s", [doc_id])
         conn.commit()
     logger.info("Deleted vendor document %s (status=%s)", doc_id, doc["status"])
@@ -2125,6 +2165,56 @@ def set_cart_fill_pending(user_id: str, cart_id: str, pending, chosen_estimate_i
                 RETURNING id
                 """,
                 [Jsonb(patch), cart_id, user_id],
+            )
+            ok = cur.fetchone() is not None
+        conn.commit()
+    return ok
+
+
+def set_document_fill(doc_id: str, record: dict, started_at: str) -> bool:
+    """O2: replace a vendor document's fill record, keeping a `pending` request (+ its
+    chosen_estimate_id) stored after `started_at` (the same rule as set_cart_fill). Never
+    touches updated_at (that stays the reading's). True if saved (False = deleted)."""
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE vendor_documents
+                   SET estimate_fill = %s::jsonb || CASE
+                       WHEN jsonb_typeof(estimate_fill) = 'object'
+                        AND jsonb_typeof(estimate_fill->'pending') = 'object'
+                        AND (estimate_fill->'pending'->>'at') > %s
+                       THEN jsonb_build_object('pending', estimate_fill->'pending',
+                                               'chosen_estimate_id',
+                                               estimate_fill->'chosen_estimate_id')
+                       ELSE '{}'::jsonb END
+                 WHERE id = %s
+                RETURNING id
+                """,
+                [Jsonb(record), str(started_at or ""), doc_id],
+            )
+            ok = cur.fetchone() is not None
+        conn.commit()
+    return ok
+
+
+def set_document_fill_pending(doc_id: str, pending, chosen_estimate_id=_UNSET) -> bool:
+    """O2: merge `pending` ({action, at} or None) and, when given, chosen_estimate_id into a
+    vendor document's fill record (created if missing). True if the document exists."""
+    patch = {"pending": pending}
+    if chosen_estimate_id is not _UNSET:
+        patch["chosen_estimate_id"] = chosen_estimate_id
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE vendor_documents
+                   SET estimate_fill = (CASE WHEN jsonb_typeof(estimate_fill) = 'object'
+                                             THEN estimate_fill ELSE '{}'::jsonb END) || %s::jsonb
+                 WHERE id = %s
+                RETURNING id
+                """,
+                [Jsonb(patch), doc_id],
             )
             ok = cur.fetchone() is not None
         conn.commit()

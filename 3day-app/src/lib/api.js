@@ -556,7 +556,13 @@ export async function retryCartMatch(cartId) {
 // record (fetchCart) shows the result. 409 = not possible now (not linked, unreadable,
 // another action running, nothing to apply/undo): the server's reason is shown.
 async function postCartFill(cartId, suffix, label, body) {
-  const resp = await fetch(`${API_BASE}/carts/${encodeURIComponent(cartId)}/fill${suffix}`, {
+  return postFill(`/carts/${encodeURIComponent(cartId)}`, suffix, label, body)
+}
+
+// One fill request for a cart (E6) or an Onyx vendor document (O2): the same routes under
+// /carts/<id> or /documents/<id>. The labels stay the same (Sentry's safe-message list).
+async function postFill(base, suffix, label, body) {
+  const resp = await fetch(`${API_BASE}${base}/fill${suffix}`, {
     method: 'POST',
     headers: await authHeaders(body ? { 'Content-Type': 'application/json' } : {}),
     body: body ? JSON.stringify(body) : undefined,
@@ -592,6 +598,36 @@ export function applyCartFill(cartId, choices, fill) {
 export function undoCartFill(cartId, fill) {
   const a = fill && typeof fill === 'object' && fill.applied && typeof fill.applied === 'object' ? fill.applied : {}
   return postCartFill(cartId, '/undo', 'Undo estimate', {
+    estimate_id: a.estimate_id ?? null,
+    snapshot_id: a.snapshot_id ?? null,
+  })
+}
+
+// Stage O2: the same four requests for an Onyx vendor document (its detail's `fill` record
+// shows the result). Check again / choose = any signed-in user; Apply / Undo = admin only
+// (403 -> "Only an admin can do this.").
+const docBase = (docId) => `/documents/${encodeURIComponent(docId)}`
+
+export function requestDocumentFillCheck(docId) {
+  return postFill(docBase(docId), '', 'Check estimate')
+}
+
+export function chooseDocumentEstimate(docId, estimateId) {
+  return postFill(docBase(docId), '/estimate', 'Choose estimate', { estimate_id: estimateId })
+}
+
+export function applyDocumentFill(docId, choices, fill) {
+  const f = fill && typeof fill === 'object' ? fill : {}
+  return postFill(docBase(docId), '/apply', 'Apply estimate', {
+    choices: choices || {},
+    preview_id: f.preview_id ?? null,
+    estimate_id: f.estimate && typeof f.estimate === 'object' ? f.estimate.id ?? null : null,
+  })
+}
+
+export function undoDocumentFill(docId, fill) {
+  const a = fill && typeof fill === 'object' && fill.applied && typeof fill.applied === 'object' ? fill.applied : {}
+  return postFill(docBase(docId), '/undo', 'Undo estimate', {
     estimate_id: a.estimate_id ?? null,
     snapshot_id: a.snapshot_id ?? null,
   })

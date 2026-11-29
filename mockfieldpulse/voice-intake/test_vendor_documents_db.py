@@ -69,6 +69,50 @@ class TestVendorDocumentsDB(unittest.TestCase):
         with self.assertRaises(J.JobError):
             J.create_vendor_document("")
 
+    def test_o2_fill_record_pending_and_updated_at(self):
+        J = self.jobs
+        d = self.new()
+        J.update_vendor_document(d["id"], "done", result={"vendor": "Onyx", "lines": []})
+        self.age(d["id"], 30)
+        before = J.get_vendor_document(d["id"])["updated_at"]
+        self.assertIsNone(J.get_vendor_document(d["id"])["estimate_fill"])
+        self.assertTrue(J.set_document_fill_pending(d["id"], {"action": "plan", "at": "2026-11-28T10:00:00+00:00"}))
+        self.assertTrue(J.set_document_fill_pending(d["id"], None, chosen_estimate_id=77))
+        rec = J.get_vendor_document(d["id"])["estimate_fill"]
+        self.assertEqual((rec["pending"], rec["chosen_estimate_id"]), (None, 77))
+        # A worker save keeps a pending request made after its start, drops an older one.
+        J.set_document_fill_pending(d["id"], {"action": "apply", "at": "2026-11-28T10:05:00+00:00"})
+        self.assertTrue(J.set_document_fill(d["id"], {"state": "preview"}, "2026-11-28T10:01:00+00:00"))
+        rec = J.get_vendor_document(d["id"])["estimate_fill"]
+        self.assertEqual((rec["state"], rec["pending"]["action"], rec["chosen_estimate_id"]),
+                         ("preview", "apply", 77))
+        self.assertTrue(J.set_document_fill(d["id"], {"state": "applied"}, "2026-11-28T10:09:00+00:00"))
+        self.assertNotIn("pending", J.get_vendor_document(d["id"])["estimate_fill"])
+        self.assertEqual(J.get_vendor_document(d["id"])["updated_at"], before)   # untouched
+        self.assertFalse(J.set_document_fill("doc_000000000000", {}, ""))
+        self.assertFalse(J.set_document_fill_pending("doc_000000000000", None))
+
+    def test_o2_delete_refused_while_fill_busy_or_unresolved(self):
+        J = self.jobs
+        from datetime import datetime, timezone
+        d = self.new()
+        J.update_vendor_document(d["id"], "done", result={})
+        holder = uuid.uuid4().hex
+        self.assertTrue(J.claim_fill_lease(f"doc:{d['id']}", holder, 60))
+        out = J.delete_vendor_document(d["id"], unresolved=("sending",))
+        self.assertEqual((out["deleted"], out.get("fill_busy")), (False, True))
+        J.release_fill_lease(f"doc:{d['id']}", holder)
+        J.set_document_fill_pending(d["id"], {"action": "plan",
+                                              "at": datetime.now(timezone.utc).isoformat()})
+        self.assertFalse(J.delete_vendor_document(d["id"], unresolved=("sending",))["deleted"])
+        J.set_document_fill_pending(d["id"], None)             # the request was picked up
+        J.set_document_fill(d["id"], {"applied": {"status": "sending"}}, "")
+        out = J.delete_vendor_document(d["id"], unresolved=("sending",))
+        self.assertEqual((out["deleted"], out["reason"]), (False, J.DOC_FILL_UNRESOLVED))
+        J.set_document_fill(d["id"], {"applied": {"status": "applied"}}, "")
+        self.assertTrue(J.delete_vendor_document(d["id"], unresolved=("sending",))["deleted"])
+        self.assertIsNone(J.get_vendor_document(d["id"]))
+
     def test_file_key_is_unique(self):
         from psycopg import errors
         d = self.new()

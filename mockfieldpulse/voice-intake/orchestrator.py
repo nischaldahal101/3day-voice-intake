@@ -995,6 +995,33 @@ def documents_detail(doc_id):
     return jsonify(out), code
 
 
+# Stage O2: an Onyx order preview fills the customer's EXISTING estimate (the worker does
+# every FieldPulse call). Check again / pick an estimate: any signed-in user (read-only
+# preview). Apply / Undo write to Mike's real estimate: ADMIN only (S1).
+@app.post("/documents/<doc_id>/fill")
+@ratelimit.limit(ratelimit.FIELDPULSE)
+def documents_fill_plan(doc_id):
+    code, out = documents_panel.request_fill(doc_id, "plan")
+    return jsonify(out), code
+
+
+@app.post("/documents/<doc_id>/fill/estimate")
+@ratelimit.limit(ratelimit.FIELDPULSE)
+def documents_fill_estimate(doc_id):
+    code, out = documents_panel.request_fill(doc_id, "estimate", request.get_json(silent=True))
+    return jsonify(out), code
+
+
+@app.post("/documents/<doc_id>/fill/<action>")
+@ratelimit.limit(ratelimit.FIELDPULSE)
+@auth.admin_only
+def documents_fill_write(doc_id, action):
+    if action not in ("apply", "undo"):
+        return jsonify({"error": "Not found."}), 404
+    code, out = documents_panel.request_fill(doc_id, action, request.get_json(silent=True))
+    return jsonify(out), code
+
+
 @app.delete("/documents/<doc_id>")
 @ratelimit.limit(ratelimit.DELETE)
 @auth.admin_only

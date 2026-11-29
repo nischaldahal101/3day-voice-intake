@@ -68,6 +68,7 @@ import uuid
 from decimal import Decimal
 
 import customer_source
+import fill_panel
 import jobs
 import queue_setup
 import storage
@@ -905,116 +906,22 @@ def _fp_view(cart):
 # description + unit_cost ("my price") through the cart write-mode gate; Undo puts the saved
 # copy back. Here: validate the request against the stored record, mark it pending, queue it.
 
-FILL_ROUTES = {"plan": "plan", "estimate": "plan", "apply": "apply", "undo": "undo"}
-FILL_PILLS = {"not_filled": "Not filled", "working": "Checking…", "preview": "Preview ready",
-              "applied": "Applied", "attention": "Needs attention"}
-_FILL_STALE_S = 300
-_FILL_PREVIEW = ("preview", "dry_run")
-_FILL_ATTENTION = ("needs_estimate", "no_estimate", "attention", "refused", "needs_config",
-                   "failed")
-FILL_BUSY_NOTE = "Another action for this cart is still running. Wait a moment and try again."
-FILL_DELETE_BUSY = ("Can't delete this cart while it is changing your estimate. Wait a minute, "
-                    "then try again.")
-FILL_DELETE_UNRESOLVED = ("Can't delete this cart yet: a change it sent to FieldPulse isn't "
-                          "confirmed. Press Check again first (this cart keeps the saved copy).")
-FILL_REVIEW_NOTE = "This page is out of date. Review the estimate again (Refresh), then press the button again."
-
-
-def _body_str(body, key):
-    v = body.get(key) if isinstance(body, dict) else None
-    return v if isinstance(v, str) and 0 < len(v) <= 64 else None
-
-
-def _body_int(body, key):
-    v = body.get(key) if isinstance(body, dict) else None
-    if isinstance(v, str) and v.strip().isdigit() and len(v.strip()) <= 18:
-        v = int(v.strip())
-    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
-
-
-def _fresh(iso):
-    age = _age_s(iso)
-    return age is not None and age <= _FILL_STALE_S
-
-
-def fill_pill(state, at=None, pending_at=None, applied=False):
-    """The app's E6 state for a cart: not_filled | working | preview | applied | attention.
-    `applied` = True ONLY for a write a real post-write check confirmed (applied.status
-    "applied", F-126); an unconfirmed one is never shown as Applied."""
-    if pending_at and _fresh(pending_at):
-        return "working"
-    if state == "applying":
-        return "working" if _fresh(at) else "attention"
-    if state in _FILL_PREVIEW:
-        # A re-check after Apply (the change is still in FieldPulse, Undo still offered).
-        return "applied" if applied and state == "preview" else "preview"
-    if state == "applied":
-        return "applied"
-    if state in _FILL_ATTENTION:
-        return "attention"
-    return "not_filled"
+# The view + request rules are shared with Onyx vendor documents (fill_panel, stage O2).
+FILL_ROUTES = fill_panel.ROUTES
+FILL_PILLS = fill_panel.PILLS
+FILL_BUSY_NOTE = fill_panel.busy_note("cart")
+FILL_DELETE_BUSY = fill_panel.delete_busy("cart")
+FILL_DELETE_UNRESOLVED = fill_panel.delete_unresolved("cart")
+FILL_REVIEW_NOTE = fill_panel.REVIEW_NOTE
+fill_pill = fill_panel.pill
+_choices = fill_panel.choices
 
 
 def _fill_view(cart):
-    rec = cart.get("estimate_fill") if isinstance(cart.get("estimate_fill"), dict) else {}
-    pending = rec.get("pending") if isinstance(rec.get("pending"), dict) else None
-    busy = bool(pending and _fresh(pending.get("at")))
-    state = rec.get("state")
-    applied = rec.get("applied") if isinstance(rec.get("applied"), dict) else None
-    from fieldpulse_sync import FILL_UNRESOLVED
-    unresolved = bool(applied and applied.get("status") in FILL_UNRESOLVED)
-    pill = fill_pill(state, rec.get("at"), pending.get("at") if pending else None,
-                     bool(applied and applied.get("status") == "applied"))
-    if unresolved and pill in ("preview", "applied"):
-        pill = "attention"          # an unconfirmed write is never hidden by a preview
-    plan = rec.get("plan") if isinstance(rec.get("plan"), dict) else None
     linked = cart.get("status") in ("linked", "sent")
     from fieldpulse_sync import cart_fill_problem
-    problem = cart_fill_problem(cart) if linked else None
-    working = busy or pill == "working"
-    can_apply = bool(linked and not problem and not working and plan and state in
-                     ("preview", "dry_run", "refused", "failed") and rec.get("preview_id")
-                     and isinstance(rec.get("estimate"), dict) and not unresolved
-                     and (plan.get("change_count") or plan.get("ambiguous")
-                          or plan.get("matched")))
-    # R3 (F-127/F-128): after_updated_at exists only after a read-back in the same job as the
-    # app's own write; the worker also re-checks the estimate still has exactly that.
-    can_undo = bool(linked and not working and applied and applied.get("snapshot_id")
-                    and applied.get("after_updated_at"))
-    # No Undo possible for a write that isn't confirmed (or was edited since): Mike fixes it by
-    # hand, with the lines' values from before the change shown.
-    fix_by_hand = bool(applied and not can_undo and not working
-                       and (unresolved or applied.get("edited_since")))
-    return {
-        "state": pill, "label": FILL_PILLS[pill], "raw_state": state,
-        "message": rec.get("message"), "error": rec.get("error"), "mode": rec.get("mode"),
-        "updated_at": rec.get("at"), "busy": working,
-        "pending": pending.get("action") if busy else None,
-        "estimate": rec.get("estimate") if isinstance(rec.get("estimate"), dict) else None,
-        "candidates": ([c for c in rec.get("candidates") or [] if isinstance(c, dict)]
-                       if state == "needs_estimate" else []),
-        "plan": plan,
-        "preview_id": rec.get("preview_id"),
-        # The estimate a write was made on (Undo's target: NOT `estimate` after a relink, F-123).
-        "applied": ({k: applied.get(k) for k in ("estimate_id", "at", "status", "checked",
-                                                  "as_planned", "side_changes", "snapshot_id",
-                                                  "mode", "estimate", "customer_id",
-                                                  "customer_name", "saved_lines",
-                                                  "edited_changes")}
-                    if applied else None),
-        "verified": bool(applied and applied.get("status") == "applied"),
-        "problem": problem,
-        "can_check": bool(linked and not problem and not working),
-        "can_choose": bool(linked and not working and state == "needs_estimate"),
-        "can_apply": can_apply,
-        "can_undo": can_undo,
-        "fix_by_hand": fix_by_hand,
-        # F-132: why Delete is refused right now (None = allowed).
-        "delete_blocked": (FILL_DELETE_BUSY if working
-                           else FILL_DELETE_UNRESOLVED if unresolved else None),
-        "last": rec.get("last") if isinstance(rec.get("last"), dict) else None,
-        "history": [h for h in rec.get("history") or [] if isinstance(h, dict)],
-    }
+    return fill_panel.view(cart.get("estimate_fill"), linked,
+                           cart_fill_problem(cart) if linked else None, "cart")
 
 
 def _queue_fill(user_id, cart_id, action, choices=None, expect=None):
@@ -1094,43 +1001,16 @@ def request_fill(user_id, cart_id, action, body=None):
     if problem:
         return 409, {"error": problem}
     view = _fill_view(cart)
-    if view["busy"]:
-        return 409, {"error": FILL_BUSY_NOTE}
     rec = cart.get("estimate_fill") if isinstance(cart.get("estimate_fill"), dict) else {}
-    job, choices, expect = FILL_ROUTES.get(action), None, None
-    if job is None:
+    code, out = fill_panel.parse(view, action, body, "cart")
+    if code == 404:
         return _not_found()
+    if code is not None:
+        return code, out
+    job, choices, expect = out["job"], out["choices"], out["expect"]
     if action == "estimate":
-        raw = body.get("estimate_id") if isinstance(body, dict) else None
-        ids = {c.get("id") for c in view["candidates"]}
-        if isinstance(raw, str) and raw.strip().isdigit():
-            raw = int(raw.strip())
-        if not view["can_choose"] or isinstance(raw, bool) or not isinstance(raw, int) \
-                or raw not in ids:
-            return 400, {"error": "Pick one of this customer's estimates."}
-        jobs.set_cart_fill_pending(user_id, cart_id, rec.get("pending"), chosen_estimate_id=raw)
-    elif action == "apply":
-        if not view["can_apply"]:
-            return 409, {"error": "Nothing to apply. Press Check again first."}
-        # F-124: the Apply is bound to the preview + estimate on the user's screen; the
-        # worker checks the same pair again under its leases before any write.
-        expect = {"preview_id": _body_str(body, "preview_id"),
-                  "estimate_id": _body_int(body, "estimate_id")}
-        if expect["preview_id"] != view["preview_id"] or \
-                expect["estimate_id"] != (view["estimate"] or {}).get("id"):
-            return 409, {"error": FILL_REVIEW_NOTE}
-        choices, err = _choices(body, view["plan"])
-        if err:
-            return 400, {"error": err}
-    elif action == "undo":
-        if not view["can_undo"]:
-            return 409, {"error": "Nothing to undo."}
-        expect = {"estimate_id": _body_int(body, "estimate_id"),
-                  "snapshot_id": _body_int(body, "snapshot_id")}
-        applied = view["applied"] or {}
-        if expect["estimate_id"] != applied.get("estimate_id") or \
-                expect["snapshot_id"] != applied.get("snapshot_id"):
-            return 409, {"error": FILL_REVIEW_NOTE}
+        jobs.set_cart_fill_pending(user_id, cart_id, rec.get("pending"),
+                                   chosen_estimate_id=out["chosen"])
     if not _queue_fill(user_id, cart_id, job, choices, expect):
         return 503, {"error": "Couldn't queue it right now. Try again shortly."}
     return 202, {"status": "queued", "id": cart_id, "action": job}

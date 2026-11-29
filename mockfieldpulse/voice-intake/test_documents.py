@@ -115,12 +115,23 @@ class FakeDocsDB:
             d["error"] = error
         return dict(d)
 
-    def delete_vendor_document(self, doc_id):
+    def delete_vendor_document(self, doc_id, unresolved=()):
         d = self.docs.get(doc_id)
         if d is None:
             return None
         if d["status"] in ("queued", "processing") and not d.get("stuck"):
             return {"deleted": False, "document": dict(d), "reason": "still being read"}
+        # O2: the same fill guard as jobs.delete_vendor_document (lease, fresh pending, unconfirmed)
+        rec = d.get("estimate_fill") or {}
+        applied = rec.get("applied")
+        pending = rec.get("pending") if isinstance(rec.get("pending"), dict) else None
+        fresh = bool(pending and dp.fill_panel.fresh(pending.get("at")))
+        if f"doc:{doc_id}" in (getattr(self, "leases", None) or {}) or fresh:
+            return {"deleted": False, "document": dict(d), "fill_busy": True,
+                    "reason": "fill busy"}
+        if isinstance(applied, dict) and applied.get("status") in unresolved:
+            return {"deleted": False, "document": dict(d), "fill_busy": True,
+                    "reason": "fill unresolved"}
         del self.docs[doc_id]
         return {"deleted": True, "document": dict(d)}
 

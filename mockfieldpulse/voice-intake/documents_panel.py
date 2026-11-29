@@ -19,6 +19,10 @@ helpers as /consultation/submit):
     list_customers()                          customers with documents + list status
     customer_detail(customer_id)              documents, preview, FieldPulse record
     request_send(customer_id)                 queue the manual send -> 202
+    request_fill(doc_id, action, body)        O2: fill the customer's EXISTING estimate from an
+                                              Onyx order preview (plan / estimate / apply /
+                                              undo -> 202; the worker does every FieldPulse call)
+    queue_fill_plan(doc)                      O2: the read-only preview after a read (best effort)
 
 Hidden in here: filename/size/key rules (PDF only, <= 20 MB, our vendor-docs/
 prefix), the R2 size + content-type check (storage.check_upload), one row per upload, the compact list shape,
@@ -33,13 +37,15 @@ import os
 import re
 import sys
 
+import fill_panel
 import jobs
 import queue_setup
 import storage
 from admin_panel import scrub
 from observability import report
 import vendor_materials
-from fieldpulse_sync import VENDOR_LIST_PREFIX, customer_name, vendor_list_notes  # pure text
+from fieldpulse_sync import (VENDOR_LIST_PREFIX, VENDOR_NOT_LINKED, customer_name,  # pure text
+                             document_fill_problem, vendor_list_notes)
 from vendor_documents import MAX_PDF_BYTES   # 20 MB, the reader's own limit
 
 logger = logging.getLogger("voice_intake.documents_panel")
@@ -215,6 +221,8 @@ def document_detail(doc_id):
         "stuck": bool(doc.get("stuck")),
         "can_delete": _can_delete(doc),
         "result": result,
+        # O2: only an Onyx order preview fills an estimate (other vendors: later).
+        **_fill_fields(doc),
     })
 
 
@@ -232,9 +240,13 @@ def _remove_pdf(doc_id, key):
 
 
 def delete_document(doc_id, user_id=None):
-    """Delete the row (refused while queued/processing, unless stuck), then the
-    PDF in R2 (best effort). Never FieldPulse."""
-    out = jobs.delete_vendor_document(doc_id)
+    """Delete the row (refused while queued/processing, unless stuck; O2: refused while an
+    estimate fill is queued/running or a write it sent is unconfirmed, like F-132 for carts),
+    then the PDF in R2 (best effort). Never FieldPulse."""
+    from fieldpulse_sync import FILL_UNRESOLVED
+    # The fill guard (job lease "doc:<id>", a request queued < 5 min ago, an unconfirmed
+    # write) is checked under the row lock in the same transaction as the DELETE.
+    out = jobs.delete_vendor_document(doc_id, unresolved=FILL_UNRESOLVED)
     if out is None:
         return 404, {"error": f"Document not found: {doc_id}"}
     if not out["deleted"]:
@@ -391,3 +403,88 @@ def request_send(customer_id, user_id=None):
         return 503, {"error": "Could not queue the send. Try again shortly."}
     logger.info("[customer %s] manual vendor list send queued", customer_id)  # no user id (F-118)
     return 202, {"status": "queued", "customer_id": customer_id}
+
+
+# --- O2: fill the customer's EXISTING estimate from an Onyx order preview -------------------
+#
+# The same engine as Ferguson carts (fieldpulse_sync.fill_document_estimate, in the worker):
+# plan = read-only preview (queued after the document is read, and by "Check again"); the user
+# picks an estimate when the rule can't; Apply (ADMIN, route) changes ONLY the planned lines'
+# description + unit_cost through the cart write-mode gate; Undo (ADMIN) puts the saved copy
+# back. Here: the view, the request rules (fill_panel), the pending mark and the queue.
+
+def _int_customer(doc):
+    cid = str(doc.get("customer_id") or "")
+    return cid if cid.isdigit() and len(cid) <= 18 else None
+
+
+def _fill_fields(doc):
+    """{"fill": view, "fill_eligible": bool, "job_name_warning": str|None} for an Onyx order
+    preview (result.onyx); {} for every other document (no fill card)."""
+    r = doc.get("result") if isinstance(doc.get("result"), dict) else {}
+    if not isinstance(r.get("onyx"), dict) and not isinstance(doc.get("estimate_fill"), dict):
+        return {}
+    problem = document_fill_problem(doc)
+    if problem is None and _int_customer(doc) is None:
+        problem = f"{VENDOR_NOT_LINKED}."
+    eligible = doc.get("status") == "done"
+    warning = next((c.get("message") for c in r.get("checks") or []
+                    if isinstance(c, dict) and c.get("code") == "job_name_mismatch"), None)
+    return {"fill": fill_panel.view(doc.get("estimate_fill"), eligible, problem, "document"),
+            "fill_eligible": bool(eligible and problem is None),
+            "job_name_warning": warning}
+
+
+def _queue_fill(doc_id, action, choices=None, expect=None):
+    """Mark the request pending and queue the worker job. Best effort: a queue failure is
+    logged and the pending mark cleared (the buttons recover)."""
+    from datetime import datetime, timezone
+    jobs.set_document_fill_pending(doc_id, {"action": action,
+                                            "at": datetime.now(timezone.utc).isoformat()})
+    try:
+        queue_setup.enqueue_document_fill(doc_id, action, choices, expect)
+        return True
+    except Exception as exc:  # noqa: BLE001 - Redis down etc.
+        logger.error("[%s] could not queue the estimate %s (%s)", doc_id, action,
+                     type(exc).__name__)
+        report(exc, "Could not queue document estimate fill", job_id=doc_id)
+        jobs.set_document_fill_pending(doc_id, None)
+        return False
+
+
+def queue_fill_plan(doc):
+    """After an Onyx document is read: queue the read-only preview, only for a document that
+    can fill (Onyx order with kits / add-ons, a real FieldPulse customer id). Never raises."""
+    try:
+        if not isinstance(doc, dict) or document_fill_problem(doc) or _int_customer(doc) is None:
+            return False
+        return _queue_fill(doc["id"], "plan")
+    except Exception as exc:  # noqa: BLE001 - never changes the document
+        logger.error("[%s] could not queue the estimate preview (%s)", doc.get("id"),
+                     type(exc).__name__)
+        return False
+
+
+def request_fill(doc_id, action, body=None):
+    """POST /documents/<id>/fill (plan = "Check again"), /fill/estimate {estimate_id},
+    /fill/apply {choices, preview_id, estimate_id}, /fill/undo {estimate_id, snapshot_id}
+    -> 202 queued. Apply / Undo are admin-only (the route). No FieldPulse I/O here."""
+    doc = jobs.get_vendor_document(doc_id)
+    if doc is None:
+        return 404, {"error": f"Document not found: {doc_id}"}
+    fields = _fill_fields(doc)
+    if not fields:
+        return 409, {"error": "Only an Onyx order preview can fill an estimate."}
+    view = fields["fill"]
+    if not fields["fill_eligible"]:
+        return 409, {"error": view["problem"] or document_fill_problem(doc)
+                     or "This document can't fill an estimate."}
+    code, out = fill_panel.parse(view, action, body, "document")
+    if code is not None:
+        return code, out
+    if action == "estimate":
+        rec = doc.get("estimate_fill") if isinstance(doc.get("estimate_fill"), dict) else {}
+        jobs.set_document_fill_pending(doc_id, rec.get("pending"), chosen_estimate_id=out["chosen"])
+    if not _queue_fill(doc_id, out["job"], out["choices"], out["expect"]):
+        return 503, {"error": "Couldn't queue it right now. Try again shortly."}
+    return 202, {"status": "queued", "id": doc_id, "action": out["job"]}

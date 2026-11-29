@@ -77,6 +77,9 @@ const API_ROUTES = [
   // Stage P2 (per customer) BEFORE '/documents/:id', which would also match 'customers'.
   '/documents/customers', '/documents/customers/:id', '/documents/customers/:id/send',
   '/documents', '/documents/upload-url', '/documents/submit', '/documents/:id',
+  // Stage O2: an Onyx vendor document fills the customer's existing estimate.
+  '/documents/:id/fill', '/documents/:id/fill/estimate', '/documents/:id/fill/apply',
+  '/documents/:id/fill/undo',
   // Ferguson carts (stage E2); '/carts/address' BEFORE '/carts/:id'.
   '/carts', '/carts/address', '/carts/:id',
   // Stage E3: link a cart to a customer / retry the name match.

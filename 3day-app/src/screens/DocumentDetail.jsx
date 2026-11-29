@@ -1,12 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ADMIN_ONLY_NOTE, deleteDocument, fetchDocument } from '../lib/api.js'
+import {
+  ADMIN_ONLY_NOTE, applyDocumentFill, chooseDocumentEstimate, deleteDocument, fetchDocument,
+  requestDocumentFillCheck, undoDocumentFill,
+} from '../lib/api.js'
 import { fmtDateTime, isObj, str } from '../lib/admin.js'
 import {
   DASH, DOC_STATUS_LABEL, canDeleteDocument, deleteDocumentPrompt, docTypeLabel, isReading, money,
   onyxOrderView, qty, textOr,
 } from '../lib/documents.js'
+import { FillCard, FillDetails, useEstimateFill } from './FillEstimate.jsx'
 
 const REFRESH_MS = 5000
+const ONYX_FILL_INTRO = 'Fills in your estimate in FieldPulse from this Onyx order: the shower line ' +
+  '(base and wall details, your kit cost) and the accessories line (every add-on, their total cost). It ' +
+  'never changes the customer price, quantities or the total, and never adds lines. Nothing changes ' +
+  'until you press Apply.'
 const CHECK_LABEL = { warn: 'Warning', ok: 'OK', info: 'Note' }
 
 function Field({ label, value }) {
@@ -195,10 +203,12 @@ function OnyxOrder({ v }) {
 }
 
 // Body (exported so it can be rendered with fixture data).
-export function DocumentDetailBody({ d, onDelete, deleting, deleteNote, isAdmin = null }) {
+export function DocumentDetailBody({ d, onDelete, deleting, deleteNote, isAdmin = null, fill = null }) {
   const r = isObj(d.result) ? d.result : null
   const onyx = r ? onyxOrderView(r) : null
-  const canDelete = canDeleteDocument(d)
+  // O2: a running fill or an unconfirmed write blocks Delete (the server refuses it too).
+  const fillBlocked = isObj(d.fill) ? str(d.fill.delete_blocked) || '' : ''
+  const canDelete = canDeleteDocument(d) && !fillBlocked
   const notAdmin = isAdmin === false
   return (
     <div className="admin-detail">
@@ -206,6 +216,12 @@ export function DocumentDetailBody({ d, onDelete, deleting, deleteNote, isAdmin 
         <Header d={d} />
       </div>
       <div className="admin-col">
+        {isObj(d.fill) && fill && (
+          <FillCard d={d} busy={fill.busy} note={fill.note} choices={fill.choices} setChoice={fill.setChoice}
+            onCheck={fill.onCheck} onChoose={fill.onChoose} onApply={fill.onApply} onUndo={fill.onUndo}
+            onRefresh={fill.onRefresh} intro={ONYX_FILL_INTRO} warning={str(d.job_name_warning) || null}
+            applyNote={notAdmin ? ADMIN_ONLY_NOTE : null} />
+        )}
         {r && <Checks checks={r.checks} />}
         {r && <Totals totals={r.totals} />}
       </div>
@@ -215,6 +231,7 @@ export function DocumentDetailBody({ d, onDelete, deleting, deleteNote, isAdmin 
         {r && onyx && (
           <details className="admin-trouble">
             <summary>Details for troubleshooting</summary>
+            {isObj(d.fill) && <div className="admin-card"><FillDetails fill={d.fill} /></div>}
             {onyx.linesAsRead.length > 0 ? (
               <>
                 <p className="admin-note">
@@ -237,7 +254,7 @@ export function DocumentDetailBody({ d, onDelete, deleting, deleteNote, isAdmin 
           </button>
           {notAdmin && <p className="admin-note">{ADMIN_ONLY_NOTE}</p>}
           {!notAdmin && !canDelete && (
-            <p className="admin-note">It is still being read. Wait until it is done or failed.</p>
+            <p className="admin-note">{fillBlocked || 'It is still being read. Wait until it is done or failed.'}</p>
           )}
           {deleteNote && <p className="admin-note is-error">{deleteNote}</p>}
         </div>
@@ -254,12 +271,26 @@ export default function DocumentDetail({ docId, onBack, onDeleted, isAdmin = nul
   const [deleteNote, setDeleteNote] = useState(null)
   const [tick, setTick] = useState(0)
   const mounted = useRef(true)
+  const reqSeq = useRef(0)        // F-112 (as carts): a response older than one shown is dropped
+  const appliedSeq = useRef(0)
 
   const load = useCallback(async () => {
+    const seq = ++reqSeq.current
     const data = await fetchDocument(docId)
-    if (mounted.current) setD(data)
+    if (mounted.current && seq > appliedSeq.current) {
+      appliedSeq.current = seq
+      setD(data)
+    }
     return data
   }, [docId])
+
+  // O2: Onyx order -> fill the customer's estimate (same card + bounded wait as carts).
+  const fill = useEstimateFill(d, setD, load, {
+    check: () => requestDocumentFillCheck(docId),
+    choose: (estimateId) => chooseDocumentEstimate(docId, estimateId),
+    apply: (picked, shown) => applyDocumentFill(docId, picked, shown),
+    undo: (shown) => undoDocumentFill(docId, shown),
+  })
 
   useEffect(() => {
     mounted.current = true
@@ -326,7 +357,7 @@ export default function DocumentDetail({ docId, onBack, onDeleted, isAdmin = nul
         {!error && !d && <div className="state loading">Loading…</div>}
         {!error && d && (
           <DocumentDetailBody d={d} onDelete={onDelete} deleting={deleting} deleteNote={deleteNote}
-            isAdmin={isAdmin} />
+            isAdmin={isAdmin} fill={fill} />
         )}
       </div>
     </section>

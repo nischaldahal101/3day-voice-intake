@@ -218,6 +218,7 @@ class TestAdminRoutes(Base):
             ("DELETE", "/admin/consultations/<job_id>"),
             ("POST", "/documents/customers/<customer_id>/send"),
             ("DELETE", "/documents/<doc_id>"),
+            ("POST", "/documents/<doc_id>/fill/<action>"),      # O2: Apply / Undo
             ("POST", "/process-transcript"), ("POST", "/test-with-sample"),
             ("POST", "/process-consultation"), ("POST", "/test-consultation-sample"),
         })
@@ -225,6 +226,8 @@ class TestAdminRoutes(Base):
             ("POST", "/consultation/upload-url"), ("POST", "/consultation/submit"),
             ("POST", "/documents/upload-url"), ("POST", "/documents/submit"),
             ("POST", "/inbound/cart"),
+            # O2: Check again / pick an estimate = read-only preview, any signed-in user.
+            ("POST", "/documents/<doc_id>/fill"), ("POST", "/documents/<doc_id>/fill/estimate"),
         })
 
 
