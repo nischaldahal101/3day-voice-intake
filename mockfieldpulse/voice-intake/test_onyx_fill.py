@@ -801,7 +801,8 @@ class TestO3Round2(Base):
         self.cfill("apply", {})
         self.fp.after_put = ref("DIFFERENT-ON-UNDO")
         self.assertEqual(self.cfill("undo")["status"], "attention")
-        # A record from before F-145 (names only, no values) excuses nothing.
+        # A record from before F-145 (names only, no values): O3b excuses ONLY the verified case
+        # (commission recipient empty in the saved copy, set now, nothing else different).
         self.store.fills[CID]["estimate_fill"] = None
         self.fp.after_put = None
         self.fp.estimates[EST]["reference"] = "REF-1"
@@ -810,7 +811,8 @@ class TestO3Round2(Base):
         self.fp.after_put = self.setter(261600)
         self.cfill("apply", {})
         self.store.fills[CID]["estimate_fill"]["applied"].pop("side_values")
-        self.assertEqual(self.cfill("undo")["status"], "attention")
+        self.assertEqual(self.cfill("undo")["status"], "preview")
+        self.assertEqual(self.crec()["undone"]["kept_by_fieldpulse"], ["commission_recipient_id"])
 
     # --- F-146: Apply writes exactly the reviewed inputs ------------------------------------
     def test_f146_new_document_after_preview_replans_no_write(self):
@@ -1040,6 +1042,83 @@ class TestO3Round2(Base):
             out = self.cfill("plan", expect=None)
         self.assertEqual(out["status"], "attention")
         self.assertEqual(self.fp.calls, [])
+
+
+class TestO3bLegacyCommission(Base):
+    """O3b: an O2 record from before F-145 (side_changes names, no side_values) whose Undo
+    left ONLY the commission recipient FieldPulse added (it can't be cleared) resolves; any
+    other shape stays strict."""
+
+    def legacy_undo_unclear(self, *, saved_recipient=None, extra=None, side=("commission_recipient_id",)):
+        """The document's O2 record as it was on AITEST: Undo done, status undo_unclear."""
+        self.fp.estimates[EST]["commission_recipient_id"] = saved_recipient
+        self.dfill("plan")
+        self.fp.after_put = lambda est: est.update(commission_recipient_id=261618)
+        self.assertEqual(self.dfill("apply", {})["status"], "applied")
+        a = self.drec()["applied"]
+        a.pop("side_values", None)                   # written before F-145
+        a["side_changes"] = list(side)
+
+        def undo_hook(est):
+            est["commission_recipient_id"] = 261618   # FieldPulse won't clear it
+            if extra:
+                est.update(extra)
+        self.fp.after_put = undo_hook
+        with mock.patch.object(fs._FillCtx, "_excused", return_value=None):   # the old behaviour
+            self.assertEqual(self.dfill("undo")["status"], "attention")
+        self.assertEqual(self.drec()["applied"]["status"], "undo_unclear")
+        # From here on FieldPulse keeps behaving like AITEST: a PUT never clears the recipient.
+        self.fp.after_put = undo_hook
+
+    def test_customer_check_again_resolves_the_stuck_record(self):
+        self.legacy_undo_unclear()
+        TestCustomerFill.add_second_doc(self)
+        self.assertIn("Press Check again on this page first.", self.cget()["fill"]["apply_blocked"])
+        n = len(self.fp.calls)
+        self.cfill("plan")                                     # read-only re-check of the O2 record
+        self.assertTrue(all(m == "GET" for m, _, _ in self.fp.calls[n:]))
+        rec = self.drec()
+        self.assertIsNone(rec["applied"])
+        self.assertEqual((rec["undone"]["status"], rec["undone"]["kept_by_fieldpulse"]),
+                         ("undone", ["commission_recipient_id"]))
+        self.assertIn(fs.FILL_UNDONE_KEPT.format(what="commission recipient"), rec["message"])
+        self.assertIsNone(self.cget()["fill"]["apply_blocked"])  # customer Apply unblocked
+
+    def test_document_undo_resolves_the_stuck_record(self):
+        self.legacy_undo_unclear()
+        out = self.dfill("undo")                               # Undo again on the document page
+        self.assertEqual(out["status"], "preview", out)
+        self.assertIn("kept the commission recipient", self.drec()["message"])
+
+    def test_negative_cases_stay_strict(self):
+        cases = {
+            "saved_value_set": dict(saved_recipient=555),
+            "other_field_differs": dict(extra={"reference": "CHANGED"}),
+            "side_changes_without_field": dict(side=("reference",)),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.legacy_undo_unclear(**kw)
+                self.cfill("plan")
+                self.assertEqual(self.drec()["applied"]["status"], "undo_unclear")
+                self.assertIn("isn't confirmed yet", self.cget()["fill"]["apply_blocked"] or "")
+                self.assertEqual(self.dfill("undo")["status"], "attention")
+
+    def test_record_with_side_values_keeps_the_strict_rule(self):
+        self.legacy_undo_unclear()
+        a = self.drec()["applied"]
+        a["side_values"] = {"commission_recipient_id": 999999}   # recorded: another value
+        self.cfill("plan")
+        self.assertEqual(self.drec()["applied"]["status"], "undo_unclear")
+
+    def test_cart_same_rule(self):
+        self.run_fill("plan")
+        self.fp.after_put = lambda est: est.update(commission_recipient_id=261618)
+        self.run_fill("apply", {})
+        self.rec()["applied"].pop("side_values")
+        self.assertEqual(self.run_fill("undo")["status"], "preview")
+        self.assertIn("kept the commission recipient", self.rec()["message"])
 
 
 class TestWorkerTrigger(Base):

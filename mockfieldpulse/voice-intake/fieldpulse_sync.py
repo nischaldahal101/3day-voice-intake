@@ -1999,7 +1999,7 @@ FILL_SOURCE_CHANGED = ("The customer's documents or removed items changed since 
 FILL_SOURCE_CHANGED_NOW = ("Not changed: the customer's documents or removed items changed while "
                            "applying. Press Check again and review the new preview.")
 FILL_LEGACY_BLOCKS = ("Not changed: an earlier fill made from {docs} on this estimate {state}. "
-                      "Open that document: {action}")
+                      "{action}")
 CUSTOMER_ALL_REMOVED = ("Every Onyx item of this customer was removed. Put one back to fill the "
                         "estimate.")
 
@@ -2086,10 +2086,12 @@ class _CustomerDocsSource:
 def _legacy_text(blocked):
     docs = ", ".join(str(b.get("filename") or b.get("document_id")) for b in blocked[:3])
     if any(b["why"] == "unconfirmed" for b in blocked):
+        # O3b: the customer page's Check again re-checks it (the document's own Check is 409).
         return FILL_LEGACY_BLOCKS.format(docs=docs, state="isn't confirmed yet",
-                                         action="press Check again there first.")
+                                         action="Press Check again on this page first.")
     return FILL_LEGACY_BLOCKS.format(docs=docs, state="can still be undone",
-                                     action="Undo it there first (or fix it by hand).")
+                                     action="Open that document and Undo it there first "
+                                            "(or fix it by hand).")
 
 
 def legacy_fill_problem(documents, estimate_id=None):
@@ -2412,6 +2414,30 @@ class _FillCtx:
         kept = [k for k in fields if not ef.bodies_match(put_saved.get(k), put_after.get(k), k)]
         return kept or None
 
+    def _excused(self, applied, saved, current):
+        """O3b: the fields FieldPulse set by itself that are the ONLY difference between the
+        saved copy and the estimate now, or None. A record WITH side_values: the strict F-145
+        rule (exactly the recorded value). A record WITHOUT them (before F-145): only the
+        verified case, commission_recipient_id named in side_changes, empty in the saved copy,
+        set now, and nothing else different (docs/FIELDPULSE_API.md, VERIFIED 2026-11-29: a PUT
+        fills an empty recipient with the author and can't clear it)."""
+        if isinstance(applied.get("side_values"), dict):
+            return self._kept_by_fieldpulse(saved, current, applied.get("side_values"))
+        ef = self.ef
+        field = "commission_recipient_id"
+        if field not in (applied.get("side_changes") or []):
+            return None
+        if not isinstance(saved, dict) or not isinstance(current, dict):
+            return None
+        if saved.get(field) not in (None, "", 0) or current.get(field) in (None, "", 0):
+            return None
+        try:
+            if ef.restore_diffs({**saved, field: current.get(field)}, current):
+                return None             # anything else different: not excused
+        except ValueError:
+            return None
+        return [field]
+
     @staticmethod
     def _field_words(fields):
         return " and ".join(_FIELD_WORDS.get(k, k.replace("_", " ")) for k in fields)
@@ -2466,6 +2492,17 @@ class _FillCtx:
             # Exactly the saved copy: the earlier change isn't on it (never landed / undone).
             return ({**applied, "status": "not_on_estimate", "after_updated_at": None,
                      "checked_at": _now_iso()}, FILL_RECONCILED_ORIGINAL, None)
+        kept = self._excused(applied, snap, current)
+        if kept:
+            # O3b: the saved copy except a field FieldPulse set itself and won't clear.
+            words = self._field_words(kept)
+            if applied.get("status") == "undo_unclear":
+                return ({**applied, "status": "undone", "after_updated_at": None,
+                         "kept_by_fieldpulse": kept, "checked_at": _now_iso()},
+                        FILL_UNDONE_KEPT.format(what=words), None)
+            return ({**applied, "status": "not_on_estimate", "after_updated_at": None,
+                     "kept_by_fieldpulse": kept, "checked_at": _now_iso()},
+                    FILL_RECONCILED_ORIGINAL + FILL_RESTORED_KEPT.format(what=words), None)
         last = self.rec.get("last") if isinstance(self.rec.get("last"), dict) else {}
         req = last.get("request") if isinstance(last.get("request"), dict) else {}
         apply_body = (req.get("body") if req.get("at") == applied.get("at") and not req.get("undo")
@@ -2880,7 +2917,7 @@ class _FillCtx:
                 diffs = ["The saved copy couldn't be compared."]
         kept = None
         if diffs and not err and after is not None:
-            kept = self._kept_by_fieldpulse(snap, after, applied.get("side_values"))
+            kept = self._excused(applied, snap, after)
             if kept:
                 diffs = []          # O3: only what FieldPulse added on Apply and won't clear
         if not diffs and not err:
