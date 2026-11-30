@@ -524,6 +524,21 @@ CREATE TABLE IF NOT EXISTS fill_leases (
 -- with clerk_user_id = 'vendor-documents' (a team view) and cart_id = the document id; its job
 -- lease is "doc:<id>" ("est:<id>" is shared with carts).
 ALTER TABLE vendor_documents ADD COLUMN IF NOT EXISTS estimate_fill JSONB;
+-- Stage O3 (2026-11-29, additive): the fill moves to the vendor documents CUSTOMER page. One row
+-- per customer: estimate_fill = the customer-level fill record (same shape as above; lease
+-- "vdc:<customer_id>", snapshots owned by 'vendor-documents'), removed_items = the item keys
+-- ("<doc_id>:<line_index>") the user removed from BOTH the fill and the "Vendor materials" list.
+-- A separate table so the vendor list's own row (lease, status, updated_at) is untouched.
+CREATE TABLE IF NOT EXISTS vendor_customer_fills (
+    customer_id    TEXT PRIMARY KEY,
+    estimate_fill  JSONB,
+    removed_items  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    -- F-146: bumped by every change of the fill's inputs (an Onyx read done, a document
+    -- deleted, an item removed / put back); a preview stores it and Apply's pre-PUT save
+    -- succeeds only while it is unchanged.
+    source_rev     BIGINT NOT NULL DEFAULT 0,
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 -- Stage E6b (2026-11-23, additive): per-user "which line" memory. One row per (Clerk user,
 -- normalized vendor brand|model, estimate_fill.memory_key) -> the pricebook item id of the
 -- estimate line the user picked for it, written ONLY after that Apply was verified. No
@@ -1325,9 +1340,23 @@ def update_vendor_document(doc_id: str, status: str, result: dict = None,
     params.append(doc_id)
     with pool.connection() as conn:
         with conn.cursor() as cur:
+            # F-153: the status BEFORE this change, under the document row lock.
+            cur.execute("SELECT status FROM vendor_documents WHERE id = %s FOR UPDATE", [doc_id])
+            before = cur.fetchone()
             cur.execute(f"UPDATE vendor_documents SET {', '.join(sets)} WHERE id = %s "
                         f"RETURNING {_DOC_COLUMNS}", params)
             row = cur.fetchone()
+            was_done = bool(before) and before["status"] == "done"
+            if row is not None and (status == "done" or was_done) and row["customer_id"]:
+                # F-150 / F-153: a result becoming visible (into "done") OR withdrawn (out of
+                # "done") changes the customer's fill inputs in ONE transaction (document row,
+                # then customer row: Delete's lock order), so an open preview is stale the moment
+                # the inputs change; a failed bump rolls the whole change back.
+                cur.execute(
+                    "INSERT INTO vendor_customer_fills (customer_id, source_rev) VALUES (%s, 1) "
+                    "ON CONFLICT (customer_id) DO UPDATE SET source_rev = "
+                    "vendor_customer_fills.source_rev + 1, updated_at = now()",
+                    [str(row["customer_id"])])
         conn.commit()
     if row is None:
         logger.info("Vendor document %s not updated (%s): it no longer exists", doc_id, status)
@@ -1379,16 +1408,38 @@ def delete_vendor_document(doc_id: str, unresolved=()) -> dict | None:
                 return {"deleted": False, "document": doc,
                         "reason": "This document is still being read. Wait until it is done "
                                   "or failed, then delete it."}
-            cur.execute("SELECT 1 FROM fill_leases WHERE lease_key = %s AND lease_until > now()",
-                        ["doc:" + doc_id])
+            cur.execute("SELECT 1 FROM fill_leases WHERE lease_key = ANY(%s) AND lease_until > now()",
+                        [["doc:" + doc_id, "vdc:" + str(doc.get("customer_id") or "")]])
             leased = cur.fetchone() is not None or _fill_pending_fresh(doc.get("estimate_fill"))
             applied = (doc.get("estimate_fill") or {}).get("applied")
+            # O3 / F-146: the customer-level fill. Its row is LOCKED for the rest of this
+            # transaction (created if missing) so a customer Apply's pre-PUT save waits for this
+            # delete and then sees the bumped source_rev (no write on a vanished document).
+            cid_text = str(doc.get("customer_id") or "")
+            cur.execute("INSERT INTO vendor_customer_fills (customer_id) VALUES (%s) "
+                        "ON CONFLICT (customer_id) DO NOTHING", [cid_text])
+            cur.execute("SELECT estimate_fill FROM vendor_customer_fills WHERE customer_id = %s "
+                        "FOR UPDATE", [cid_text])
+            crow = cur.fetchone()
+            # The lease could have been taken between the first check and this lock.
+            cur.execute("SELECT 1 FROM fill_leases WHERE lease_key = %s AND lease_until > now()",
+                        ["vdc:" + cid_text])
+            leased = leased or cur.fetchone() is not None
+            crec = crow["estimate_fill"] if crow and isinstance(crow["estimate_fill"], dict) else {}
+            leased = leased or _fill_pending_fresh(crec)
+            bad = [str(x) for x in unresolved]
+            capplied = crec.get("applied")
+            if isinstance(capplied, dict) and (capplied.get("status") in bad
+                                               or capplied.get("status") == "sending"):
+                applied = capplied
             if leased or (isinstance(applied, dict)
-                          and applied.get("status") in [str(x) for x in unresolved]):
+                          and applied.get("status") in bad):
                 conn.rollback()
                 return {"deleted": False, "document": doc, "fill_busy": True,
                         "reason": DOC_FILL_BUSY if leased else DOC_FILL_UNRESOLVED}
             cur.execute("DELETE FROM vendor_documents WHERE id = %s", [doc_id])
+            cur.execute("UPDATE vendor_customer_fills SET source_rev = source_rev + 1, "
+                        "updated_at = now() WHERE customer_id = %s", [cid_text])
         conn.commit()
     logger.info("Deleted vendor document %s (status=%s)", doc_id, doc["status"])
     return {"deleted": True, "document": doc}
@@ -2169,6 +2220,120 @@ def set_cart_fill_pending(user_id: str, cart_id: str, pending, chosen_estimate_i
             ok = cur.fetchone() is not None
         conn.commit()
     return ok
+
+
+# --- O3: the customer-level fill + removed items (vendor_customer_fills) ---------------------
+
+def get_customer_fill(customer_id: str) -> dict:
+    """{customer_id, estimate_fill (dict|None), removed_items [keys]} (empty when no row)."""
+    with pool.connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT * FROM vendor_customer_fills WHERE customer_id = %s", [customer_id])
+        row = cur.fetchone()
+    rec = row["estimate_fill"] if row and isinstance(row["estimate_fill"], dict) else None
+    removed = row["removed_items"] if row and isinstance(row["removed_items"], list) else []
+    return {"customer_id": customer_id, "estimate_fill": rec,
+            "removed_items": [k for k in removed if isinstance(k, str)],
+            "source_rev": int(row["source_rev"]) if row else 0}
+
+
+def bump_customer_source(customer_id: str) -> int:
+    """F-146: the customer's fill inputs changed (an Onyx document finished reading) -> the
+    new source_rev (an open preview becomes stale)."""
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO vendor_customer_fills (customer_id, source_rev) VALUES (%s, 1) "
+                "ON CONFLICT (customer_id) DO UPDATE SET source_rev = "
+                "vendor_customer_fills.source_rev + 1, updated_at = now() RETURNING source_rev",
+                [customer_id])
+            rev = int(cur.fetchone()["source_rev"])
+        conn.commit()
+    return rev
+
+
+def set_customer_fill(customer_id: str, record: dict, started_at: str, expect_rev=None) -> bool:
+    """Replace the customer's fill record, keeping a `pending` request (+ chosen_estimate_id)
+    stored after `started_at` (the set_cart_fill rule). Creates the row. With `expect_rev`
+    (F-146: Apply's pre-PUT save) only while source_rev is still that value; -> saved?"""
+    guard = "" if expect_rev is None else " WHERE vendor_customer_fills.source_rev = %s"
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO vendor_customer_fills (customer_id, estimate_fill) VALUES (%s, %s)
+                ON CONFLICT (customer_id) DO UPDATE
+                   SET estimate_fill = EXCLUDED.estimate_fill || CASE
+                       WHEN jsonb_typeof(vendor_customer_fills.estimate_fill) = 'object'
+                        AND jsonb_typeof(vendor_customer_fills.estimate_fill->'pending') = 'object'
+                        AND (vendor_customer_fills.estimate_fill->'pending'->>'at') > %s
+                       THEN jsonb_build_object(
+                            'pending', vendor_customer_fills.estimate_fill->'pending',
+                            'chosen_estimate_id',
+                            vendor_customer_fills.estimate_fill->'chosen_estimate_id')
+                       ELSE '{}'::jsonb END,
+                       updated_at = now()
+                """ + guard + " RETURNING customer_id",
+                [customer_id, Jsonb(record), str(started_at or "")]
+                + ([] if expect_rev is None else [int(expect_rev)]),
+            )
+            ok = cur.fetchone() is not None
+        conn.commit()
+    return ok
+
+
+def set_customer_fill_pending(customer_id: str, pending, chosen_estimate_id=_UNSET) -> bool:
+    """Merge `pending` (+ chosen_estimate_id) into the customer's fill record (row created)."""
+    patch = {"pending": pending}
+    if chosen_estimate_id is not _UNSET:
+        patch["chosen_estimate_id"] = chosen_estimate_id
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO vendor_customer_fills (customer_id, estimate_fill) VALUES (%s, %s)
+                ON CONFLICT (customer_id) DO UPDATE
+                   SET estimate_fill = (CASE WHEN jsonb_typeof(vendor_customer_fills.estimate_fill)
+                                                  = 'object'
+                                             THEN vendor_customer_fills.estimate_fill
+                                             ELSE '{}'::jsonb END) || EXCLUDED.estimate_fill,
+                       updated_at = now()
+                """,
+                [customer_id, Jsonb(patch)],
+            )
+        conn.commit()
+    return True
+
+
+def set_removed_item(customer_id: str, key: str, removed: bool) -> list | None:
+    """Add (removed=True) or drop one item key in ONE statement + bump source_rev; -> the
+    stored keys, or None when refused: an Apply is sending (F-146: the estimate being written
+    must match what the user reviewed)."""
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO vendor_customer_fills (customer_id, removed_items)
+                VALUES (%s, CASE WHEN %s THEN jsonb_build_array(%s::text) ELSE '[]'::jsonb END)
+                ON CONFLICT (customer_id) DO UPDATE
+                   SET removed_items = CASE
+                       WHEN %s THEN (CASE WHEN vendor_customer_fills.removed_items ? %s
+                                          THEN vendor_customer_fills.removed_items
+                                          ELSE vendor_customer_fills.removed_items
+                                               || jsonb_build_array(%s::text) END)
+                       ELSE vendor_customer_fills.removed_items - %s::text END,
+                       source_rev = vendor_customer_fills.source_rev + 1,
+                       updated_at = now()
+                 WHERE NOT COALESCE(vendor_customer_fills.estimate_fill->'applied'->>'status'
+                                    = 'sending', false)
+                RETURNING removed_items
+                """,
+                [customer_id, bool(removed), key, bool(removed), key, key, key],
+            )
+            row = cur.fetchone()
+        conn.commit()
+    if row is None:
+        return None
+    return [k for k in (row["removed_items"] or []) if isinstance(k, str)]
 
 
 def set_document_fill(doc_id: str, record: dict, started_at: str) -> bool:

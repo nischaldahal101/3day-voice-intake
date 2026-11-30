@@ -219,6 +219,7 @@ class TestAdminRoutes(Base):
             ("POST", "/documents/customers/<customer_id>/send"),
             ("DELETE", "/documents/<doc_id>"),
             ("POST", "/documents/<doc_id>/fill/<action>"),      # O2: Apply / Undo
+            ("POST", "/documents/customers/<customer_id>/fill/<action>"),   # O3: Apply / Undo
             ("POST", "/process-transcript"), ("POST", "/test-with-sample"),
             ("POST", "/process-consultation"), ("POST", "/test-consultation-sample"),
         })
@@ -228,6 +229,10 @@ class TestAdminRoutes(Base):
             ("POST", "/inbound/cart"),
             # O2: Check again / pick an estimate = read-only preview, any signed-in user.
             ("POST", "/documents/<doc_id>/fill"), ("POST", "/documents/<doc_id>/fill/estimate"),
+            # O3: customer page Check again / pick an estimate / ✕ / Put back = any signed-in user.
+            ("POST", "/documents/customers/<customer_id>/fill"),
+            ("POST", "/documents/customers/<customer_id>/fill/estimate"),
+            ("POST", "/documents/customers/<customer_id>/items/<action>"),
         })
 
 

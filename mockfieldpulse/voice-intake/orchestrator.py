@@ -989,6 +989,54 @@ def documents_customer_send(customer_id):
     return jsonify(out), code
 
 
+# Stage O3: the fill lives on the customer page. Check again / pick an estimate: any signed-in
+# user; Apply / Undo: ADMIN. ✕ / Put back an item: any signed-in user (like upload).
+@app.post("/documents/customers/<customer_id>/fill")
+@ratelimit.limit(ratelimit.FIELDPULSE)
+def documents_customer_fill_plan(customer_id):
+    cid, bad = _route_customer_id(customer_id)
+    if bad:
+        return bad
+    code, out = documents_panel.request_customer_fill(cid, "plan")
+    return jsonify(out), code
+
+
+@app.post("/documents/customers/<customer_id>/fill/estimate")
+@ratelimit.limit(ratelimit.FIELDPULSE)
+def documents_customer_fill_estimate(customer_id):
+    cid, bad = _route_customer_id(customer_id)
+    if bad:
+        return bad
+    code, out = documents_panel.request_customer_fill(cid, "estimate", request.get_json(silent=True))
+    return jsonify(out), code
+
+
+@app.post("/documents/customers/<customer_id>/fill/<action>")
+@ratelimit.limit(ratelimit.FIELDPULSE)
+@auth.admin_only
+def documents_customer_fill_write(customer_id, action):
+    if action not in ("apply", "undo"):
+        return jsonify({"error": "Not found."}), 404
+    cid, bad = _route_customer_id(customer_id)
+    if bad:
+        return bad
+    code, out = documents_panel.request_customer_fill(cid, action, request.get_json(silent=True))
+    return jsonify(out), code
+
+
+@app.post("/documents/customers/<customer_id>/items/<action>")
+@ratelimit.limit(ratelimit.FIELDPULSE)
+def documents_customer_item(customer_id, action):
+    if action not in ("remove", "restore"):
+        return jsonify({"error": "Not found."}), 404
+    cid, bad = _route_customer_id(customer_id)
+    if bad:
+        return bad
+    code, out = documents_panel.set_item_removed(cid, request.get_json(silent=True),
+                                                 action == "remove")
+    return jsonify(out), code
+
+
 @app.get("/documents/<doc_id>")
 def documents_detail(doc_id):
     code, out = documents_panel.document_detail(doc_id)

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  ADMIN_ONLY_NOTE, deleteDocument, fetchDocumentCustomer, requestVendorListSend,
+  ADMIN_ONLY_NOTE, applyCustomerFill, chooseCustomerEstimate, deleteDocument, fetchDocumentCustomer,
+  requestCustomerFillCheck, requestVendorListSend, setMaterialItemRemoved, undoCustomerFill,
 } from '../lib/api.js'
 import { fmtDateTime, isObj, str } from '../lib/admin.js'
 import {
@@ -8,10 +9,24 @@ import {
   docTypeLabel, listStatusLabel, money, qty, textOr,
 } from '../lib/documents.js'
 import CustomerProfileCard from './CustomerProfileCard.jsx'
+import { FillCard, FillDetails, useEstimateFill } from './FillEstimate.jsx'
 
 const REFRESH_MS = 5000
 const SEND_POLL_MS = 3000
 const SEND_POLL_MAX = 40 // ~2 min waiting for the worker to record the send / list rebuild
+const ONYX_FILL_INTRO = 'Fills in your estimate in FieldPulse from every Onyx order of this customer: ' +
+  'the shower line (base and wall details, your kit cost) and the accessories line (every add-on, ' +
+  'their total cost). Items you removed below are left out. It never changes the customer price, ' +
+  'quantities or the total, and never adds lines. Nothing changes until you press Apply.'
+
+// O3: every document whose job name doesn't match the customer, as one warning (or null).
+function jobNameWarning(list) {
+  const w = Array.isArray(list) ? list.filter(isObj) : []
+  if (!w.length) return null
+  const names = w.map((x) => str(x.filename) || str(x.document_id)).filter(Boolean).join(', ')
+  return `The job name on ${w.length === 1 ? 'this document' : 'these documents'} doesn't match ` +
+    `the customer: ${names}. Check they belong to this customer.`
+}
 
 function cssToken(s) {
   return String(s || '').replace(/[^a-z_]/g, '')
@@ -125,9 +140,10 @@ function Documents({ docs, onOpen, onDelete, deletingId, rowErrors, isAdmin }) {
   )
 }
 
-function Preview({ preview }) {
+function Preview({ preview, onRemove, onRestore, itemBusy, itemNote }) {
   const p = isObj(preview) ? preview : {}
   const sections = Array.isArray(p.sections) ? p.sections.filter(isObj) : []
+  const removed = Array.isArray(p.removed) ? p.removed.filter((r) => isObj(r) && str(r.key)) : []
   return (
     <div className="admin-card">
       <h3 className="admin-card-title">Combined material list</h3>
@@ -149,7 +165,7 @@ function Preview({ preview }) {
                   <tr>
                     <th>Item</th><th>SKU</th><th className="num">Qty</th>
                     <th className="num">Unit price</th><th>Flags</th><th>Description</th>
-                    <th className="num">Docs</th>
+                    <th className="num">Docs</th>{onRemove && <th aria-label="Remove" />}
                   </tr>
                 </thead>
                 <tbody>
@@ -166,6 +182,15 @@ function Preview({ preview }) {
                         </td>
                         <td data-label="Description">{textOr(l.description)}</td>
                         <td data-label="Docs" className="num">{Array.isArray(l.sources) ? l.sources.length : DASH}</td>
+                        {onRemove && (
+                          <td data-label="Remove">
+                            {Array.isArray(l.keys) && l.keys.length > 0 && (
+                              <button className="btn btn-tertiary doc-remove" disabled={itemBusy}
+                                aria-label={`Remove ${str(l.title) || 'item'}`} title="Leave out of the estimate fill and the material list"
+                                onClick={() => onRemove(l.keys, str(l.title))}>✕</button>
+                            )}
+                          </td>
+                        )}
                       </tr>
                     )
                   })}
@@ -175,6 +200,25 @@ function Preview({ preview }) {
           </div>
         )
       })}
+      {itemNote && <p className="admin-note">{itemNote}</p>}
+      {removed.length > 0 && (
+        <details className="admin-fold">
+          <summary>Removed ({removed.length})</summary>
+          <p className="admin-note">Left out of the estimate fill and the material list. The documents are unchanged.</p>
+          <ul className="doc-checks">
+            {removed.map((r) => (
+              <li key={r.key} className="doc-check doc-check-info">
+                {str(r.title) || str(r.sku) || r.key}{str(r.filename) ? ` (${str(r.filename)})` : ''}{' '}
+                {onRestore && (
+                  <button className="btn btn-tertiary" disabled={itemBusy} onClick={() => onRestore(r.key)}>
+                    Put back
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
     </div>
   )
 }
@@ -210,8 +254,10 @@ function Troubleshooting({ fp }) {
 // Body (exported so it can be rendered with fixture data).
 export function DocumentCustomerBody({
   d, onOpenDocument, onUpload, onSend, onRefresh, sending, sendNote, onDeleteDocument, deletingId,
-  rowErrors, isAdmin = null,
+  rowErrors, isAdmin = null, fill = null, onRemove = null, onRestore = null, itemBusy = false,
+  itemNote = null,
 }) {
+  const notAdmin = isAdmin === false
   return (
     <div className="admin-detail">
       <div className="admin-col">
@@ -229,9 +275,24 @@ export function DocumentCustomerBody({
           sendNote={sendNote} isAdmin={isAdmin} />
       </div>
       <div className="admin-col admin-col-full">
+        {/* O3: the estimate fill, full width (the product column needs the room). */}
+        {isObj(d.fill) && fill && (
+          <FillCard d={d} busy={fill.busy} note={fill.note} choices={fill.choices} setChoice={fill.setChoice}
+            onCheck={fill.onCheck} onChoose={fill.onChoose} onApply={fill.onApply} onUndo={fill.onUndo}
+            onRefresh={fill.onRefresh} intro={ONYX_FILL_INTRO}
+            warning={[str(d.fill.apply_blocked), jobNameWarning(d.job_name_warnings)].filter(Boolean).join(' ') || null}
+            applyNote={notAdmin ? ADMIN_ONLY_NOTE : null} />
+        )}
         <Documents docs={d.documents} onOpen={onOpenDocument} onDelete={onDeleteDocument}
           deletingId={deletingId} rowErrors={rowErrors} isAdmin={isAdmin} />
-        <Preview preview={d.preview} />
+        <Preview preview={d.preview} onRemove={onRemove} onRestore={onRestore} itemBusy={itemBusy}
+          itemNote={itemNote} />
+        {isObj(d.fill) && (
+          <details className="admin-trouble">
+            <summary>Estimate fill: details for troubleshooting</summary>
+            <div className="admin-card"><FillDetails fill={d.fill} /></div>
+          </details>
+        )}
         <Troubleshooting fp={d.fieldpulse} />
       </div>
     </div>
@@ -257,6 +318,8 @@ export default function DocumentCustomer({
   const waitRef = useRef(null) // {since, polls, kind} while waiting for the worker
   const deletedRef = useRef(new Set()) // ids deleted here; an in-flight older load can't bring them back
   const loadSeq = useRef(0) // only the newest load applies (F-86)
+  const [itemBusy, setItemBusy] = useState(false)
+  const [itemNote, setItemNote] = useState(null)
 
   // Resolves to the data, or null when a newer load started meanwhile (its answer is
   // stale: dropped whole, success or error, so it can't undo a delete or a newer status).
@@ -276,6 +339,37 @@ export default function DocumentCustomer({
     if (mounted.current) setD(data)
     return data
   }, [customerId])
+
+  // O3: the estimate fill (same card + bounded wait as carts; load drops stale answers -> null).
+  const fill = useEstimateFill(d, setD, load, {
+    check: () => requestCustomerFillCheck(customerId),
+    choose: (estimateId) => chooseCustomerEstimate(customerId, estimateId),
+    apply: (picked, shown) => applyCustomerFill(customerId, picked, shown),
+    undo: (shown) => undoCustomerFill(customerId, shown),
+  })
+
+  // O3: ✕ (every key of a merged row) / Put back. The server queues the list sync + a new preview.
+  const changeItems = async (keys, removed) => {
+    if (itemBusy) return
+    setItemBusy(true)
+    setItemNote(null)
+    try {
+      for (const k of keys) await setMaterialItemRemoved(customerId, k, removed)
+      if (mounted.current) setItemNote(removed ? 'Removed. The estimate preview and the material list update shortly.'
+        : 'Put back. The estimate preview and the material list update shortly.')
+    } catch (e) {
+      if (mounted.current) setItemNote((e && e.message) || String(e))
+    } finally {
+      if (mounted.current) setItemBusy(false)
+      load().catch(() => { /* keep the current view */ })
+    }
+  }
+  const onRemove = (keys, title) => {
+    if (!window.confirm(`Leave "${title || 'this item'}" out of the estimate fill and the material list?\n\n` +
+      'The document itself is not changed. You can put it back from "Removed".')) return
+    changeItems(keys, true)
+  }
+  const onRestore = (key) => changeItems([key], false)
 
   // After a delete the customer may have nothing left (404): show that, stop waiting.
   const onLoadError = useCallback((e) => {
@@ -416,7 +510,8 @@ export default function DocumentCustomer({
         )}
         {!error && !gone && !d && <div className="state loading">Loading…</div>}
         {!error && !gone && d && (
-          <DocumentCustomerBody d={d} onOpenDocument={onOpenDocument}
+          <DocumentCustomerBody d={d} onOpenDocument={onOpenDocument} fill={fill}
+            onRemove={onRemove} onRestore={onRestore} itemBusy={itemBusy} itemNote={itemNote}
             onUpload={() => onUpload(d.customer)} onSend={onSend} sending={sending} sendNote={sendNote}
             onDeleteDocument={onDeleteDocument} deletingId={deletingId} rowErrors={rowErrors}
             isAdmin={isAdmin}

@@ -11,7 +11,8 @@ import {
 import { FillCard, FillDetails, useEstimateFill } from './FillEstimate.jsx'
 
 const REFRESH_MS = 5000
-const ONYX_FILL_INTRO = 'Fills in your estimate in FieldPulse from this Onyx order: the shower line ' +
+// An earlier (O2) fill made from this document; new fills are made on the customer page (O3).
+const ONYX_FILL_INTRO = 'Earlier fill from this document (new fills are made on the customer page): the shower line ' +
   '(base and wall details, your kit cost) and the accessories line (every add-on, their total cost). It ' +
   'never changes the customer price, quantities or the total, and never adds lines. Nothing changes ' +
   'until you press Apply.'
@@ -216,16 +217,27 @@ export function DocumentDetailBody({ d, onDelete, deleting, deleteNote, isAdmin 
         <Header d={d} />
       </div>
       <div className="admin-col">
-        {isObj(d.fill) && fill && (
-          <FillCard d={d} busy={fill.busy} note={fill.note} choices={fill.choices} setChoice={fill.setChoice}
-            onCheck={fill.onCheck} onChoose={fill.onChoose} onApply={fill.onApply} onUndo={fill.onUndo}
-            onRefresh={fill.onRefresh} intro={ONYX_FILL_INTRO} warning={str(d.job_name_warning) || null}
-            applyNote={notAdmin ? ADMIN_ONLY_NOTE : null} />
-        )}
         {r && <Checks checks={r.checks} />}
         {r && <Totals totals={r.totals} />}
       </div>
       <div className="admin-col admin-col-full">
+        {/* O3: the estimate is filled from the customer page; an earlier O2 record of this
+            document stays here (history + Undo only). */}
+        {d.fill_customer_page != null && (
+          <div className="admin-card">
+            <h3 className="admin-card-title">Fill estimate</h3>
+            <p className="admin-note">
+              {str(d.fill_note) || 'Fill the estimate from the customer page.'}{' '}
+              <a href={`#documents/c/${encodeURIComponent(String(d.fill_customer_page))}`}>Open the customer page</a>
+            </p>
+          </div>
+        )}
+        {isObj(d.fill) && fill && (
+          <FillCard d={d} busy={fill.busy} note={fill.note} choices={fill.choices} setChoice={fill.setChoice}
+            onCheck={fill.onCheck} onChoose={fill.onChoose} onApply={fill.onApply} onUndo={fill.onUndo}
+            onRefresh={fill.onRefresh} intro={ONYX_FILL_INTRO}
+            applyNote={notAdmin ? ADMIN_ONLY_NOTE : null} />
+        )}
         {onyx && <OnyxOrder v={onyx} />}
         {r && !onyx && <Lines lines={r.lines} />}
         {r && onyx && (

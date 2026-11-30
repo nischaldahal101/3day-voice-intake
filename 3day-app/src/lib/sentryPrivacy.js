@@ -76,6 +76,10 @@ const API_ROUTES = [
   // Vendor documents (stage P1b); the fixed words before '/documents/:id'.
   // Stage P2 (per customer) BEFORE '/documents/:id', which would also match 'customers'.
   '/documents/customers', '/documents/customers/:id', '/documents/customers/:id/send',
+  // Stage O3: the customer page fill + ✕ / Put back.
+  '/documents/customers/:id/fill', '/documents/customers/:id/fill/estimate',
+  '/documents/customers/:id/fill/apply', '/documents/customers/:id/fill/undo',
+  '/documents/customers/:id/items/remove', '/documents/customers/:id/items/restore',
   '/documents', '/documents/upload-url', '/documents/submit', '/documents/:id',
   // Stage O2: an Onyx vendor document fills the customer's existing estimate.
   '/documents/:id/fill', '/documents/:id/fill/estimate', '/documents/:id/fill/apply',
@@ -242,7 +246,7 @@ const TEMPLATES = [
 // Known-safe leading text; whatever follows becomes [redacted].
 const SAFE_PREFIXES = [
   // api.js assertOk(opName): fixed op names + status; the server's `error` text is dropped.
-  /^(?:Couldn't load customers|upload-url|submit|job-status|Couldn't load consultations|Couldn't load the consultation|Send to FieldPulse|Couldn't get the audio link|Delete|Couldn't load documents|Couldn't load the document|Upload document|Submit document|Delete document|Couldn't load vendor document customers|Couldn't load the customer's documents|Send vendor list|Couldn't load your cart address|Couldn't load carts|Couldn't load the cart|Delete cart|Link customer|Match cart|Send cart|Check estimate|Choose estimate|Apply estimate|Undo estimate) failed \(HTTP \d{3}\)/,
+  /^(?:Couldn't load customers|upload-url|submit|job-status|Couldn't load consultations|Couldn't load the consultation|Send to FieldPulse|Couldn't get the audio link|Delete|Couldn't load documents|Couldn't load the document|Upload document|Submit document|Delete document|Couldn't load vendor document customers|Couldn't load the customer's documents|Send vendor list|Couldn't load your cart address|Couldn't load carts|Couldn't load the cart|Delete cart|Link customer|Match cart|Send cart|Check estimate|Choose estimate|Apply estimate|Undo estimate|Remove item|Put back item) failed \(HTTP \d{3}\)/,
   /^R2 upload failed \(HTTP \d{1,3}\)/,
   // S3: api.js assertOk on 429 (format.rateLimitMessage); fixed text, a number at most.
   /^Too many requests\. Wait (?:a minute|\d{1,2} minutes) and try again\.$/,

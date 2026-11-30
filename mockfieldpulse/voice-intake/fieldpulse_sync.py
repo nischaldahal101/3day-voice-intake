@@ -1435,6 +1435,14 @@ def vendor_list_notes(document_count, notes):
     return "\n".join([head] + extra)[:_MATERIAL_NOTES_CHARS]
 
 
+def _removed_items(store, customer_id):
+    """O3: the item keys the user removed for this customer (left out of the list and of the
+    estimate fill). F-149: a failed read RAISES (never "nothing removed")."""
+    # The error propagates: the sync stops before any FieldPulse request (its lease / list
+    # state are kept by the _sync_vendor exception path). Only an absent row is empty.
+    return list((store.get_customer_fill(str(customer_id)) or {}).get("removed_items") or [])
+
+
 def build_vendor_list_body(customer_id, name, built, item_id):
     """The full POST/PUT body for OUR vendor list from build_material_list's output."""
     groupings = []
@@ -1516,7 +1524,7 @@ def _vendor_attempt(cfg, cid, customer, docs, row, manual):
     Never touches create_pending except through a POST (mark before, clear on an id)."""
     int_cid = _int_id(cid)
     name = customer_name({"customer": customer or _latest_customer(docs), "customer_id": cid})
-    built = vendor_materials.build_material_list(docs)
+    built = vendor_materials.build_material_list(docs, _removed_items(_store(), cid))
     list_id = row.get("fieldpulse_list_id")
     pending = bool(row.get("create_pending"))
     held = bool(row.get("held"))
@@ -1737,6 +1745,13 @@ FILL_EDITED_SINCE_WHAT = ("The estimate was changed in FieldPulse after the app 
 FILL_UNDO_GONE = ("The estimate is no longer in FieldPulse, so the app won't undo its change "
                   "and Undo is no longer offered.")
 FILL_UNDONE = "Undone: the estimate is back to how it was before Apply."
+# O3 (VERIFIED on AITEST 2026-11-29): a PUT makes FieldPulse fill an empty
+# commission_recipient_id with the estimate's author, and a later PUT can't clear it. A
+# difference ONLY in such fields (named in the Apply's side_changes) after Undo / restore is done.
+FILL_UNDONE_KEPT = "Undone. FieldPulse kept the {what} it added on Apply."
+FILL_RESTORED_KEPT = " FieldPulse kept the {what} it added."
+FILL_COMMISSION_NOTE = "FieldPulse will set a commission recipient when the estimate is saved."
+_FIELD_WORDS = {"commission_recipient_id": "commission recipient"}
 FILL_UNDO_MISMATCH = ("Undo was sent, but the estimate doesn't match the saved copy exactly. "
                       "Check it in FieldPulse (the saved copy is in Details for troubleshooting).")
 FILL_BUSY = "Another change to this estimate is running. Try again in a minute."
@@ -1941,7 +1956,7 @@ class _CartSource:
         import ferguson_cart
         return ferguson_cart.fill_products(row.get("parsed"))
 
-    def save(self, store, rec, started):
+    def save(self, store, rec, started, guard=None):
         return store.set_cart_fill(self.scope, self.id, rec, started)
 
 
@@ -1973,8 +1988,132 @@ class _DocumentSource:
         r = row.get("result") if isinstance(row.get("result"), dict) else {}
         return onyx_order.fill_products(r.get("onyx"))
 
-    def save(self, store, rec, started):
+    def save(self, store, rec, started, guard=None):
         return store.set_document_fill(self.id, rec, started)
+
+
+CUSTOMER_NO_ONYX = ("No Onyx order preview the app could read for this customer. Upload one "
+                    "first.")
+FILL_SOURCE_CHANGED = ("The customer's documents or removed items changed since the preview. "
+                       "Review the new preview and press Apply again.")
+FILL_SOURCE_CHANGED_NOW = ("Not changed: the customer's documents or removed items changed while "
+                           "applying. Press Check again and review the new preview.")
+FILL_LEGACY_BLOCKS = ("Not changed: an earlier fill made from {docs} on this estimate {state}. "
+                      "Open that document: {action}")
+CUSTOMER_ALL_REMOVED = ("Every Onyx item of this customer was removed. Put one back to fill the "
+                        "estimate.")
+
+
+def customer_fill_problem(documents, removed=()):
+    """O3: why a customer's vendor documents can't fill an estimate, or None."""
+    import onyx_order
+    if not any(document_fill_problem(d) is None for d in documents or []):
+        return CUSTOMER_NO_ONYX
+    if not onyx_order.customer_products(documents, removed):
+        return CUSTOMER_ALL_REMOVED
+    return None
+
+
+class _CustomerDocsSource:
+    """Stage O3: the vendor documents CUSTOMER page fills the customer's estimate from ALL of
+    the customer's done Onyx documents minus the removed items (record on
+    vendor_customer_fills, lease "vdc:<customer_id>", snapshots owned by DOC_FILL_SCOPE, no
+    line memory)."""
+    noun, summary_key, memory = "customer", "customer_id", False
+
+    def __init__(self, customer_id):
+        cid = str(customer_id)
+        self.scope, self.id, self.lease_key = DOC_FILL_SCOPE, cid, f"vdc:{cid}"
+
+    # F-147: Undo and the read-only re-check of an earlier write don't need usable products.
+    recovery = True
+
+    def load(self, store):
+        # F-146: the revision FIRST, then the documents: a change between the two reads makes
+        # the stored revision older than the inputs, so Apply re-plans (never the reverse).
+        # F-149: a failed read raises (never "nothing removed").
+        fill = store.get_customer_fill(self.id) or {}
+        docs = store.list_customer_vendor_documents(self.id) or []
+        if not docs and not fill.get("estimate_fill"):
+            return None
+        customer = next((d["customer"] for d in reversed(docs)
+                         if isinstance(d.get("customer"), dict)), None)
+        return {"id": self.id, "customer_id": self.id, "customer": customer,
+                "estimate_fill": fill.get("estimate_fill"), "documents": docs,
+                "removed": list(fill.get("removed_items") or []),
+                "source_rev": int(fill.get("source_rev") or 0)}
+
+    def revision(self, row):
+        return int(row.get("source_rev") or 0)
+
+    def legacy_blockers(self, row, estimate_id=None):
+        """F-148: the customer's documents whose earlier (O2) document fill is unconfirmed, or
+        can still be undone on `estimate_id` -> [{document_id, filename, estimate_id, why}]."""
+        out = []
+        for d in row.get("documents") or []:
+            rec = d.get("estimate_fill") if isinstance(d.get("estimate_fill"), dict) else {}
+            a = rec.get("applied") if isinstance(rec.get("applied"), dict) else None
+            if not a:
+                continue
+            if a.get("status") in FILL_UNRESOLVED:
+                why = "unconfirmed"
+            elif (a.get("status") == "applied" and a.get("after_updated_at") and a.get("snapshot_id")
+                  and (estimate_id is None or int(a.get("estimate_id") or 0) == int(estimate_id))):
+                why = "undoable"
+            else:
+                continue
+            out.append({"document_id": d.get("id"), "filename": d.get("filename"),
+                        "estimate_id": a.get("estimate_id"), "why": why})
+        return out
+
+    def link_problem(self, row):
+        return None if row.get("documents") else "This customer has no vendor documents any more."
+
+    def customer_id(self, row):
+        return row.get("customer_id")
+
+    def content_problem(self, row):
+        return customer_fill_problem(row.get("documents"), row.get("removed"))
+
+    def products(self, row):
+        import onyx_order
+        return onyx_order.customer_products(row.get("documents"), row.get("removed"))
+
+    def save(self, store, rec, started, guard=None):
+        return store.set_customer_fill(self.id, rec, started, expect_rev=guard)
+
+
+def _legacy_text(blocked):
+    docs = ", ".join(str(b.get("filename") or b.get("document_id")) for b in blocked[:3])
+    if any(b["why"] == "unconfirmed" for b in blocked):
+        return FILL_LEGACY_BLOCKS.format(docs=docs, state="isn't confirmed yet",
+                                         action="press Check again there first.")
+    return FILL_LEGACY_BLOCKS.format(docs=docs, state="can still be undone",
+                                     action="Undo it there first (or fix it by hand).")
+
+
+def legacy_fill_problem(documents, estimate_id=None):
+    """F-148: the plain reason a customer Apply is blocked by an earlier document fill, or None."""
+    blocked = _CustomerDocsSource("x").legacy_blockers({"documents": documents}, estimate_id)
+    return _legacy_text(blocked) if blocked else None
+
+
+def fill_customer_estimate(customer_id, action, choices=None, expect=None):
+    """Stage O3: plan / apply / undo for a vendor documents customer (every done Onyx document
+    of the customer, removed items left out). Same engine and gate as carts / documents.
+    F-148: "Check again" (plan) first re-checks, read-only, every earlier (O2) document write of
+    this customer that isn't confirmed yet (the document's own record, its own lease), so an
+    unconfirmed legacy write can be resolved from the customer page.
+    NEVER raises; -> summary {status, message, customer_id, mode, action}."""
+    if action == "plan":
+        try:
+            docs = _store().list_customer_vendor_documents(str(customer_id)) or []
+            for b in _CustomerDocsSource(customer_id).legacy_blockers({"documents": docs}):
+                if b["why"] == "unconfirmed":
+                    _run_fill(_DocumentSource(b["document_id"]), "plan", None, None)
+        except Exception:  # noqa: BLE001 - the customer plan below still runs (and says why)
+            logger.exception("[customer %s] legacy document re-check failed", customer_id)
+    return _run_fill(_CustomerDocsSource(customer_id), action, choices, expect)
 
 
 def fill_cart_estimate(user_id, cart_id, action, choices=None, expect=None):
@@ -2122,7 +2261,10 @@ class _FillCtx:
                    pending=fields.get("pending"), history=history[:_FILL_HISTORY])
         # False = the cart / document is gone (deleted meanwhile): callers about to write
         # check `saved`.
-        self.saved = bool(self.src.save(self.store, rec, self.started))
+        guard = getattr(self, "_save_guard", None)
+        self.saved = bool(self.src.save(self.store, rec, self.started, guard))
+        if guard is not None and not self.saved:
+            return None             # F-146: the guarded pre-PUT save lost: the record is unchanged
         self.rec = rec
         logger.info("[%s] estimate fill %s: %s (%s)", self.cart_id, self.action, state, self.mode)
         return {"status": state, "message": error or message, self.src.summary_key: self.cart_id,
@@ -2144,19 +2286,26 @@ class _FillCtx:
         if self.mode == "off":
             return self.save("off", "FieldPulse sync is off. Nothing was read or changed.")
         row, src = self.row, self.src
+        # F-147 (customer source only): Undo and the re-check of an earlier write work without
+        # usable products; only a NEW preview / Apply needs them (self.content_note).
+        recovery = getattr(src, "recovery", False) and (
+            self.action == "undo" or (self.action == "plan" and self._applied() is not None))
+        self.content_note = None
         problem = src.link_problem(row)
-        if problem:
+        if problem and not recovery:
             return self.refuse(problem)
         self.int_cid = _int_id(src.customer_id(row))
         if self.int_cid is None:
             return self.refuse(f"{VENDOR_NOT_LINKED}.")
-        problem = src.content_problem(row)
+        problem = problem or src.content_problem(row)
         if problem:
-            return self.refuse(problem)
+            if not recovery:
+                return self.refuse(problem)
+            self.content_note = problem
         if not self.cfg["base_url"] or not self.cfg["api_key"]:
             return self.refuse("Can't reach FieldPulse: FIELDPULSE_WRITE_BASE_URL / "
                                "FIELDPULSE_WRITE_API_KEY are not set.", "needs_config")
-        self.products = src.products(row)
+        self.products = [] if self.content_note else src.products(row)
         try:
             if self.action == "plan":
                 return self.plan()
@@ -2226,7 +2375,46 @@ class _FillCtx:
                 message = f"Nothing on this estimate matches the {self.src.noun}'s products."
         if note:
             message = f"{note} {message}"
+        if "commission_recipient_id" in est and est.get("commission_recipient_id") in (None, "", 0):
+            fields["notice"] = FILL_COMMISSION_NOTE      # O3: shown on the card before Apply
+        rev = getattr(self.src, "revision", None)
+        if rev is not None:
+            fields["source_rev"] = rev(self.row)         # F-146: the inputs this preview shows
+        if getattr(self, "content_note", None):
+            # F-147: a recovery re-check without usable products: nothing can be applied.
+            fields["preview_id"] = None
+            message = f"{message} {self.content_note}" if message else self.content_note
         return self.save("preview", message, **fields)
+
+    def _kept_by_fieldpulse(self, saved, after, side_values):
+        """O3 / F-145: the top-level fields FieldPulse set by itself on the Apply being undone
+        that it still has, when (1) their current value is EXACTLY the value recorded on that
+        Apply (`side_values` {field: value}, typed comparison) and (2) they are the ONLY
+        difference left from the saved copy; else None (a real difference: Needs attention).
+        A record without recorded values (before F-145) excuses nothing."""
+        ef = self.ef
+        if not isinstance(side_values, dict) or not isinstance(saved, dict) \
+                or not isinstance(after, dict):
+            return None
+        fields = [k for k in side_values if k in ef.TOP_KEYS and k != "line_items"]
+        if not fields:
+            return None
+        try:
+            put_after = ef.build_put_body(after)
+            if any(not ef.bodies_match(put_after.get(k), side_values.get(k), k) for k in fields):
+                return None             # FieldPulse holds ANOTHER value now: not excused
+            patched = {**saved, **{k: after.get(k) for k in fields}}
+            if ef.restore_diffs(patched, after):
+                return None             # anything else different: not excused
+            put_saved = ef.build_put_body(saved)
+        except ValueError:
+            return None
+        kept = [k for k in fields if not ef.bodies_match(put_saved.get(k), put_after.get(k), k)]
+        return kept or None
+
+    @staticmethod
+    def _field_words(fields):
+        return " and ".join(_FIELD_WORDS.get(k, k.replace("_", " ")) for k in fields)
 
     def _memory(self):
         """E6b: this user's remembered lines for the cart's products ({memory_key: item_id}).
@@ -2439,6 +2627,15 @@ class _FillCtx:
             return self.refuse(problem, "attention")
         if ef.fingerprint(fresh) != self.rec.get("fingerprint"):
             return self._preview(fresh, FILL_STALE)          # re-plan, NO write
+        rev = getattr(self.src, "revision", None)
+        if rev is not None and rev(self.row) != self.rec.get("source_rev"):
+            # F-146: a document / removal changed since the preview (row loaded under the
+            # customer lease): re-plan from the current inputs, NO write.
+            return self._preview(fresh, FILL_SOURCE_CHANGED)
+        blockers = getattr(self.src, "legacy_blockers", None)
+        blocked = blockers(self.row, self.est_id) if blockers else []
+        if blocked:
+            return self.refuse(_legacy_text(blocked), "attention")
         # F-130: once an Apply turned picks into a plan (shown with them resolved), a retry of
         # the SAME preview keeps those stored picks; picks sent with this request replace the
         # stored one for the same product (the route accepts only products still shown as
@@ -2478,9 +2675,16 @@ class _FillCtx:
         prior_preview = self.rec.get("preview_id")     # still valid while nothing changed
         # Recorded BEFORE the PUT: a worker that dies mid-request leaves "applying" + the
         # snapshot id behind (the page then says to check the estimate; Check again verifies).
-        self.save("applying", "Changing the estimate in FieldPulse…", plan=plan2, choices=use,
-                  preview_id=None, applied={**applied, "status": "sending"},
-                  last={"request": request, "response": None, "http_status": None})
+        self._save_guard = self.rec.get("source_rev") if rev is not None else None
+        try:
+            self.save("applying", "Changing the estimate in FieldPulse…", plan=plan2, choices=use,
+                      preview_id=None, applied={**applied, "status": "sending"},
+                      last={"request": request, "response": None, "http_status": None})
+        finally:
+            self._save_guard = None
+        if not self.saved and rev is not None:
+            # F-146: a remove / put back / delete / new read committed first: NO write.
+            return self.refuse(FILL_SOURCE_CHANGED_NOW, "attention")
         if not self.saved:          # F-132: no durable record of this write -> never send it
             return self._gone()
         status, payload, err, delivered = self._put(body)
@@ -2497,13 +2701,15 @@ class _FillCtx:
                              applied={**applied, "status": "unchecked"})
         protected = ef.check_unchanged(fresh, after)
         if protected:
-            return self._restore(fresh, applied, last, protected)
+            return self._restore(fresh, applied, last, protected, after, body)
         if err:
             if ef.fingerprint(after) != ef.fingerprint(fresh):
                 msg = (f"FieldPulse answered with an error ({err}), but the estimate changed. "
                        "Check it in FieldPulse, or press Undo.")
+                sv = self._side_values(after, body)      # F-152: keep the evidence
                 return self.save("attention", msg, error=msg, last=last,
-                                 applied={**applied, "status": "unclear",
+                                 applied={**applied, "status": "unclear", "side_values": sv,
+                                          "side_changes": sorted(sv),
                                           "after_updated_at": ef.fingerprint(after)})
             msg = f"Not changed: FieldPulse refused the change ({err})."
             return self.save("failed", msg, error=msg, last=last, applied=prior_applied,
@@ -2517,7 +2723,11 @@ class _FillCtx:
         side = sorted(k for k in body if k != "line_items"
                       and not ef.bodies_match(back.get(k), body.get(k), k))
         diffs = ef.verify_write(fresh, body, after)     # line text + my price as sent
+        # F-145: the exact values FieldPulse set by itself on this Apply (Undo / restore may
+        # excuse only these values on these fields).
+        side_values = {k: back.get(k) for k in side}
         rec_applied = {**applied, "after_updated_at": ef.fingerprint(after),
+                       "side_values": side_values,
                        "checked": list(FILL_CHECKED), "as_planned": not diffs,
                        "side_changes": side}
         fields = {"last": {**last, "diffs": diffs} if diffs else last,
@@ -2537,10 +2747,28 @@ class _FillCtx:
         self._remember(plan2)           # verified by verify_write in this job: only here
         return out
 
-    def _restore(self, fresh, applied, last, diffs):
+    def _side_values(self, apply_after, apply_body):
+        """F-152: {field: value} FieldPulse set by itself on THIS Apply (its read-back vs the
+        PUT body; top-level fields only). Evidence kept on every record of that write until it
+        is resolved, never taken from a restore / Undo answer."""
+        ef = self.ef
+        if not isinstance(apply_after, dict) or not isinstance(apply_body, dict):
+            return {}
+        try:
+            back = ef.build_put_body(apply_after)
+        except ValueError:
+            return {}
+        return {k: back.get(k) for k in apply_body if k != "line_items"
+                and not ef.bodies_match(back.get(k), apply_body.get(k), k)}
+
+    def _restore(self, fresh, applied, last, diffs, apply_after=None, apply_body=None):
         """Our PUT changed something that must never change: PUT the snapshot back, then the
         same strict check as Undo (everything equal to the saved copy)."""
         ef = self.ef
+        # F-152: the Apply's own side evidence, BEFORE the restore (kept on restored /
+        # restore_failed so a later Undo can excuse exactly these values).
+        side_values = self._side_values(apply_after, apply_body)
+        applied = {**applied, "side_values": side_values, "side_changes": sorted(side_values)}
         logger.error("[%s] estimate %s changed after the fill (%d difference(s)): restoring",
                      self.cart_id, self.est_id, len(diffs))
         report(message="FieldPulse estimate changed after the fill; restoring", level="error",
@@ -2557,8 +2785,17 @@ class _FillCtx:
                                     "body": restore_body},
                 "restore_response": _clip_response(status, payload) if status is not None else None}
         total_moved = any(d.startswith(("Total", "Subtotal")) for d in diffs)
+        kept = None
+        if left and after is not None and side_values:
+            # O3: fields FieldPulse set by itself on that Apply PUT and keeps after the restore.
+            kept = self._kept_by_fieldpulse(fresh, after, side_values)
+            if kept:
+                left = []
+                last = {**last, "restore_diffs": [], "kept_by_fieldpulse": kept}
         if not left:
             msg = FILL_RESTORED if total_moved else FILL_RESTORED_OTHER
+            if kept:
+                msg += FILL_RESTORED_KEPT.format(what=self._field_words(kept))
             return self.save("attention", msg, error=msg, last=last, preview_id=None,
                              applied={**applied, "status": "restored", "after_updated_at": None},
                              estimate=ef.summary(after), fingerprint=None, plan=None)
@@ -2641,15 +2878,24 @@ class _FillCtx:
                 diffs = ef.restore_diffs(snap, after)
             except ValueError:
                 diffs = ["The saved copy couldn't be compared."]
+        kept = None
+        if diffs and not err and after is not None:
+            kept = self._kept_by_fieldpulse(snap, after, applied.get("side_values"))
+            if kept:
+                diffs = []          # O3: only what FieldPulse added on Apply and won't clear
         if not diffs and not err:
             undone = {**applied, "status": "undone",
                       "undone_at": datetime.now(timezone.utc).isoformat()}
+            done_msg = FILL_UNDONE
+            if kept:
+                undone["kept_by_fieldpulse"] = kept
+                done_msg = FILL_UNDONE_KEPT.format(what=self._field_words(kept))
             if target_cid == self.int_cid:
-                return self._preview(after, FILL_UNDONE, applied=None, last=last, undone=undone)
+                return self._preview(after, done_msg, applied=None, last=last, undone=undone)
             # Relinked since: the undone estimate is another customer's; preview the current one.
-            self.save("preview", FILL_UNDONE, applied=None, last=last, undone=undone,
+            self.save("preview", done_msg, applied=None, last=last, undone=undone,
                       estimate=None, plan=None, fingerprint=None, preview_id=None)
-            return self.plan(note=FILL_UNDONE)
+            return self.plan(note=done_msg)
         msg = FILL_UNDO_MISMATCH if not err else f"Undo may not have worked ({err}). {FILL_UNDO_MISMATCH}"
         if diffs:
             msg += f" Different: {_diff_text(diffs)}"

@@ -218,6 +218,15 @@ class FakeVendorStore:
         self.finishes = []
         self.loads = 0
 
+    removed_items = ()              # O3: keys left out by the user
+    removed_error = None            # F-149: an Exception to raise from the removal read
+
+    def get_customer_fill(self, cid):
+        if self.removed_error is not None:
+            raise self.removed_error
+        return {"customer_id": cid, "estimate_fill": None,
+                "removed_items": list(self.removed_items), "source_rev": 0}
+
     def _ensure(self, cid):
         if self.row is None:
             self.row = {"customer_id": cid, "fieldpulse_list_id": None, "status": "new",
@@ -783,6 +792,37 @@ class TestWorkerHooks(unittest.TestCase):
         sync.assert_called_once_with(CID, customer=None, documents=None, manual=True)
 
 
+class TestF149RemovalReadFailure(SyncBase):
+    def test_unreadable_removal_state_sends_nothing(self):
+        sel, quote = selection_and_quote()
+        self.store.removed_items = [vm.item_key(quote["id"], 1)]
+        with mock.patch.dict(os.environ, {"FIELDPULSE_WRITE_MODE": "live", "FIELDPULSE_WRITE_BASE_URL": "https://fp.invalid",
+                                          "FIELDPULSE_WRITE_API_KEY": "k", "FIELDPULSE_MATERIAL_ITEM_ID": PLACEHOLDER}):
+            self.store.removed_error = ConnectionError("db hiccup")
+            sent_before = list(self.sent)
+            out = self.sync(manual=True)
+        self.assertNotEqual(out["status"], "sent")
+        self.assertEqual(self.sent, sent_before)                    # no FieldPulse request at all
+
+
+class TestO3RemovedItems(unittest.TestCase):
+    def test_keys_removed_and_merged_lines(self):
+        sel, quote = selection_and_quote()
+        built = vm.build_material_list([sel, quote])
+        merged = next(l for sec in built["sections"] for l in sec["lines"] if l["sku"] == "6410")
+        self.assertEqual(merged["keys"], [vm.item_key(sel["id"], 0), vm.item_key(quote["id"], 0)])
+        self.assertEqual(built["removed"], [])
+        # Removing one source key: the other document's line still lists the product.
+        b2 = vm.build_material_list([sel, quote], removed=[vm.item_key(quote["id"], 0)])
+        m2 = next(l for sec in b2["sections"] for l in sec["lines"] if "Moen" in l["title"] or l["sku"] == "MOE6410")
+        self.assertEqual(m2["keys"], [vm.item_key(sel["id"], 0)])
+        self.assertEqual([r["key"] for r in b2["removed"]], [vm.item_key(quote["id"], 0)])
+        # Removing every key of the merged row drops it; unknown keys are ignored.
+        b3 = vm.build_material_list([sel, quote], removed=merged["keys"] + ["doc_ffffffffffff:0"])
+        self.assertEqual(b3["line_count"], built["line_count"] - 1)
+        self.assertFalse(any("Moen" in l["title"] for sec in b3["sections"] for l in sec["lines"]))
+
+
 # --- Routes -----------------------------------------------------------------------------
 
 class FakeCustomerDB:
@@ -798,6 +838,9 @@ class FakeCustomerDB:
                                               [:limit]))
         stack.enter_context(mock.patch.object(dp.jobs, "get_vendor_material_list",
                                               lambda cid: self.record if cid == CID else None))
+        stack.enter_context(mock.patch.object(          # O3: no customer fill record
+            dp.jobs, "get_customer_fill", create=True,
+            new=lambda cid: {"customer_id": cid, "estimate_fill": None, "removed_items": []}))
         stack.enter_context(mock.patch.object(dp.jobs, "list_vendor_document_customers",
                                               lambda limit=500: [{
                                                   "customer_id": CID, "customer": CUSTOMER,

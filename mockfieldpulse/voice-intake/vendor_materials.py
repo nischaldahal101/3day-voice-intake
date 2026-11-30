@@ -4,13 +4,20 @@ fieldpulse_sync.sync_vendor_materials sends are both built from this.
 
 One entry point:
 
-    build_material_list(documents) -> {
+    build_material_list(documents, removed=()) -> {
         sections: [{vendor, lines: [{title, sku, description, quantity, unit_price,
-                                     sources, flags}]}],
+                                     sources, flags, keys}]}],
         notes: [str],
         document_count: int,       # DONE documents used
         line_count: int,
+        removed: [{key, title, sku, document_id, filename}],   # O3: left out by the user
     }
+
+O3 (2026-11-29): every document line has a stable item key "<document id>:<line index>"
+(item_key; for an Onyx document line i = kit i, then the add-ons, the same keys the estimate
+fill uses). Lines whose key is in `removed` are left out of the list (and of the fill); a
+merged line lists every key it was built from (✕ removes them all). Keys of deleted documents
+simply match nothing.
 
 `documents` are vendor_documents rows (jobs.py shape: id, status, created_at,
 filename, result = vendor_documents.read_vendor_document()'s dict). Only status
@@ -151,9 +158,16 @@ def _source(doc):
             "document_number": _str(r.get("document_number"))}
 
 
-def build_material_list(documents):
+def item_key(doc_id, index):
+    """O3: the stable key of one document line (also the estimate fill's item key)."""
+    return f"{doc_id}:{int(index)}"
+
+
+def build_material_list(documents, removed=()):
     """See the module docstring."""
     docs = _done_documents(documents)
+    removed = {k for k in (removed or ()) if isinstance(k, str)}
+    gone = []
     notes = []
     vendors = {}                    # key -> {"name", "docs": [(order, doc)], "clusters": []}
     for order, doc in enumerate(docs):
@@ -164,7 +178,7 @@ def build_material_list(documents):
         totals = r.get("totals") if isinstance(r.get("totals"), dict) else {}
         fees = [f"{label} {_money(_num(totals.get(k)))}" for k, label in
                 (("tax", "tax"), ("freight", "freight")) if _num(totals.get(k))]
-        for line in r.get("lines") if isinstance(r.get("lines"), list) else []:
+        for idx, line in enumerate(r.get("lines") if isinstance(r.get("lines"), list) else []):
             if not isinstance(line, dict):
                 continue
             title = _str(line.get("name"))
@@ -176,7 +190,13 @@ def build_material_list(documents):
                 continue
             if not title and not _str(line.get("part_number")):
                 continue
-            _add_line(v["clusters"], order, doc, line)
+            key = item_key(doc.get("id"), idx)
+            if key in removed:
+                gone.append({"key": key, "title": title or _str(line.get("part_number")),
+                             "sku": _str(line.get("part_number")), "document_id": doc.get("id"),
+                             "filename": _str(doc.get("filename"))})
+                continue
+            _add_line(v["clusters"], order, doc, line, key)
         if fees:
             notes.append(f"{_doc_label(doc)}: " + ", ".join(fees) + " (not in the list).")
 
@@ -197,7 +217,7 @@ def build_material_list(documents):
     if total_lines > kept:
         notes.append(f"Only the first {kept} of {total_lines} lines are listed.")
     return {"sections": sections, "notes": notes, "document_count": len(docs),
-            "line_count": kept}
+            "line_count": kept, "removed": gone}
 
 
 def _lines(doc):
@@ -205,9 +225,9 @@ def _lines(doc):
     return [l for l in lines if isinstance(l, dict)] if isinstance(lines, list) else []
 
 
-def _add_line(clusters, order, doc, line):
+def _add_line(clusters, order, doc, line, key=None):
     part = normalize_part(line.get("part_number"))
-    entry = {"order": order, "doc": doc, "line": line, "part": part}
+    entry = {"order": order, "doc": doc, "line": line, "part": part, "key": key}
     if part:
         for c in clusters:
             if any(e["order"] == order for e in c):
@@ -279,4 +299,5 @@ def _merged_line(cluster, vendor_has_priced, vendor_has_selection):
         "unit_price": unit_price,
         "sources": [_source(e["doc"]) for e in sorted(cluster, key=lambda e: e["order"])],
         "flags": flags,
+        "keys": [e["key"] for e in sorted(cluster, key=lambda e: e["order"]) if e.get("key")],
     }

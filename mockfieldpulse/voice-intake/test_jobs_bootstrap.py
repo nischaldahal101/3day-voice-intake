@@ -202,7 +202,8 @@ class SchemaObjectsTests(unittest.TestCase):
             "cart_addresses", "ferguson_carts", "idx_ferguson_carts_user",     # E2
             "cart_fieldpulse_slots",                                           # E4
             "estimate_snapshots", "fill_leases",                               # E6
-            "fill_line_memory"]))                                              # E6b
+            "fill_line_memory",                                                # E6b
+            "vendor_customer_fills"]))                                         # O3
         self.assertEqual(sorted(columns), [("cart_fieldpulse_slots", "writer_cart_id"),  # R4
                                            ("cart_fieldpulse_slots", "writer_received_at"),
                                            ("consultation_jobs", "customer"),

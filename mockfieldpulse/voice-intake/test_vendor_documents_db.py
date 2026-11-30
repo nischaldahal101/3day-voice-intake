@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 import uuid
 from pathlib import Path
 
@@ -112,6 +113,87 @@ class TestVendorDocumentsDB(unittest.TestCase):
         J.set_document_fill(d["id"], {"applied": {"status": "applied"}}, "")
         self.assertTrue(J.delete_vendor_document(d["id"], unresolved=("sending",))["deleted"])
         self.assertIsNone(J.get_vendor_document(d["id"]))
+
+    def test_o3_customer_fill_removed_items_and_delete_guard(self):
+        J = self.jobs
+        from datetime import datetime, timezone
+        cid = self.cid
+        self.assertEqual(J.get_customer_fill(cid), {"customer_id": cid, "estimate_fill": None,
+                                                    "removed_items": [], "source_rev": 0})
+        self.assertEqual(J.set_removed_item(cid, "doc_000000000001:0", True), ["doc_000000000001:0"])
+        self.assertEqual(J.set_removed_item(cid, "doc_000000000001:0", True), ["doc_000000000001:0"])
+        self.assertEqual(J.set_removed_item(cid, "doc_000000000001:1", True),
+                         ["doc_000000000001:0", "doc_000000000001:1"])
+        self.assertEqual(J.set_removed_item(cid, "doc_000000000001:0", False), ["doc_000000000001:1"])
+        J.set_customer_fill_pending(cid, {"action": "plan", "at": "2026-11-29T10:05:00+00:00"},
+                                    chosen_estimate_id=9)
+        J.set_customer_fill(cid, {"state": "preview"}, "2026-11-29T10:01:00+00:00")
+        rec = J.get_customer_fill(cid)
+        self.assertEqual((rec["estimate_fill"]["state"], rec["estimate_fill"]["pending"]["action"],
+                          rec["estimate_fill"]["chosen_estimate_id"], rec["removed_items"]),
+                         ("preview", "plan", 9, ["doc_000000000001:1"]))
+        J.set_customer_fill(cid, {"state": "applied"}, "2026-11-29T10:09:00+00:00")
+        self.assertNotIn("pending", J.get_customer_fill(cid)["estimate_fill"])
+        # The vendor list row is untouched (its own status / updated_at rules).
+        self.assertIsNone(J.get_vendor_material_list(cid))
+        # A document of this customer can't be deleted while the customer fill is busy/unconfirmed.
+        d = self.new()
+        J.update_vendor_document(d["id"], "done", result={})
+        holder = uuid.uuid4().hex
+        self.assertTrue(J.claim_fill_lease(f"vdc:{cid}", holder, 60))
+        self.assertFalse(J.delete_vendor_document(d["id"], unresolved=("sending",))["deleted"])
+        J.release_fill_lease(f"vdc:{cid}", holder)
+        J.set_customer_fill_pending(cid, {"action": "plan", "at": datetime.now(timezone.utc).isoformat()})
+        self.assertFalse(J.delete_vendor_document(d["id"], unresolved=("sending",))["deleted"])
+        J.set_customer_fill_pending(cid, None)
+        J.set_customer_fill(cid, {"applied": {"status": "sending"}}, datetime.now(timezone.utc).isoformat())
+        out = J.delete_vendor_document(d["id"], unresolved=("sending",))
+        self.assertEqual((out["deleted"], out["reason"]), (False, J.DOC_FILL_UNRESOLVED))
+        J.set_customer_fill(cid, {"applied": {"status": "applied"}}, "")
+        self.assertTrue(J.delete_vendor_document(d["id"], unresolved=("sending",))["deleted"])
+
+    def test_f146_source_rev_guards_the_pre_put_save(self):
+        J = self.jobs
+        cid = self.cid
+        d = self.new()
+        self.assertEqual(J.get_customer_fill(cid)["source_rev"], 0)
+        J.update_vendor_document(d["id"], "done", result={})               # F-150: done bumps
+        self.assertEqual(J.get_customer_fill(cid)["source_rev"], 1)
+        self.assertEqual(J.bump_customer_source(cid), 2)
+        self.assertTrue(J.set_customer_fill(cid, {"state": "preview"}, "", expect_rev=2))
+        self.assertEqual(J.set_removed_item(cid, "doc_000000000009:0", True), ["doc_000000000009:0"])
+        self.assertEqual(J.get_customer_fill(cid)["source_rev"], 3)
+        self.assertFalse(J.set_customer_fill(cid, {"state": "applying"}, "", expect_rev=2))
+        self.assertEqual(J.get_customer_fill(cid)["estimate_fill"]["state"], "preview")
+        # While an Apply is sending, a remove is refused (no rev bump).
+        J.set_customer_fill(cid, {"applied": {"status": "sending"}}, "")
+        self.assertIsNone(J.set_removed_item(cid, "doc_000000000009:1", True))
+        self.assertEqual(J.get_customer_fill(cid)["source_rev"], 3)
+        J.set_customer_fill(cid, {"applied": {"status": "applied"}}, "")
+        # A delete bumps the rev in its own transaction: an older guarded save then fails.
+        self.assertTrue(J.delete_vendor_document(d["id"], unresolved=("sending",))["deleted"])
+        self.assertEqual(J.get_customer_fill(cid)["source_rev"], 4)
+        self.assertFalse(J.set_customer_fill(cid, {"state": "applying"}, "", expect_rev=3))
+
+    def test_f150_done_and_source_rev_in_one_transaction(self):
+        J = self.jobs
+        import psycopg
+        cid = self.cid
+        d = self.new()
+        J.update_vendor_document(d["id"], "processing")
+        self.assertEqual(J.get_customer_fill(cid)["source_rev"], 0)       # not bumped by processing
+        J.update_vendor_document(d["id"], "done", result={"vendor": "Onyx", "lines": []})
+        self.assertEqual(J.get_customer_fill(cid)["source_rev"], 1)
+        # The bump can't happen (customer row locked elsewhere) -> "done" isn't committed either.
+        d2 = self.new()
+        J.update_vendor_document(d2["id"], "processing")
+        with psycopg.connect(_URL, autocommit=False) as other:
+            other.execute("SELECT 1 FROM vendor_customer_fills WHERE customer_id = %s FOR UPDATE", [cid])
+            with self.assertRaises(Exception):       # the pool's lock_timeout ends the wait
+                J.update_vendor_document(d2["id"], "done", result={"vendor": "Onyx", "lines": []})
+            other.rollback()
+        self.assertEqual(J.get_vendor_document(d2["id"])["status"], "processing")
+        self.assertEqual(J.get_customer_fill(cid)["source_rev"], 1)
 
     def test_file_key_is_unique(self):
         from psycopg import errors

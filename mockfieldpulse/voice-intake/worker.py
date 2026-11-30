@@ -290,6 +290,12 @@ def process_vendor_document(doc_id):
     if doc is None:
         logger.info("[%s] vendor document no longer exists; nothing to do", doc_id)
         return
+    if doc.get("status") == "done":
+        # F-153: a replayed / duplicate job never re-reads a completed document (that would
+        # withdraw its published result while it runs). The in-job transient retry is
+        # unaffected: it runs while the document is still 'processing'.
+        logger.info("[%s] vendor document already done; duplicate read job ignored", doc_id)
+        return
     try:
         if update_vendor_document(doc_id, "processing") is None:
             return
@@ -313,8 +319,8 @@ def process_vendor_document(doc_id):
     # Rebuild this customer's combined vendor list (its own RQ job; never changes
     # this document's status). The customer snapshot is read from the documents.
     queue_vendor_materials(saved.get("customer_id"), ref=doc_id)
-    # O2: an Onyx order preview -> the read-only preview of filling the customer's existing
-    # estimate (best effort; other vendors never fill).
+    # O3: an Onyx order preview -> the read-only preview of filling its CUSTOMER's existing
+    # estimate from all the customer's Onyx documents (best effort; other vendors never fill).
     import documents_panel
     documents_panel.queue_fill_plan(saved)
 
@@ -377,6 +383,15 @@ def fill_cart_estimate(user_id, cart_id, action="plan", choices=None, expect=Non
         carts_panel.ensure_item_types(user_id, cart_id)
     out = fieldpulse_sync.fill_cart_estimate(user_id, cart_id, action, choices, expect)
     logger.info("[%s] cart estimate %s: %s", cart_id, action, out.get("status"))
+    return out.get("status")
+
+
+@traced_job
+def fill_customer_estimate(customer_id, action="plan", choices=None, expect=None):
+    """Stage O3: one step of filling the customer's EXISTING estimate from all its Onyx vendor
+    documents (fieldpulse_sync.fill_customer_estimate; never raises)."""
+    out = fieldpulse_sync.fill_customer_estimate(customer_id, action, choices, expect)
+    logger.info("[customer %s] estimate %s: %s", customer_id, action, out.get("status"))
     return out.get("status")
 
 

@@ -108,11 +108,15 @@ class FakeDocsDB:
         d = self.docs.get(doc_id)
         if d is None:
             return None
+        was_done = d["status"] == "done"
         d["status"] = status
         if result is not None:
             d["result"] = result
         if error is not None:
             d["error"] = error
+        if (status == "done" or was_done) and d.get("customer_id") \
+                and getattr(self, "fills", None) is not None:
+            self.bump_customer_source(d["customer_id"])      # F-150 / F-153: same write
         return dict(d)
 
     def delete_vendor_document(self, doc_id, unresolved=()):
@@ -135,8 +139,60 @@ class FakeDocsDB:
         del self.docs[doc_id]
         return {"deleted": True, "document": dict(d)}
 
+    # O3: the customer-level fill record + removed items (vendor_customer_fills).
+    def get_customer_fill(self, customer_id):
+        f = (getattr(self, "fills", None) or {}).get(str(customer_id)) or {}
+        return {"customer_id": str(customer_id), "estimate_fill": f.get("estimate_fill"),
+                "removed_items": list(f.get("removed_items") or []), "source_rev": f.get("source_rev", 0)}
+
+    def bump_customer_source(self, customer_id):
+        row = self._fill_row(customer_id)
+        row["source_rev"] = row.get("source_rev", 0) + 1
+        return row["source_rev"]
+
+    def _fill_row(self, customer_id):
+        if getattr(self, "fills", None) is None:
+            self.fills = {}
+        return self.fills.setdefault(str(customer_id), {"estimate_fill": None, "removed_items": []})
+
+    def set_customer_fill(self, customer_id, record, started_at, expect_rev=None):
+        row = self._fill_row(customer_id)
+        if expect_rev is not None and row.get("source_rev", 0) != expect_rev:
+            return False                                    # F-146: same rule as the SQL
+        new = json.loads(json.dumps(record))
+        pend = (row["estimate_fill"] or {}).get("pending")
+        if isinstance(pend, dict) and str(pend.get("at") or "") > str(started_at or ""):
+            new.update(pending=pend, chosen_estimate_id=row["estimate_fill"].get("chosen_estimate_id"))
+        row["estimate_fill"] = new
+        return True
+
+    _UNSET = object()
+
+    def set_customer_fill_pending(self, customer_id, pending, chosen_estimate_id=_UNSET):
+        row = self._fill_row(customer_id)
+        rec = dict(row["estimate_fill"] or {})
+        rec["pending"] = json.loads(json.dumps(pending))
+        if chosen_estimate_id is not FakeDocsDB._UNSET:
+            rec["chosen_estimate_id"] = chosen_estimate_id
+        row["estimate_fill"] = rec
+        return True
+
+    def set_removed_item(self, customer_id, key, removed):
+        row = self._fill_row(customer_id)
+        if ((row["estimate_fill"] or {}).get("applied") or {}).get("status") == "sending":
+            return None                                     # F-146: same rule as the SQL
+        row["source_rev"] = row.get("source_rev", 0) + 1
+        keys = [k for k in row["removed_items"] if k != key]
+        if removed:
+            keys.append(key)
+        row["removed_items"] = keys
+        return list(keys)
+
     def patched(self):
         stack = ExitStack()
+        for name in ("get_customer_fill", "set_customer_fill", "set_customer_fill_pending",
+                     "set_removed_item", "bump_customer_source"):
+            stack.enter_context(mock.patch.object(dp.jobs, name, getattr(self, name), create=True))
         for name in ("create_vendor_document", "get_vendor_document", "list_vendor_documents",
                      "update_vendor_document", "delete_vendor_document"):
             stack.enter_context(mock.patch.object(dp.jobs, name, getattr(self, name)))

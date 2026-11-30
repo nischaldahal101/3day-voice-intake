@@ -471,7 +471,40 @@ def _accessories_text(items):
 
 
 def fill_products(onyx):
-    """A stored onyx block -> estimate_fill products, source "onyx":
+    """A stored onyx block (ONE document) -> estimate_fill products; see _products."""
+    o = _dict(onyx)
+    return _products(_list(o.get("kits")), _list(o.get("items")))
+
+
+def customer_products(documents, removed=()):
+    """O3: the products of ALL of a customer's done Onyx documents (oldest first), minus the
+    items whose key is in `removed`: one Shower Base product per kit across the documents and
+    ONE accessories product for every add-on (same rules as fill_products). Item key =
+    vendor_materials.item_key(doc id, line index): kit i = line i, add-on j = line kits + j
+    (the lines onyx_order.read builds). Every product carries `item_keys`."""
+    removed = {k for k in (removed or ()) if isinstance(k, str)}
+    kits, items = [], []
+    docs = sorted((d for d in documents or [] if isinstance(d, dict) and d.get("status") == "done"),
+                  key=lambda d: (str(d.get("created_at") or ""), str(d.get("id") or "")))
+    for d in docs:
+        r = _dict(d.get("result"))
+        o = r.get("onyx")
+        if not isinstance(o, dict) or not r.get("lines"):
+            continue
+        dk, di = _list(o.get("kits")), _list(o.get("items"))
+        for i, k in enumerate(dk):
+            key = f"{d.get('id')}:{i}"
+            if key not in removed:
+                kits.append({**k, "_key": key})
+        for j, it in enumerate(di):
+            key = f"{d.get('id')}:{len(dk) + j}"
+            if key not in removed:
+                items.append({**it, "_key": key})
+    return _products(kits, items)
+
+
+def _products(kits, items):
+    """-> estimate_fill products, source "onyx":
     - ONE per kit: item_type "Shower Base", quantity 1, unit_price = the kit cost (None when
       the PDF has no cost for it), `block` = Mike's label lines with the PDF's values.
     - ONE for ALL add-ons together (corner seat, caddy, shelf, trim, slab, ...): item_type
@@ -480,9 +513,8 @@ def fill_products(onyx):
       (none printed, a list price, or a cost that may be for several pieces) unit_price is None
       and `price_note` names them (the line's cost is left alone).
     Never a separate product per add-on (and the Niche guess is not used for placement)."""
-    o = _dict(onyx)
     out = []
-    for i, k in enumerate(_list(o.get("kits"))):
+    for i, k in enumerate(kits):
         labels = kit_labels(k)
         cost = _stored_amount(k.get("cost"))
         title = _text(k.get("title"), "title")
@@ -492,8 +524,8 @@ def fill_products(onyx):
                     "title": title or "Onyx shower kit", "labels": labels,
                     "block": labels_text(labels),
                     "price_note": None if cost is not None else
-                    "This PDF has no cost for this kit, so your cost was not changed."})
-    items = _list(o.get("items"))
+                    "This PDF has no cost for this kit, so your cost was not changed.",
+                    "item_keys": [k["_key"]] if k.get("_key") else []})
     if items:
         total, missing = Decimal(0), []
         for it in items:
@@ -515,5 +547,6 @@ def fill_products(onyx):
                     # The text and the cost always describe the SAME add-ons (F-141).
                     "unit_price": None if (missing or hold) else total.quantize(_CENT, ROUND_HALF_UP),
                     "source": "onyx", "title": f"Onyx accessories ({len(items)})",
-                    "block": text, "price_note": None if hold else note, "hold": hold})
+                    "block": text, "price_note": None if hold else note, "hold": hold,
+                    "item_keys": [it["_key"] for it in items if it.get("_key")]})
     return out

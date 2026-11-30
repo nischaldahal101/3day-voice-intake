@@ -87,6 +87,7 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
       {text && (
         <div className={attention ? 'admin-alert' : 'admin-note'} role={attention ? 'alert' : undefined}>{text}</div>
       )}
+      {str(f.notice) && <p className="admin-note">{str(f.notice)}</p>}
 
       {f.can_choose && candidates.length > 0 && (
         <div className="fill-choose">
@@ -339,6 +340,10 @@ export function useEstimateFill(d, setD, load, api) {
       if (!mounted.current) return
       const cur = sendWait.current
       if (!cur) return
+      if (!failed && !data) {                // a stale response the screen dropped: poll again
+        setWaitTick((n) => n + 1)
+        return
+      }
       if (!failed) autoWaited.current.add(waitKey(data))
       const step = fillWaitStep(cur, data, failed)
       cur.polls = step.polls

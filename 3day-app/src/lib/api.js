@@ -633,6 +633,47 @@ export function undoDocumentFill(docId, fill) {
   })
 }
 
+// Stage O3: the fill lives on the vendor documents CUSTOMER page (all its Onyx documents).
+// Check again / choose = any signed-in user; Apply / Undo = admin only.
+const custBase = (customerId) => `/documents/customers/${encodeURIComponent(customerId)}`
+
+export function requestCustomerFillCheck(customerId) {
+  return postFill(custBase(customerId), '', 'Check estimate')
+}
+
+export function chooseCustomerEstimate(customerId, estimateId) {
+  return postFill(custBase(customerId), '/estimate', 'Choose estimate', { estimate_id: estimateId })
+}
+
+export function applyCustomerFill(customerId, choices, fill) {
+  const f = fill && typeof fill === 'object' ? fill : {}
+  return postFill(custBase(customerId), '/apply', 'Apply estimate', {
+    choices: choices || {},
+    preview_id: f.preview_id ?? null,
+    estimate_id: f.estimate && typeof f.estimate === 'object' ? f.estimate.id ?? null : null,
+  })
+}
+
+export function undoCustomerFill(customerId, fill) {
+  const a = fill && typeof fill === 'object' && fill.applied && typeof fill.applied === 'object' ? fill.applied : {}
+  return postFill(custBase(customerId), '/undo', 'Undo estimate', {
+    estimate_id: a.estimate_id ?? null,
+    snapshot_id: a.snapshot_id ?? null,
+  })
+}
+
+// O3: leave one combined-list item out of the estimate fill AND the "Vendor materials" list
+// (removed = true), or put it back. key = "<document id>:<line index>" (preview line keys).
+export async function setMaterialItemRemoved(customerId, key, removed) {
+  const resp = await fetch(`${API_BASE}${custBase(customerId)}/items/${removed ? 'remove' : 'restore'}`, {
+    method: 'POST',
+    headers: await authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ key }),
+  })
+  await assertOk(resp, removed ? 'Remove item' : 'Put back item')
+  return resp.json()
+}
+
 // Delete the cart (our database + the raw email in R2). 404 = already gone: treated
 // as deleted ({deleted: true, already_gone: true}).
 export async function deleteCart(cartId) {

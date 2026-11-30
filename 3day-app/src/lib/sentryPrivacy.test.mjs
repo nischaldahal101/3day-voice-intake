@@ -442,3 +442,11 @@ test('O2: document estimate fill endpoints are templated', async () => {
   }
   assert.equal(requestUrl('https://api.example/documents/customers/18809123'), 'https://api.example/documents/customers/[id]')
 })
+
+test('O3: customer fill + item endpoints are templated', async () => {
+  const { requestUrl } = await import('./sentryPrivacy.js')
+  for (const t of ['fill', 'fill/estimate', 'fill/apply', 'fill/undo', 'items/remove', 'items/restore']) {
+    assert.equal(requestUrl(`https://api.example/documents/customers/18809123/${t}`),
+      `https://api.example/documents/customers/[id]/${t}`)
+  }
+})

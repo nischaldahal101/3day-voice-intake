@@ -105,6 +105,8 @@ def view(rec, eligible, problem, noun="cart"):
     return {
         "state": p, "label": PILLS[p], "raw_state": state,
         "message": rec.get("message"), "error": rec.get("error"), "mode": rec.get("mode"),
+        # O3: a note shown before Apply (e.g. FieldPulse will set a commission recipient).
+        "notice": rec.get("notice") if state in _PREVIEW else None,
         "updated_at": rec.get("at"), "busy": working,
         "pending": pending.get("action") if busy else None,
         "estimate": rec.get("estimate") if isinstance(rec.get("estimate"), dict) else None,
