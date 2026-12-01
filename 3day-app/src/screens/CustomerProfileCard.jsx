@@ -12,13 +12,13 @@ function text(v) {
 // tel: target with only digits and a leading +, or null if there are none.
 // Anything after an extension marker ("x2", "ext. 5", "#5") is dropped so it
 // isn't dialled as part of the number.
-function telHref(phone) {
+export function telHref(phone) {
   const main = phone.split(/\s*(?:ext\.?|x|#|;|,)/i)[0]
   const digits = main.replace(/[^\d+]/g, '').replace(/(?!^)\+/g, '')
   return /\d/.test(digits) ? `tel:${digits}` : null
 }
 
-const EMAIL_RE = /^[^\s@<>"]+@[^\s@<>"]+$/
+export const EMAIL_RE = /^[^\s@<>"]+@[^\s@<>"]+$/
 
 // Read-only "who is this?" card on the Capture screen. Renders nothing
 // without a customer; each row only when its value exists.

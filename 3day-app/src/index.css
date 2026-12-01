@@ -1100,7 +1100,7 @@ a { color: var(--terracotta-dark); }
   color: var(--text-secondary);
 }
 .job-status { text-transform: capitalize; }
-.status-queued     { background: #fbf2cf; color: #856404; }
+.status-queued     { background: #e6f0fb; color: #1b4f8a; } /* O3 UI: waiting/checking = blue */
 .status-processing { background: #e6f0fb; color: #1b4f8a; }
 .status-done       { background: #e4f6ea; color: #1e7a45; }
 .status-failed     { background: #fbeaea; color: #b83a3a; }
@@ -1278,7 +1278,7 @@ a { color: var(--terracotta-dark); }
 .fp-succeeded, .wstatus-succeeded { background: #e4f6ea; color: #1e7a45; }
 .fp-failed, .fp-partial, .fp-sent, .wstatus-failed, .wstatus-sent { background: #fbeaea; color: #b83a3a; }
 .fp-held, .wstatus-held { background: #fbf2cf; color: #856404; }
-.fp-dry_run, .wstatus-planned { background: #e6f0fb; color: #1b4f8a; }
+.fp-dry_run, .wstatus-planned { background: #fbf2cf; color: #856404; } /* O3 UI: dry run = amber */
 
 @media (min-width: 760px) {
   .admin-tools { grid-template-columns: 1fr 240px auto; align-items: center; }
@@ -1520,19 +1520,42 @@ code { font-size: 12px; overflow-wrap: anywhere; }
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
   clip: rect(0 0 0 0); white-space: nowrap; border: 0;
 }
+/* Status pills, one meaning per colour (O3 UI): green = done / sent, amber = preview /
+   dry run / held (look before it goes), blue = checking / sending, red = needs attention. */
 .fp-list { text-transform: none; letter-spacing: 0; white-space: nowrap; }
 .fp-list-sent { background: #e2f3e8; color: #1e7a45; }
-.fp-list-dry_run { background: #e8eef7; color: #2f4f7a; }
+.fp-list-dry_run { background: #fbf2cf; color: #856404; }
 .fp-list-attention { background: #fbe3e1; color: #a0322a; }
-.fp-list-sending { background: #fbf2cf; color: #856404; }
-.fp-list-queued { background: #fbf2cf; color: #856404; }   /* E4 carts */
-.fp-list-held { background: #e8eef7; color: #2f4f7a; }
+.fp-list-sending { background: #e8eef7; color: #2f4f7a; }
+.fp-list-queued { background: #e8eef7; color: #2f4f7a; }   /* E4 carts */
+.fp-list-held { background: #fbf2cf; color: #856404; }
 .fp-list-refused { background: #fbe3e1; color: #a0322a; }
 .fp-list-superseded { background: #eceae6; color: #55524c; }
-/* E6 fill estimate (carts) */
+/* E6 fill estimate (carts + vendor documents) */
 .fp-list-applied { background: #e2f3e8; color: #1e7a45; }
-.fp-list-preview { background: #e8eef7; color: #2f4f7a; }
-.fp-list-working { background: #fbf2cf; color: #856404; }
+.fp-list-preview { background: #fbf2cf; color: #856404; }
+.fp-list-working { background: #e8eef7; color: #2f4f7a; }
+/* O3 UI: card header (title left, actions right; stacked on a phone), old / new blocks. */
+.card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px; margin-bottom: 10px; }
+.card-head .admin-card-title { margin: 0; }
+.card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.card-actions .btn, .doc-cust-actions .btn { width: auto; min-height: 2.75rem; padding: 0.5rem 0.875rem;
+  font-size: 0.875rem; }
+@media (max-width: 600px) {
+  .card-head { flex-direction: column; align-items: stretch; }
+  .card-actions { justify-content: flex-start; }
+}
+.fill-estimate { margin: 4px 0 6px; font-size: 14px; }
+.fill-estimate-label { color: var(--text-muted); margin-right: 6px; }
+.fill-oldnew { display: flex; flex-direction: column; gap: 4px; }
+.fill-old { color: var(--text-muted); text-decoration: line-through; }
+.fill-new { color: var(--text); }
+.doc-cust-page { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.cust-head-name { margin: 0; font-family: var(--display); font-size: 22px; color: var(--text); }
+.cust-head-row { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 4px; font-size: 14px;
+  color: var(--text-secondary); }
+.cust-head-row a { color: inherit; }
 .fill-desc { white-space: pre-line; }
 .fill-desc.is-empty { color: #77736c; font-style: italic; }
 .fill-arrow { padding: 0 4px; }
@@ -1561,3 +1584,68 @@ code { font-size: 12px; overflow-wrap: anywhere; }
 @media (min-width: 760px) {
   .cart-table .admin-tr { grid-template-columns: 170px minmax(140px, 1fr) 80px 120px minmax(180px, 1fr); }
 }
+
+/* ---- O3 UI: App Store / accessibility rules for the vendor documents customer page and the
+   shared Fill estimate card (.fill-card, also on carts). Relative units so iOS text size works. */
+.doc-cust-page, .fill-card {
+  /* AA contrast: the global muted grey #9A938E is 3.0:1 on white; this one is 5.6:1. */
+  --text-muted: #6E6762;
+}
+.doc-cust-page { font-size: 1rem; padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px); }
+:is(.doc-cust-page, .fill-card) .doc-lines { font-size: 1rem; }
+:is(.doc-cust-page, .fill-card) .doc-lines td { overflow-wrap: break-word; }
+:is(.doc-cust-page, .fill-card) :is(.admin-note, .admin-td, .admin-warn, .admin-alert, .fill-estimate,
+  .admin-field dd, .doc-delete-why, .doc-section-title, .doc-check) { font-size: 1rem; }
+.doc-cust-page .cust-head-row { font-size: 1rem; }
+:is(.doc-cust-page, .fill-card) .admin-card-title { font-size: 0.8125rem; }
+/* Table headers, cell labels and badges: never under 12 px. */
+:is(.doc-cust-page, .fill-card) :is(th, .admin-th > *, .admin-cell-label, .admin-sub, .doc-warn-badge,
+  .doc-flag) { font-size: 0.75rem; }
+/* Pills keep their text (colour is never the only signal); no fixed height, nothing < 12 px. */
+:is(.doc-cust-page, .fill-card) .pill { font-size: 0.75rem; height: auto; min-height: 1.5rem;
+  padding: 0.125rem 0.625rem; }
+/* 44 x 44 pt touch targets, 8 px apart. */
+:is(.doc-cust-page, .fill-card) :is(button, select, summary) { min-height: 2.75rem; }
+:is(.doc-cust-page, .fill-card) .card-actions, :is(.doc-cust-page, .fill-card) .doc-cust-actions { gap: 0.5rem; }
+.doc-cust-page .doc-remove { min-width: 2.75rem; font-size: 1.125rem; }
+.doc-cust-page .btn-row-delete { min-width: 2.75rem; }
+:is(.doc-cust-page, .fill-card) select { max-width: 100%; font-size: 1rem; }
+/* Visible focus for keyboard / switch control. */
+:is(.doc-cust-page, .fill-card) :is(button, select, summary, a, [tabindex]):focus-visible {
+  outline: 3px solid var(--terracotta-dark); outline-offset: 2px;
+}
+/* No horizontal page scroll at 320-430 px: long names / file names wrap. */
+.doc-cust-page .admin-tr > * { min-width: 0; overflow-wrap: anywhere; }
+.doc-cust-page .cust-head-row > * { overflow-wrap: anywhere; min-width: 0; }
+
+/* O3 UI round 2 (F-155-F-160). Long names / file names wrap instead of being clipped (F-157). */
+.doc-cust-page .cust-head-name, .doc-cust-page .cust-head-company,
+:is(.doc-cust-page, .fill-card) :is(.admin-warn, .admin-alert, .fill-estimate, .admin-note) {
+  overflow-wrap: anywhere; min-width: 0;
+}
+/* AA primary buttons: #FFFEF8 on terracotta is 3.5:1; on terracotta-dark it is 5.3:1 (F-158). */
+:is(.doc-cust-page, .fill-card) .btn-primary:not(:disabled) { background: var(--terracotta-dark); }
+/* Contact links are touch targets too: 44 px tall, 8 px apart (F-159). */
+.doc-cust-page .cust-head-row { gap: 0.5rem 0.875rem; align-items: center; }
+.doc-cust-page .cust-head-row a { display: inline-flex; align-items: center; min-height: 2.75rem;
+  min-width: 2.75rem; }
+.doc-cust-page .cust-head-company { margin: 0.25rem 0 0; font-size: 1rem; color: var(--text-secondary); }
+.doc-delete-why { grid-column: 1 / -1; color: var(--text-muted); } /* own row: never squeezes the cells */
+/* This page's own top bar: 44 px Back, 12 px+ eyebrow in the AA grey (F-159/F-160). */
+.doc-cust-top { --text-muted: #6E6762; padding-left: max(20px, env(safe-area-inset-left, 0px));
+  padding-right: max(20px, env(safe-area-inset-right, 0px)); }
+.doc-cust-top .topbar-back { width: 2.75rem; height: 2.75rem; }
+.doc-cust-top .topbar-eyebrow { font-size: 0.75rem; }
+.doc-cust-top .topbar-back:focus-visible { outline: 3px solid var(--terracotta-dark); outline-offset: 2px; }
+/* Phone document cards: the right column may take at most half the row, so 16 px file names can't
+   squeeze the left column to nothing (found by the round 2 clipped-text audit). */
+@media (max-width: 759px) {
+  .doc-cust-page .doc-cust-docs .admin-row { grid-template-columns: minmax(0, 1fr) fit-content(50%); }
+}
+/* O3 UI round 3 (F-163/F-164): every heading, label and prose block on this page and in the shared
+   Fill card wraps long unbroken words (product names, vendors). Table cells keep break-word (above). */
+:is(.doc-cust-page, .fill-card) :is(h2, h3, h4, label, p, li, dd, dt, .fill-choice, .doc-section-title,
+  .doc-list-notes) { overflow-wrap: anywhere; min-width: 0; }
+.doc-cust-page .doc-list-notes { font-size: 1rem; }
+:is(.doc-cust-page, .fill-card) :is(.fill-choose, .fill-choice) select { margin-right: 0; } /* width 100% + 8 px margin overflowed */

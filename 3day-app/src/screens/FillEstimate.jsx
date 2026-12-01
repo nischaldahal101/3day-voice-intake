@@ -43,8 +43,19 @@ function ProductName({ p }) {
   )
 }
 
+// O3 UI: stacked old / new (old muted + struck through) instead of an inline "→".
+function OldNew({ old, next }) {
+  return (
+    <span className="fill-oldnew">
+      <span className="fill-old">{old}</span>
+      <span className="fill-new">{next}</span>
+    </span>
+  )
+}
+
+// warning = amber (check first, never blocks); blocked = red (Apply is refused).
 export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose, onApply, onUndo, onRefresh,
-  needsCustomer = false, intro = null, warning = null, applyNote = null }) {
+  needsCustomer = false, intro = null, warning = null, blocked = null, applyNote = null }) {
   const f = isObj(d.fill) ? d.fill : {}
   const plan = isObj(f.plan) ? f.plan : null
   const matched = plan && Array.isArray(plan.matched) ? plan.matched.filter(isObj) : []
@@ -64,30 +75,35 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
   const picked = Object.values(choices || {}).filter((v) => v && v !== 'skip').length
   const working = f.busy || busy
   return (
-    <div className="admin-card">
-      <h3 className="admin-card-title">
-        Fill estimate
-        <span className={`pill fp-list fp-list-${cssToken(f.state) || 'not_filled'}`}>
-          {fillStateLabel(f.state)}
-        </span>
-      </h3>
+    <div className="admin-card fill-card">
+      <div className="card-head">
+        <h3 className="admin-card-title">
+          Fill estimate
+          <span className={`pill fp-list fp-list-${cssToken(f.state) || 'not_filled'}`}>
+            {fillStateLabel(f.state)}
+          </span>
+        </h3>
+        <div className="card-actions">
+          {f.can_check && (
+            <button className="btn btn-tertiary" disabled={working} onClick={onCheck}>Check again</button>
+          )}
+          <button className="btn btn-tertiary" onClick={onRefresh}>Refresh</button>
+        </div>
+      </div>
       {needsCustomer ? (
         <p className="admin-note">Link a customer first. Then the app finds the customer&rsquo;s estimate.</p>
       ) : (
         <p className="admin-note">{intro}</p>
       )}
       {f.estimate && (
-        <dl className="admin-fields">
-          <Field label="Estimate" value={estimateLabel(f.estimate)} />
-          <Field label="Estimate id" value={f.estimate.id ? String(f.estimate.id) : DASH} />
-        </dl>
+        <p className="fill-estimate"><span className="fill-estimate-label">Estimate</span> {estimateLabel(f.estimate)}</p>
       )}
       {f.updated_at && <p className="admin-note">Last check: {fmtDateTime(f.updated_at)}{f.mode ? ` (${str(f.mode)})` : ''}</p>}
       {working && <p className="admin-note">Working on it…</p>}
       {text && (
         <div className={attention ? 'admin-alert' : 'admin-note'} role={attention ? 'alert' : undefined}>{text}</div>
       )}
-      {str(f.notice) && <p className="admin-note">{str(f.notice)}</p>}
+      {str(f.notice) && <div className="admin-warn">{str(f.notice)}</div>}
 
       {f.can_choose && candidates.length > 0 && (
         <div className="fill-choose">
@@ -146,10 +162,16 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
                   </td>
                   <td data-label="Product"><ProductName p={m.product} /></td>
                   <td data-label="Line text">
-                    {m.description_changes ? <><Desc text={m.old_description} /> <span className="fill-arrow">→</span> <Desc text={m.new_description} /></>
-                      : <><Desc text={m.old_description} /> (no change)</>}
+                    {m.description_changes
+                      ? <OldNew old={<Desc text={m.old_description} />} next={<Desc text={m.new_description} />} />
+                      : <><Desc text={m.old_description} /> <span className="admin-note">(no change)</span></>}
                   </td>
-                  <td data-label="My price" className="num">{costChangeText(m.old_unit_cost, m.new_unit_cost, m.cost_changes)}</td>
+                  <td data-label="My price" className="num">
+                    {m.cost_changes
+                      ? <OldNew old={costChangeText(m.old_unit_cost, m.old_unit_cost, false)}
+                          next={costChangeText(m.new_unit_cost, m.new_unit_cost, false)} />
+                      : costChangeText(m.old_unit_cost, m.new_unit_cost, false)}
+                  </td>
                   <td data-label="Notes">
                     {flagTexts(m.flags).map((t, i) => <span key={i} className="cart-type-flag fill-flag">{t}</span>)}
                     {!m.changes && !flagTexts(m.flags).length ? 'No change' : null}
@@ -241,24 +263,25 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
         </div>
       )}
 
-      {warning && (
-        <div className="admin-alert" role="alert"><strong>Check first:</strong> {warning}</div>
+      {blocked && (
+        <div className="admin-alert" role="alert">{blocked}</div>
       )}
-      <div className="doc-cust-actions">
-        {f.can_apply && (
-          <button className="btn btn-primary" disabled={working || (changes.length === 0 && picked === 0)}
-            onClick={() => onApply(changes.length + picked)}>
-            {working ? 'Working…' : 'Apply to estimate'}
-          </button>
-        )}
-        {f.can_undo && (
-          <button className="btn btn-secondary" disabled={working} onClick={onUndo}>Undo</button>
-        )}
-        {f.can_check && (
-          <button className="btn btn-tertiary" disabled={working} onClick={onCheck}>Check again</button>
-        )}
-        <button className="btn btn-tertiary" onClick={onRefresh}>Refresh</button>
-      </div>
+      {warning && (
+        <div className="admin-warn"><strong>Check first:</strong> {warning}</div>
+      )}
+      {(f.can_apply || f.can_undo) && (
+        <div className="doc-cust-actions">
+          {f.can_apply && (
+            <button className="btn btn-primary" disabled={working || (changes.length === 0 && picked === 0)}
+              onClick={() => onApply(changes.length + picked)}>
+              {working ? 'Working…' : 'Apply to estimate'}
+            </button>
+          )}
+          {f.can_undo && (
+            <button className="btn btn-secondary" disabled={working} onClick={onUndo}>Undo</button>
+          )}
+        </div>
+      )}
       {applyNote && (f.can_apply || f.can_undo) && <p className="admin-note">{applyNote}</p>}
       {note && <p className="admin-note">{note}</p>}
     </div>
@@ -274,6 +297,7 @@ export function FillDetails({ fill }) {
     <>
       <h3 className="admin-card-title">Estimate fill</h3>
       <dl className="admin-fields">
+        <Field label="Estimate id" value={isObj(f.estimate) && f.estimate.id ? String(f.estimate.id) : DASH} />
         <Field label="State" value={str(f.raw_state) || DASH} />
         <Field label="Mode" value={str(f.mode) || DASH} />
         <Field label="Saved copy id" value={isObj(f.applied) && f.applied.snapshot_id ? String(f.applied.snapshot_id) : DASH} />
