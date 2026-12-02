@@ -72,15 +72,19 @@ function CustomerCard({ d, busy, note, onPick, onRetry }) {
           cart is linked.</p>
       )}
       {text && <p className={d.match_state === 'error' ? 'admin-note is-error' : 'admin-note'}>{text}</p>}
-      {d.can_link && (
-        <button className="btn btn-secondary" disabled={busy} onClick={onPick}>
-          {linked ? 'Change customer' : 'Link customer'}
-        </button>
-      )}
-      {d.can_match && (
-        <button className="btn btn-tertiary" disabled={busy || pending} onClick={onRetry}>
-          {pending ? 'Matching…' : 'Try matching again'}
-        </button>
+      {(d.can_link || d.can_match) && (
+        <div className="doc-cust-actions">
+          {d.can_link && (
+            <button className="btn btn-secondary" disabled={busy} onClick={onPick}>
+              {linked ? 'Change customer' : 'Link customer'}
+            </button>
+          )}
+          {d.can_match && (
+            <button className="btn btn-tertiary" disabled={busy || pending} onClick={onRetry}>
+              {pending ? 'Matching…' : 'Try matching again'}
+            </button>
+          )}
+        </div>
       )}
       {d.relink_note && <p className="admin-note">{str(d.relink_note)}</p>}
       {note && <p className="admin-note is-error">{note}</p>}
@@ -168,6 +172,39 @@ function Rooms({ items, typesInfo }) {
       </div>
     </div>
   ))
+}
+
+// The cart page below the top bar (exported so it can be rendered with fixture data).
+export function CartDetailBody({ d, fill, busy, deleting, linkNote, onPick, onRetryMatch, deleteBlocked, deleteNote,
+  onDelete, onBack }) {
+  // One column like the vendor customer page (O3 UI): Cart + customer side by side on desktop
+  // (stacked on a phone), then the Fill estimate card full width, warnings, items, troubleshooting.
+  return (
+    <div className="doc-cust-page cart-page">
+      <div className="cart-top">
+        <Header d={d} />
+        <CustomerCard d={d} busy={busy || deleting} note={linkNote} onPick={onPick} onRetry={onRetryMatch} />
+      </div>
+      <FillCard d={d} busy={fill.busy} note={fill.note} choices={fill.choices} setChoice={fill.setChoice}
+        onCheck={fill.onCheck} onChoose={fill.onChoose} onApply={fill.onApply} onUndo={fill.onUndo}
+        onRefresh={fill.onRefresh} needsCustomer={d.status === 'needs_customer'} intro={CART_INTRO} />
+      <Warnings warnings={d.warnings} />
+      <Rooms items={isObj(d.cart) ? d.cart.items : []}
+             typesInfo={isObj(d.cart) && isObj(d.cart.item_types) ? d.cart.item_types : null} />
+      <Troubleshooting fill={d.fill} fp={d.fieldpulse} />
+      <div className="admin-card admin-delete">
+        <h3 className="admin-card-title">Delete</h3>
+        <p className="admin-note">Removes this cart (and the email it came from) from this app.</p>
+        {/* F-132: the server refuses (409) while a fill runs or a write is unconfirmed */}
+        <button className="btn btn-danger" disabled={deleting || deleteBlocked !== ''} onClick={onDelete}>
+          {deleting ? 'Deleting…' : 'Delete cart'}
+        </button>
+        {deleteBlocked && !deleteNote && <p className="admin-note">{deleteBlocked}</p>}
+        {deleteNote && <p className="admin-note is-error">{deleteNote}</p>}
+      </div>
+      <button className="btn btn-tertiary cart-back" onClick={onBack}>Back to list</button>
+    </div>
+  )
 }
 
 // One Ferguson cart: project, expiry, subtotal, FieldPulse customer (E3: link / change /
@@ -284,7 +321,7 @@ export default function CartDetail({ cartId, onBack, onDeleted }) {
 
   return (
     <section className="screen screen-admin screen-documents screen-carts">
-      <header className="topbar">
+      <header className="topbar doc-cust-top">
         <button className="topbar-back" onClick={onBack} aria-label="Back">←</button>
         <div className="topbar-text">
           <span className="topbar-eyebrow">Ferguson cart</span>
@@ -305,35 +342,9 @@ export default function CartDetail({ cartId, onBack, onDeleted }) {
         )}
         {!error && !d && <div className="state loading">Loading…</div>}
         {!error && d && (
-          <div className="admin-detail">
-            <div className="admin-col">
-              <Header d={d} />
-              <CustomerCard d={d} busy={busy || deleting} note={linkNote}
-                onPick={() => { setLinkNote(null); setPicking(true) }} onRetry={onRetryMatch} />
-            </div>
-            <div className="admin-col">
-              <FillCard d={d} busy={fill.busy} note={fill.note} choices={fill.choices} setChoice={fill.setChoice}
-                onCheck={fill.onCheck} onChoose={fill.onChoose} onApply={fill.onApply} onUndo={fill.onUndo}
-                onRefresh={fill.onRefresh} needsCustomer={d.status === 'needs_customer'} intro={CART_INTRO} />
-              <Warnings warnings={d.warnings} />
-            </div>
-            <div className="admin-col admin-col-full">
-              <Rooms items={isObj(d.cart) ? d.cart.items : []}
-                     typesInfo={isObj(d.cart) && isObj(d.cart.item_types) ? d.cart.item_types : null} />
-              <Troubleshooting fill={d.fill} fp={d.fieldpulse} />
-              <div className="admin-card admin-delete">
-                <h3 className="admin-card-title">Delete</h3>
-                <p className="admin-note">Removes this cart (and the email it came from) from this app.</p>
-                {/* F-132: the server refuses (409) while a fill runs or a write is unconfirmed */}
-                <button className="btn btn-danger" disabled={deleting || deleteBlocked !== ''} onClick={onDelete}>
-                  {deleting ? 'Deleting…' : 'Delete cart'}
-                </button>
-                {deleteBlocked && !deleteNote && <p className="admin-note">{deleteBlocked}</p>}
-                {deleteNote && <p className="admin-note is-error">{deleteNote}</p>}
-              </div>
-              <button className="btn btn-tertiary" onClick={onBack}>Back to list</button>
-            </div>
-          </div>
+          <CartDetailBody d={d} fill={fill} busy={busy} deleting={deleting} linkNote={linkNote}
+            onPick={() => { setLinkNote(null); setPicking(true) }} onRetryMatch={onRetryMatch}
+            deleteBlocked={deleteBlocked} deleteNote={deleteNote} onDelete={onDelete} onBack={onBack} />
         )}
       </div>
     </section>

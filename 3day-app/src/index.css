@@ -1649,3 +1649,28 @@ code { font-size: 12px; overflow-wrap: anywhere; }
   .doc-list-notes) { overflow-wrap: anywhere; min-width: 0; }
 .doc-cust-page .doc-list-notes { font-size: 1rem; }
 :is(.doc-cust-page, .fill-card) :is(.fill-choose, .fill-choice) select { margin-right: 0; } /* width 100% + 8 px margin overflowed */
+
+/* ---- Cart page in one column (2026-12-01, like the vendor customer page). It reuses .doc-cust-page,
+   so the App Store rules above (44 px targets, AA colours, >= 12 px, 1rem body) apply here too. */
+.cart-top { display: grid; gap: 14px; align-items: start; }
+@media (min-width: 760px) { .cart-top { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+.cart-page .cart-back { align-self: center; width: auto; }
+/* Fill estimate table (shared: carts + vendor customer page): fixed column shares so a long line name
+   can't widen the select and squeeze Product / Line text; the select fills its column, capped. */
+@media (min-width: 760px) {
+  .fill-card .doc-lines { table-layout: fixed; }
+  .fill-card .doc-lines th:nth-child(1) { width: 24%; }
+  .fill-card .doc-lines th:nth-child(2) { width: 22%; }
+  .fill-card .doc-lines th:nth-child(3) { width: 30%; }
+  .fill-card .doc-lines th:nth-child(4) { width: 11%; }
+  .fill-card .doc-lines th:nth-child(5) { width: 13%; }
+  .fill-card .doc-lines .num { white-space: normal; }
+}
+.fill-card .doc-lines select, .fill-card .fill-choice select { width: 100%; max-width: 22rem; }
+.doc-cust-top .topbar-title { white-space: normal; overflow-wrap: anywhere; }
+.cart-page .doc-lines a { display: inline-flex; align-items: center; min-height: 2.75rem; min-width: 2.75rem; }
+/* F-166: long status pills (e.g. "Linked: <long customer name>") wrap inside their card / row instead of
+   running past it; the full name stays. Cart page, shared Fill card and the cart list. */
+:is(.doc-cust-page, .fill-card, .cart-table) .pill { white-space: normal; overflow-wrap: anywhere;
+  max-width: 100%; min-width: 0; height: auto; min-height: 1.5rem; }
+.cart-table .pill { font-size: 0.75rem; }

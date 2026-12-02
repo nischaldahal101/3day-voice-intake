@@ -500,11 +500,25 @@ class TestRound2(Base):
     def test_f140_hand_edit_to_an_app_block_kept(self):
         self.dfill("plan")
         self.dfill("apply", {})
-        self.set_shower_text(self.shower().replace("Drain- Center", "Drain- Left (Mike moved it)"))
+        self.set_shower_text(self.shower().replace("Drain- center", "Drain- Left (Mike moved it)"))
         self.dfill("plan")
         m = next(m for m in self.drec()["plan"]["matched"] if m["product"]["ref"] == "kit0")
         self.assertIn("kept_text", m["flags"])
         self.assertIn("Drain- Left (Mike moved it)", m["new_description"])
+
+    def test_old_center_block_reapplied_appends(self):
+        # 2026-12-01 drain tokens: a line filled before ("Drain- Center") is no longer our exact block, so a
+        # re-apply keeps it and appends the new block (the accepted F-140 trade-off); nothing breaks.
+        self.dfill("plan")
+        self.dfill("apply", {})
+        old = self.shower().replace("Drain- center", "Drain- Center")
+        self.set_shower_text(old)
+        self.dfill("plan")
+        m = next(m for m in self.drec()["plan"]["matched"] if m["product"]["ref"] == "kit0")
+        self.assertIn("kept_text", m["flags"])
+        self.assertEqual(self.dfill("apply", {})["status"], "applied")
+        self.assertTrue(self.shower().startswith(old + "\n\n"))
+        self.assertIn("Drain- center", self.shower())
 
     def test_f141_long_accessory_list_end_to_end(self):
         items = [item(f"Accessory {i:02d} Liberty Custom Shower Wall Trim Molding Extension", 10.0,

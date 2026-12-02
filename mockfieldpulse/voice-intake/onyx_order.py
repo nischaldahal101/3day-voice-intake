@@ -32,7 +32,7 @@ Entry points:
                                           one per kit (Shower Base, Mike's labels as `block`)
                                           + ONE for all add-ons (Corner Seat / Accessories)
     kit_labels(kit) -> {"Base Size": .., "Base Height": Low|Mid|High|as printed, "Base Color": ..,
-                        "Drain": .., "Wall Style": .., "Wall Height": .., "Wall Color": ..}
+                        "Drain": LH|RH|center|None, "Wall Style": .., "Wall Height": .., "Wall Color": ..}
                         (null = not on the PDF); labels_text(labels) -> his "Label- value" lines
 
 Flag, don't fabricate:
@@ -429,12 +429,17 @@ def _height(curb):
     return found.pop() if len(found) == 1 else t
 
 
+# Mike's template tokens for the drain ("Drain- LH, RH, center"), used only in the fill text; the
+# stored base.drain and the document page keep Center | Left | Right (Nischal, 2026-12-01).
+DRAIN_TOKENS = {"Left": "LH", "Right": "RH", "Center": "center"}
+
+
 def kit_labels(kit):
     """Mike's shower-line form values for one stored kit (LABEL_KEYS order); each None when
-    not on the PDF."""
+    not on the PDF. Drain is his token (LH / RH / center); rear / unclear / several -> None."""
     b, w = _dict(_dict(kit).get("base")), _dict(_dict(kit).get("walls"))
     return {"Base Size": _size(b.get("size")), "Base Height": _height(b.get("curb")),
-            "Base Color": _text(b.get("color")), "Drain": _drain(b.get("drain")),
+            "Base Color": _text(b.get("color")), "Drain": DRAIN_TOKENS.get(_drain(b.get("drain"))),
             "Wall Style": _text(w.get("style")), "Wall Height": _text(w.get("height")),
             "Wall Color": _text(w.get("color"))}
 

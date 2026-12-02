@@ -226,7 +226,7 @@ class TestProducts(unittest.TestCase):
         self.assertEqual((k["ref"], k["item_type"], k["quantity"], k["unit_price"], k["source"]),
                          ("kit0", "Shower Base", 1, Decimal("1234.56"), "onyx"))
         self.assertEqual(k["block"], 'Base Size- 36" x 36"\nBase Height- Mid\nBase Color- Glacier\n'
-                                     'Drain- Center\nWall Style- Shiplap\nWall Height- 75 1/4"\n'
+                                     'Drain- center\nWall Style- Shiplap\nWall Height- 75 1/4"\n'
                                      'Wall Color- Mist')
         self.assertIsNone(k["price_note"])
         self.assertEqual(list(k["labels"]), list(oo.LABEL_KEYS))
@@ -237,6 +237,16 @@ class TestProducts(unittest.TestCase):
         for curb, want in (("Low Profile", "Low"), ("Mid Height", "Mid"), ("High", "High"),
                            ("Low/Mid", "Low/Mid"), ("Custom 4 in", "Custom 4 in")):
             self.assertEqual(oo.kit_labels({"base": {"curb": curb}})["Base Height"], want)
+
+    def test_drain_uses_mikes_tokens(self):
+        # 2026-12-01: his template says "Drain- LH, RH, center"; the stored value stays Center/Left/Right.
+        for stored, want in (("Left", "LH"), ("Right", "RH"), ("Center", "center"), ("Left Drain", "LH"),
+                             ("centre", "center"), ("Drain from Rear/Left", None), ("Left/Right", None),
+                             (None, None), ("", None)):
+            with self.subTest(stored=stored):
+                labels = oo.kit_labels({"base": {"drain": stored}})
+                self.assertEqual(labels["Drain"], want)
+                self.assertIn(f"Drain- {want}" if want else "\nDrain-\n", oo.labels_text(labels))
 
     def test_accessories_one_product_sum(self):
         _k, acc = self.products()
