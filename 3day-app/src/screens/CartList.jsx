@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 import { fetchCartAddress, fetchCarts } from '../lib/api.js'
 import { fmtDateTime, str } from '../lib/admin.js'
 import { cartBadge, cartMoney, count, fillStateLabel } from '../lib/carts.js'
+import { RefreshCw, RotateCw } from 'lucide-react'
+import { BackButton, Btn } from './ui.jsx'
 
 const REFRESH_MS = 10000
 const PAGE = 50
@@ -49,7 +51,7 @@ function AddressCard() {
       ) : error ? (
         <p className="admin-note is-error">
           {error}{' '}
-          <button className="btn btn-tertiary btn-row-delete" onClick={() => setTries((n) => n + 1)}>Retry</button>
+          <Btn icon={RotateCw} className="btn btn-tertiary btn-row-delete" onClick={() => setTries((n) => n + 1)}>Retry</Btn>
         </p>
       ) : (
         <p className="admin-note">Loading…</p>
@@ -93,7 +95,7 @@ export default function CartList({ onBack, onOpen }) {
   return (
     <section className="screen screen-admin screen-documents screen-carts">
       <header className="topbar">
-        <button className="topbar-back" onClick={onBack} aria-label="Back">←</button>
+        <BackButton onClick={onBack} />
         <div className="topbar-text">
           <span className="topbar-eyebrow">Ferguson Home</span>
           <h2 className="topbar-title">Carts</h2>
@@ -104,16 +106,16 @@ export default function CartList({ onBack, onOpen }) {
         <AddressCard />
 
         <div className="admin-tools cart-tools">
-          <button className="btn btn-tertiary admin-refresh" onClick={() => setReload((n) => n + 1)}>
+          <Btn icon={RefreshCw} className="btn btn-tertiary admin-refresh" onClick={() => setReload((n) => n + 1)}>
             Refresh
-          </button>
+          </Btn>
         </div>
 
         {error && !items && (
           <div className="state error">
             <p><strong>Couldn&rsquo;t load carts.</strong></p>
             <p className="state-detail">{error}</p>
-            <button className="btn btn-secondary" onClick={() => setReload((n) => n + 1)}>Retry</button>
+            <Btn icon={RotateCw} className="btn btn-secondary" onClick={() => setReload((n) => n + 1)}>Retry</Btn>
           </div>
         )}
         {error && items && <p className="admin-note is-error">Refresh failed: {error}</p>}

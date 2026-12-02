@@ -25,37 +25,39 @@ if (!CLERK_PUBLISHABLE_KEY) {
   )
 }
 
-// Style Clerk's built-in UI to sit inside the terracotta theme. The values
+// Style Clerk's built-in UI to sit inside the indigo theme (C1). The values
 // mirror the CSS custom properties in index.css so the sign-in card, user
 // button, and any future Clerk components read as part of the same app.
 const CLERK_APPEARANCE = {
   variables: {
-    colorPrimary: '#C5734A',        // --terracotta
-    colorText: '#1F1A17',           // --text
-    colorTextSecondary: '#5B5450',  // --text-secondary
+    colorPrimary: '#4F46E5',        // --primary
+    colorText: '#0F172A',           // --text
+    colorTextSecondary: '#475569',  // --text-muted
     colorBackground: '#FFFFFF',     // --surface
     colorInputBackground: '#FFFFFF',
-    colorInputText: '#1F1A17',
-    colorDanger: '#B83A3A',         // --danger
+    colorInputText: '#0F172A',
+    colorDanger: '#B91C1C',         // --bad-text
     borderRadius: '12px',           // --radius-md
     fontFamily:
-      "system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif",
+      "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro', 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif",
   },
   elements: {
     // Kill Clerk's default drop shadow — the sign-in wrapper in App.jsx
     // supplies the framing so the card looks native inside the app shell.
     card: {
-      boxShadow: '0 12px 32px rgba(31, 26, 23, 0.14)',
+      boxShadow: '0 12px 32px rgba(15, 23, 42, 0.12)',
       borderRadius: '16px',
     },
     formButtonPrimary: {
-      backgroundColor: '#C5734A',
+      // --grad-primary (white text >= 5.09:1 on both stops); hover/focus/active = --grad-primary-strong.
+      backgroundColor: '#4F46E5',
+      backgroundImage: 'linear-gradient(135deg, #4F46E5 0%, #5B5BEA 100%)',
       textTransform: 'none',
       fontWeight: 600,
       letterSpacing: '0',
-      '&:hover': { backgroundColor: '#9B5A36' },
-      '&:focus': { backgroundColor: '#9B5A36' },
-      '&:active': { backgroundColor: '#9B5A36' },
+      '&:hover': { backgroundImage: 'linear-gradient(135deg, #4338CA 0%, #4F46E5 100%)' },
+      '&:focus': { backgroundImage: 'linear-gradient(135deg, #4338CA 0%, #4F46E5 100%)' },
+      '&:active': { backgroundImage: 'linear-gradient(135deg, #4338CA 0%, #4F46E5 100%)' },
     },
   },
 }

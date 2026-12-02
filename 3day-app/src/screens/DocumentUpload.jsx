@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import { MAX_PDF_BYTES, pdfFileProblem, uploadVendorDocument } from '../lib/api.js'
 import CustomerProfileCard from './CustomerProfileCard.jsx'
+import { Upload } from 'lucide-react'
+import { BackButton, Btn } from './ui.jsx'
 
 function sizeLabel(bytes) {
   if (!(bytes > 0)) return ''
@@ -42,7 +44,7 @@ export default function DocumentUpload({ customer, step = 'Step 2 of 2', onBack,
   return (
     <section className="screen screen-capture screen-doc-upload">
       <header className="topbar">
-        <button className="topbar-back" onClick={onBack} aria-label="Back" disabled={busy}>←</button>
+        <BackButton onClick={onBack} disabled={busy} />
         <div className="topbar-text">
           <span className="topbar-eyebrow">{step || 'Vendor document'}</span>
           <h2 className="topbar-title">Upload vendor document</h2>
@@ -82,13 +84,13 @@ export default function DocumentUpload({ customer, step = 'Step 2 of 2', onBack,
       </div>
 
       <div className="footer-actions">
-        <button
+        <Btn icon={Upload}
           className="btn btn-primary btn-lg"
           onClick={upload}
           disabled={!file || !!problem || busy}
         >
           {busy ? 'Uploading…' : 'Upload and read'}
-        </button>
+        </Btn>
         <p className="footer-hint">
           The document is read in the background, then added to this customer&rsquo;s
           combined vendor material list (sent to FieldPulse only when the write mode allows).

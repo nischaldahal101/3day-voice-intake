@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { fetchCustomers } from '../lib/api.js'
 import { formatCustomerDate } from '../lib/format.js'
+import { RotateCw } from 'lucide-react'
+import { BackButton, Btn } from './ui.jsx'
 
 // "Added Nov 3, 2026" from the server's created_at; null if missing/bad.
 function addedLabel(createdAt) {
@@ -54,9 +56,7 @@ export default function CustomerPicker({ onBack, onSelect, eyebrow = 'Step 1 of 
   return (
     <section className="screen screen-pick">
       <header className="topbar">
-        <button className="topbar-back" onClick={onBack} aria-label="Back">
-          ←
-        </button>
+        <BackButton onClick={onBack} />
         <div className="topbar-text">
           <span className="topbar-eyebrow">{eyebrow}</span>
           <h2 className="topbar-title">Choose a customer</h2>
@@ -83,9 +83,9 @@ export default function CustomerPicker({ onBack, onSelect, eyebrow = 'Step 1 of 
               <strong>Couldn&rsquo;t load customers.</strong>
             </p>
             <p className="state-detail">{error}</p>
-            <button className="btn btn-secondary" onClick={load}>
+            <Btn icon={RotateCw} className="btn btn-secondary" onClick={load}>
               Retry
-            </button>
+            </Btn>
           </div>
         )}
         {customers && filtered.length === 0 && !error && (

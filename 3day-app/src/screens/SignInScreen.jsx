@@ -1,7 +1,7 @@
 import { SignIn } from '@clerk/clerk-react'
 
 // The signed-out landing. Renders Clerk's email + password sign-in card,
-// centered on the same terracotta background the rest of the app uses so
+// centered on the same indigo-tinted background the rest of the app uses so
 // the login step reads as part of the app, not a bolted-on redirect.
 export default function SignInScreen() {
   return (

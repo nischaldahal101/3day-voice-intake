@@ -1,3 +1,6 @@
+import { RotateCw } from 'lucide-react'
+import { Btn } from './ui.jsx'
+
 export default function ErrorScreen({ error, onRetry, onHome }) {
   return (
     <section className="screen screen-error">
@@ -20,9 +23,9 @@ export default function ErrorScreen({ error, onRetry, onHome }) {
         <button className="btn btn-secondary" onClick={onHome}>
           Home
         </button>
-        <button className="btn btn-primary btn-lg" onClick={onRetry}>
+        <Btn icon={RotateCw} className="btn btn-primary btn-lg" onClick={onRetry}>
           Try again
-        </button>
+        </Btn>
       </div>
     </section>
   )

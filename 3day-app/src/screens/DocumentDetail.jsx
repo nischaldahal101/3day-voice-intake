@@ -9,6 +9,8 @@ import {
   onyxOrderView, qty, textOr,
 } from '../lib/documents.js'
 import { FillCard, FillDetails, useEstimateFill } from './FillEstimate.jsx'
+import { ChevronRight, RotateCw, Trash2 } from 'lucide-react'
+import { BackButton, Btn, Icon } from './ui.jsx'
 
 const REFRESH_MS = 5000
 // An earlier (O2) fill made from this document; new fills are made on the customer page (O3).
@@ -228,7 +230,9 @@ export function DocumentDetailBody({ d, onDelete, deleting, deleteNote, isAdmin 
             <h3 className="admin-card-title">Fill estimate</h3>
             <p className="admin-note">
               {str(d.fill_note) || 'Fill the estimate from the customer page.'}{' '}
-              <a href={`#documents/c/${encodeURIComponent(String(d.fill_customer_page))}`}>Open the customer page</a>
+              <a className="link-nav" href={`#documents/c/${encodeURIComponent(String(d.fill_customer_page))}`}>
+                Open the customer page<Icon icon={ChevronRight} />
+              </a>
             </p>
           </div>
         )}
@@ -260,10 +264,10 @@ export function DocumentDetailBody({ d, onDelete, deleting, deleteNote, isAdmin 
           <p className="admin-note">
             Removes this document (the PDF and what was read from it) from this app.
           </p>
-          <button className="btn btn-danger" disabled={!canDelete || deleting || notAdmin}
+          <Btn icon={Trash2} className="btn btn-danger" disabled={!canDelete || deleting || notAdmin}
             onClick={onDelete}>
             {deleting ? 'Deleting…' : 'Delete document'}
-          </button>
+          </Btn>
           {notAdmin && <p className="admin-note">{ADMIN_ONLY_NOTE}</p>}
           {!notAdmin && !canDelete && (
             <p className="admin-note">{fillBlocked || 'It is still being read. Wait until it is done or failed.'}</p>
@@ -347,7 +351,7 @@ export default function DocumentDetail({ docId, onBack, onDeleted, isAdmin = nul
   return (
     <section className="screen screen-admin screen-documents">
       <header className="topbar">
-        <button className="topbar-back" onClick={onBack} aria-label="Back">←</button>
+        <BackButton onClick={onBack} />
         <div className="topbar-text">
           <span className="topbar-eyebrow">Vendor document</span>
           <h2 className="topbar-title">
@@ -360,10 +364,10 @@ export default function DocumentDetail({ docId, onBack, onDeleted, isAdmin = nul
           <div className="state error">
             <p><strong>Couldn&rsquo;t load this document.</strong></p>
             <p className="state-detail">{error}</p>
-            <button className="btn btn-secondary" onClick={() => {
+            <Btn icon={RotateCw} className="btn btn-secondary" onClick={() => {
               setError(null)
               load().catch((e) => setError((e && e.message) || String(e)))
-            }}>Retry</button>
+            }}>Retry</Btn>
           </div>
         )}
         {!error && !d && <div className="state loading">Loading…</div>}

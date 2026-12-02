@@ -8,6 +8,8 @@ import {
   DASH, applyPrompt, autoFillWait, costChangeText, estimateLabel, fillStateLabel, fillWait, fillWaitStep,
   fixByHandText, flagTexts, lineLabel, lineOptions, productLabel, typeGuessText, undoPrompt, waitKey,
 } from '../lib/carts.js'
+import { CheckCircle2, RefreshCw, RotateCw, Undo2 } from 'lucide-react'
+import { Btn } from './ui.jsx'
 
 const POLL_MS = 3000
 
@@ -85,9 +87,9 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
         </h3>
         <div className="card-actions">
           {f.can_check && (
-            <button className="btn btn-tertiary" disabled={working} onClick={onCheck}>Check again</button>
+            <Btn icon={RotateCw} className="btn btn-tertiary" disabled={working} onClick={onCheck}>Check again</Btn>
           )}
-          <button className="btn btn-tertiary" onClick={onRefresh}>Refresh</button>
+          <Btn icon={RefreshCw} className="btn btn-tertiary" onClick={onRefresh}>Refresh</Btn>
         </div>
       </div>
       {needsCustomer ? (
@@ -272,13 +274,13 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
       {(f.can_apply || f.can_undo) && (
         <div className="doc-cust-actions">
           {f.can_apply && (
-            <button className="btn btn-primary" disabled={working || (changes.length === 0 && picked === 0)}
+            <Btn icon={CheckCircle2} className="btn btn-primary" disabled={working || (changes.length === 0 && picked === 0)}
               onClick={() => onApply(changes.length + picked)}>
               {working ? 'Working…' : 'Apply to estimate'}
-            </button>
+            </Btn>
           )}
           {f.can_undo && (
-            <button className="btn btn-secondary" disabled={working} onClick={onUndo}>Undo</button>
+            <Btn icon={Undo2} className="btn btn-secondary" disabled={working} onClick={onUndo}>Undo</Btn>
           )}
         </div>
       )}

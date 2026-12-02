@@ -8,6 +8,8 @@ import {
   copyText, display, fieldPulsePlain, fmtDateTime, fmtEpoch, groupExtraction, isObj,
   keyResults, pretty, str,
 } from '../lib/admin.js'
+import { RotateCw, Send, Trash2 } from 'lucide-react'
+import { BackButton, Btn } from './ui.jsx'
 
 const POLL_MS = 3000
 const POLL_TRIES = 40 // ~2 minutes
@@ -246,13 +248,13 @@ function SendControls({ d, onSend, sending, sendNote, isAdmin }) {
   const notAdmin = isAdmin === false
   return (
     <div className="admin-send">
-      <button
+      <Btn icon={Send}
         className="btn btn-primary"
         disabled={!d.can_send || sending || notAdmin}
         onClick={onSend}
       >
         {sending ? 'Sending…' : retry ? 'Retry FieldPulse send' : 'Send to FieldPulse'}
-      </button>
+      </Btn>
       {notAdmin && <p className="admin-note">{ADMIN_ONLY_NOTE}</p>}
       {!notAdmin && !d.can_send && (
         <p className="admin-note">Only a finished consultation with extracted details can be sent.</p>
@@ -460,13 +462,13 @@ function DeleteSection({ d, onDelete, deleting, deleteNote, sending, isAdmin }) 
         Removes this consultation from this app only (transcript, extracted details, FieldPulse
         step records, audio). FieldPulse is not changed: anything already sent there stays.
       </p>
-      <button
+      <Btn icon={Trash2}
         className="btn btn-danger"
         disabled={busy || deleting || sending || notAdmin}
         onClick={onDelete}
       >
         {deleting ? 'Deleting…' : 'Delete consultation'}
-      </button>
+      </Btn>
       {notAdmin && <p className="admin-note">{ADMIN_ONLY_NOTE}</p>}
       {!notAdmin && busy && (
         <p className="admin-note">It is still being processed. Wait until it is done or failed.</p>
@@ -651,7 +653,7 @@ export default function AdminDetail({ jobId, onBack, onDeleted, isAdmin = null }
   return (
     <section className="screen screen-admin">
       <header className="topbar">
-        <button className="topbar-back" onClick={onBack} aria-label="Back">←</button>
+        <BackButton onClick={onBack} />
         <div className="topbar-text">
           <span className="topbar-eyebrow">Consultation</span>
           <h2 className="topbar-title">{(d && str(d.customer_name)) || 'Consultation'}</h2>
@@ -662,10 +664,10 @@ export default function AdminDetail({ jobId, onBack, onDeleted, isAdmin = null }
           <div className="state error">
             <p><strong>Couldn&rsquo;t load this consultation.</strong></p>
             <p className="state-detail">{error}</p>
-            <button className="btn btn-secondary" onClick={() => {
+            <Btn icon={RotateCw} className="btn btn-secondary" onClick={() => {
               setError(null)
               load().catch((e) => setError((e && e.message) || String(e)))
-            }}>Retry</button>
+            }}>Retry</Btn>
           </div>
         )}
         {!error && !d && <div className="state loading">Loading…</div>}

@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react'
 import { fetchDocumentCustomers } from '../lib/api.js'
 import { fmtDateTime, str } from '../lib/admin.js'
 import { count, customerRowNeedsRefresh, listStatusLabel } from '../lib/documents.js'
+import { RefreshCw, RotateCw, Upload } from 'lucide-react'
+import { BackButton, Btn } from './ui.jsx'
 
 const REFRESH_MS = 5000
 
@@ -49,7 +51,7 @@ export default function DocumentCustomers({ onBack, onOpenCustomer, onUpload }) 
   return (
     <section className="screen screen-admin screen-documents">
       <header className="topbar">
-        <button className="topbar-back" onClick={onBack} aria-label="Back">←</button>
+        <BackButton onClick={onBack} />
         <div className="topbar-text">
           <span className="topbar-eyebrow">Quotes, orders, receipts</span>
           <h2 className="topbar-title">Vendor documents</h2>
@@ -65,12 +67,12 @@ export default function DocumentCustomers({ onBack, onOpenCustomer, onUpload }) 
           onChange={(e) => setQ(e.target.value)}
           aria-label="Search customers by name"
         />
-        <button className="btn btn-primary doc-upload-btn" onClick={onUpload}>
+        <Btn icon={Upload} className="btn btn-primary doc-upload-btn" onClick={onUpload}>
           Upload document
-        </button>
-        <button className="btn btn-tertiary admin-refresh" onClick={() => setReload((n) => n + 1)}>
+        </Btn>
+        <Btn icon={RefreshCw} className="btn btn-tertiary admin-refresh" onClick={() => setReload((n) => n + 1)}>
           Refresh
-        </button>
+        </Btn>
       </div>
 
       <div className="admin-body">
@@ -78,7 +80,7 @@ export default function DocumentCustomers({ onBack, onOpenCustomer, onUpload }) 
           <div className="state error">
             <p><strong>Couldn&rsquo;t load vendor documents.</strong></p>
             <p className="state-detail">{error}</p>
-            <button className="btn btn-secondary" onClick={() => setReload((n) => n + 1)}>Retry</button>
+            <Btn icon={RotateCw} className="btn btn-secondary" onClick={() => setReload((n) => n + 1)}>Retry</Btn>
           </div>
         )}
         {error && items && <p className="admin-note is-error">Refresh failed: {error}</p>}

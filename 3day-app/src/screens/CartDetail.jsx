@@ -10,6 +10,8 @@ import {
 } from '../lib/carts.js'
 import CustomerPicker from './CustomerPicker.jsx'
 import { FillCard, FillDetails, useEstimateFill } from './FillEstimate.jsx'
+import { ArrowLeft, Link2, RotateCw, Trash2 } from 'lucide-react'
+import { BackButton, Btn } from './ui.jsx'
 
 const POLL_MS = 3000
 const MAX_POLLS = 40 // ~2 min while the automatic match runs
@@ -75,14 +77,14 @@ function CustomerCard({ d, busy, note, onPick, onRetry }) {
       {(d.can_link || d.can_match) && (
         <div className="doc-cust-actions">
           {d.can_link && (
-            <button className="btn btn-secondary" disabled={busy} onClick={onPick}>
+            <Btn icon={Link2} className="btn btn-secondary" disabled={busy} onClick={onPick}>
               {linked ? 'Change customer' : 'Link customer'}
-            </button>
+            </Btn>
           )}
           {d.can_match && (
-            <button className="btn btn-tertiary" disabled={busy || pending} onClick={onRetry}>
+            <Btn icon={RotateCw} className="btn btn-tertiary" disabled={busy || pending} onClick={onRetry}>
               {pending ? 'Matching…' : 'Try matching again'}
-            </button>
+            </Btn>
           )}
         </div>
       )}
@@ -196,13 +198,13 @@ export function CartDetailBody({ d, fill, busy, deleting, linkNote, onPick, onRe
         <h3 className="admin-card-title">Delete</h3>
         <p className="admin-note">Removes this cart (and the email it came from) from this app.</p>
         {/* F-132: the server refuses (409) while a fill runs or a write is unconfirmed */}
-        <button className="btn btn-danger" disabled={deleting || deleteBlocked !== ''} onClick={onDelete}>
+        <Btn icon={Trash2} className="btn btn-danger" disabled={deleting || deleteBlocked !== ''} onClick={onDelete}>
           {deleting ? 'Deleting…' : 'Delete cart'}
-        </button>
+        </Btn>
         {deleteBlocked && !deleteNote && <p className="admin-note">{deleteBlocked}</p>}
         {deleteNote && <p className="admin-note is-error">{deleteNote}</p>}
       </div>
-      <button className="btn btn-tertiary cart-back" onClick={onBack}>Back to list</button>
+      <Btn icon={ArrowLeft} className="btn btn-tertiary cart-back" onClick={onBack}>Back to list</Btn>
     </div>
   )
 }
@@ -322,7 +324,7 @@ export default function CartDetail({ cartId, onBack, onDeleted }) {
   return (
     <section className="screen screen-admin screen-documents screen-carts">
       <header className="topbar doc-cust-top">
-        <button className="topbar-back" onClick={onBack} aria-label="Back">←</button>
+        <BackButton onClick={onBack} />
         <div className="topbar-text">
           <span className="topbar-eyebrow">Ferguson cart</span>
           <h2 className="topbar-title">{(d && str(d.project_name)) || 'Ferguson cart'}</h2>
@@ -333,11 +335,11 @@ export default function CartDetail({ cartId, onBack, onDeleted }) {
           <div className="state error">
             <p><strong>Couldn&rsquo;t load this cart.</strong></p>
             <p className="state-detail">{error}</p>
-            <button className="btn btn-secondary" onClick={() => {
+            <Btn icon={RotateCw} className="btn btn-secondary" onClick={() => {
               setError(null)
               load().catch((e) => setError((e && e.message) || String(e)))
-            }}>Retry</button>
-            <button className="btn btn-tertiary" onClick={onBack}>Back to list</button>
+            }}>Retry</Btn>
+            <Btn icon={ArrowLeft} className="btn btn-tertiary" onClick={onBack}>Back to list</Btn>
           </div>
         )}
         {!error && !d && <div className="state loading">Loading…</div>}

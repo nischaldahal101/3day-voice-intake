@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import CustomerProfileCard from './CustomerProfileCard.jsx'
+import { CheckCircle2, Mic, Upload } from 'lucide-react'
+import { BackButton, Icon } from './ui.jsx'
 
 function pickMimeType() {
   if (typeof MediaRecorder === 'undefined') return ''
@@ -235,9 +237,7 @@ export default function Capture({ customer, onBack, onSubmit }) {
   return (
     <section className="screen screen-capture">
       <header className="topbar">
-        <button className="topbar-back" onClick={onBack} aria-label="Back">
-          ←
-        </button>
+        <BackButton onClick={onBack} />
         <div className="topbar-text">
           <span className="topbar-eyebrow">Consultation for</span>
           <h2 className="topbar-title">{customerName}</h2>
@@ -306,20 +306,7 @@ export default function Capture({ customer, onBack, onSubmit }) {
                   onClick={openFilePicker}
                 >
                   <span className="upload-icon" aria-hidden>
-                    <svg
-                      viewBox="0 0 24 24"
-                      width="22"
-                      height="22"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    >
-                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                      <polyline points="17 8 12 3 7 8" />
-                      <line x1="12" y1="3" x2="12" y2="15" />
-                    </svg>
+                    <Icon icon={Upload} />
                   </span>
                   <p className="upload-title">Choose an audio file</p>
                   <p className="upload-sub">Tap to pick from your phone or files app</p>
@@ -330,16 +317,7 @@ export default function Capture({ customer, onBack, onSubmit }) {
             {uploadedFile && (
               <div className="record-done">
                 <div className="record-done-badge" aria-hidden>
-                  <svg viewBox="0 0 24 24" width="22" height="22">
-                    <path
-                      d="M5 12.5l4.5 4.5L19 7"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
+                  <Icon icon={CheckCircle2} />
                 </div>
                 <p className="record-done-title">{uploadedFile.name}</p>
                 <p className="record-done-meta">{fmtBytes(uploadedFile.size)}</p>
@@ -366,7 +344,7 @@ export default function Capture({ customer, onBack, onSubmit }) {
                   onClick={startRecording}
                   aria-label="Start recording"
                 >
-                  <span className="record-btn-dot" />
+                  <Icon icon={Mic} className="record-btn-mic" />
                 </button>
                 <p className="record-cta">Tap to record</p>
               </>
@@ -394,16 +372,7 @@ export default function Capture({ customer, onBack, onSubmit }) {
             {audioBlob && !isRecording && (
               <div className="record-done">
                 <div className="record-done-badge" aria-hidden>
-                  <svg viewBox="0 0 24 24" width="22" height="22">
-                    <path
-                      d="M5 12.5l4.5 4.5L19 7"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2.5"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
+                  <Icon icon={CheckCircle2} />
                 </div>
                 <p className="record-done-title">Recording ready</p>
                 <p className="record-done-meta">

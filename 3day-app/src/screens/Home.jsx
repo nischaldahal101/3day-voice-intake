@@ -1,4 +1,6 @@
 import { UserButton } from '@clerk/clerk-react'
+import { ChevronRight, Mic } from 'lucide-react'
+import { Btn } from './ui.jsx'
 
 export default function Home({ onStart, onConsultations, onDocuments, onCarts }) {
   return (
@@ -28,23 +30,23 @@ export default function Home({ onStart, onConsultations, onDocuments, onCarts })
         </p>
       </header>
       <div className="footer-actions">
-        <button className="btn btn-primary btn-lg" onClick={onStart}>
+        <Btn icon={Mic} className="btn btn-primary btn-lg" onClick={onStart}>
           New Consultation
-        </button>
+        </Btn>
         {onConsultations && (
-          <button className="btn btn-secondary" onClick={onConsultations}>
+          <Btn iconEnd={ChevronRight} className="btn btn-secondary btn-nav" onClick={onConsultations}>
             Consultations
-          </button>
+          </Btn>
         )}
         {onDocuments && (
-          <button className="btn btn-secondary" onClick={onDocuments}>
+          <Btn iconEnd={ChevronRight} className="btn btn-secondary btn-nav" onClick={onDocuments}>
             Vendor documents
-          </button>
+          </Btn>
         )}
         {onCarts && (
-          <button className="btn btn-secondary" onClick={onCarts}>
+          <Btn iconEnd={ChevronRight} className="btn btn-secondary btn-nav" onClick={onCarts}>
             Carts
-          </button>
+          </Btn>
         )}
         <p className="footer-hint">
           For 3 Day Kitchen <em>&amp;</em> Bath sales reps

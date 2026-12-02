@@ -11,6 +11,8 @@ import {
 import { FillCard, FillDetails, useEstimateFill } from './FillEstimate.jsx'
 import { EMAIL_RE, telHref } from './CustomerProfileCard.jsx'
 import { formatCustomerDate } from '../lib/format.js'
+import { ArrowLeft, RefreshCw, RotateCw, Send, Trash2, Undo2, Upload } from 'lucide-react'
+import { BackButton, Btn, IconButton } from './ui.jsx'
 
 const REFRESH_MS = 5000
 const SEND_POLL_MS = 3000
@@ -62,7 +64,7 @@ function Documents({ docs, onOpen, onDelete, deletingId, rowErrors, isAdmin, onU
       <div className="card-head">
         <h3 className="admin-card-title">Documents ({list.length})</h3>
         <div className="card-actions">
-          <button className="btn btn-secondary" onClick={onUpload} disabled={!canUpload}>Upload document</button>
+          <Btn icon={Upload} className="btn btn-secondary" onClick={onUpload} disabled={!canUpload}>Upload document</Btn>
         </div>
       </div>
       {isAdmin === false && list.length > 0 && <p className="admin-note">Delete: {ADMIN_ONLY_NOTE}</p>}
@@ -108,14 +110,14 @@ function Documents({ docs, onOpen, onDelete, deletingId, rowErrors, isAdmin, onU
                   {warns > 0 && <span className="pill doc-warn-badge">{warns} warning{warns === 1 ? '' : 's'}</span>}
                 </span>
                 <span className="admin-td doc-td-delete" role="cell">
-                  <button type="button" className="btn btn-danger btn-row-delete"
+                  <Btn icon={Trash2} type="button" className="btn btn-danger btn-row-delete"
                     disabled={!canDelete || !!deletingId}
                     aria-describedby={!notAdmin && !canDelete ? `why-${d.id}` : undefined}
                     aria-label={`Delete ${str(d.filename) || 'document'}`}
                     onClick={(e) => { e.stopPropagation(); onDelete(d) }}
                     onKeyDown={(e) => e.stopPropagation()}>
                     {isDeleting ? 'Deleting…' : 'Delete'}
-                  </button>
+                  </Btn>
                 </span>
                 {!notAdmin && !canDelete && (
                   <span id={`why-${d.id}`} className="doc-delete-why">Still being read. Delete works once it is done or failed.</span>
@@ -154,10 +156,10 @@ function MaterialList({ preview, fp, onSend, onRefresh, sending, sendNote, isAdm
           </span>
         </h3>
         <div className="card-actions">
-          <button className="btn btn-primary" onClick={onSend} disabled={sending || notAdmin}>
+          <Btn icon={Send} className="btn btn-primary" onClick={onSend} disabled={sending || notAdmin}>
             {sending ? 'Sending…' : attention ? 'Retry' : 'Send to FieldPulse'}
-          </button>
-          <button className="btn btn-tertiary" onClick={onRefresh}>Refresh</button>
+          </Btn>
+          <Btn icon={RefreshCw} className="btn btn-tertiary" onClick={onRefresh}>Refresh</Btn>
         </div>
       </div>
       <p className="admin-note">
@@ -202,9 +204,9 @@ function MaterialList({ preview, fp, onSend, onRefresh, sending, sendNote, isAdm
                         {onRemove && (
                           <td data-label="Remove">
                             {Array.isArray(l.keys) && l.keys.length > 0 && (
-                              <button className="btn btn-tertiary doc-remove" disabled={itemBusy}
-                                aria-label={`Remove ${str(l.title) || 'item'} from the estimate and list`}
-                                onClick={() => onRemove(l.keys, str(l.title))}>✕</button>
+                              <IconButton icon={Trash2} className="btn btn-tertiary doc-remove" disabled={itemBusy}
+                                label={`Remove ${str(l.title) || 'item'} from the estimate and list`}
+                                onClick={() => onRemove(l.keys, str(l.title))} />
                             )}
                           </td>
                         )}
@@ -227,10 +229,10 @@ function MaterialList({ preview, fp, onSend, onRefresh, sending, sendNote, isAdm
               <li key={r.key} className="doc-check doc-check-info">
                 {str(r.title) || str(r.sku) || r.key}{str(r.filename) ? ` (${str(r.filename)})` : ''}{' '}
                 {onRestore && (
-                  <button className="btn btn-tertiary" disabled={itemBusy} onClick={() => onRestore(r.key)}
+                  <Btn icon={Undo2} className="btn btn-tertiary" disabled={itemBusy} onClick={() => onRestore(r.key)}
                     aria-label={`Put back ${str(r.title) || str(r.sku) || 'item'}`}>
                     Put back
-                  </button>
+                  </Btn>
                 )}
               </li>
             ))}
@@ -504,7 +506,7 @@ export default function DocumentCustomer({
   return (
     <section className="screen screen-admin screen-documents">
       <header className="topbar doc-cust-top">
-        <button className="topbar-back" onClick={onBack} aria-label="Back">←</button>
+        <BackButton onClick={onBack} />
         <div className="topbar-text">
           <span className="topbar-eyebrow">Vendor documents</span>
           <h2 className="topbar-title">{(d && str(d.customer_name)) || `Customer #${customerId}`}</h2>
@@ -515,10 +517,10 @@ export default function DocumentCustomer({
           <div className="state error">
             <p><strong>Couldn&rsquo;t load this customer.</strong></p>
             <p className="state-detail">{error}</p>
-            <button className="btn btn-secondary" onClick={() => {
+            <Btn icon={RotateCw} className="btn btn-secondary" onClick={() => {
               setError(null)
               load().catch((e) => setError((e && e.message) || String(e)))
-            }}>Retry</button>
+            }}>Retry</Btn>
           </div>
         )}
         {!error && gone && (
@@ -527,7 +529,7 @@ export default function DocumentCustomer({
             <p className="state-detail">
               The last one was deleted. Anything already sent to FieldPulse stays there.
             </p>
-            <button className="btn btn-secondary" onClick={onBack}>Back to vendor documents</button>
+            <Btn icon={ArrowLeft} className="btn btn-secondary" onClick={onBack}>Back to vendor documents</Btn>
           </div>
         )}
         {!error && !gone && !d && <div className="state loading">Loading…</div>}
