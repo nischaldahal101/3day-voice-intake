@@ -1808,3 +1808,23 @@ summary { min-height: 2.75rem; padding-block: 0.625rem; cursor: pointer; box-siz
 /* F-168: a link that opens another screen (class link-nav): 44 px target + ChevronRight. Plain links
    inside prose keep their inline size. */
 .link-nav { display: inline-flex; align-items: center; gap: 4px; min-height: 2.75rem; font-weight: var(--fw-semibold); }
+
+/* C1b (2026-12-02): folding cards (screens/ui.jsx Section). The summary row = arrow + title + status
+   badge, styled like "Details for troubleshooting"; open by default; actions sit right under it. */
+.fold-card > .fold-summary {
+  list-style: none; display: flex; align-items: center; gap: 8px; min-height: 2.75rem; padding-block: 0;
+  margin: -4px 0; cursor: pointer; border-radius: var(--radius-sm);
+}
+.fold-card > .fold-summary::-webkit-details-marker { display: none; }
+.fold-card > .fold-summary::before {
+  content: '\25B8'; display: inline-block; width: 1em; flex-shrink: 0; color: var(--text-muted);
+  transition: transform 120ms ease;
+}
+.fold-card[open] > .fold-summary::before { transform: rotate(90deg); }
+.fold-card[open] > .fold-summary { margin-bottom: 10px; }
+.fold-card > .fold-summary:hover .fold-title { color: var(--primary-strong); }
+.fold-title { margin: 0; flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.fold-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; margin: 0 0 8px; }
+@media (max-width: 600px) { .fold-actions { justify-content: flex-start; } }
+.fold-actions .btn { width: auto; min-height: 2.75rem; padding: 0.5rem 0.875rem; font-size: 0.875rem; }
+.cart-room + .cart-room { margin-top: 14px; }

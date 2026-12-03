@@ -12,7 +12,7 @@ import { FillCard, FillDetails, useEstimateFill } from './FillEstimate.jsx'
 import { EMAIL_RE, telHref } from './CustomerProfileCard.jsx'
 import { formatCustomerDate } from '../lib/format.js'
 import { ArrowLeft, RefreshCw, RotateCw, Send, Trash2, Undo2, Upload } from 'lucide-react'
-import { BackButton, Btn, IconButton } from './ui.jsx'
+import { BackButton, Btn, IconButton, Section } from './ui.jsx'
 
 const REFRESH_MS = 5000
 const SEND_POLL_MS = 3000
@@ -147,21 +147,20 @@ function MaterialList({ preview, fp, onSend, onRefresh, sending, sendNote, isAdm
   const sections = Array.isArray(p.sections) ? p.sections.filter(isObj) : []
   const removed = Array.isArray(p.removed) ? p.removed.filter((r) => isObj(r) && str(r.key)) : []
   return (
-    <div className="admin-card">
-      <div className="card-head">
-        <h3 className="admin-card-title">
-          Material list
-          <span className={`pill fp-list fp-list-${cssToken(f.status) || 'not_sent'}`}>
-            {listStatusLabel(f.status)}
-          </span>
-        </h3>
-        <div className="card-actions">
+    <Section title="Material list"
+      badge={(
+        <span className={`pill fp-list fp-list-${cssToken(f.status) || 'not_sent'}`}>
+          {listStatusLabel(f.status)}
+        </span>
+      )}
+      actions={(
+        <>
           <Btn icon={Send} className="btn btn-primary" onClick={onSend} disabled={sending || notAdmin}>
             {sending ? 'Sending…' : attention ? 'Retry' : 'Send to FieldPulse'}
           </Btn>
           <Btn icon={RefreshCw} className="btn btn-tertiary" onClick={onRefresh}>Refresh</Btn>
-        </div>
-      </div>
+        </>
+      )}>
       <p className="admin-note">
         Sent to FieldPulse as &ldquo;{str(p.title) || 'Vendor materials'}&rdquo;. Mike&rsquo;s own lists are never touched.
         {f.updated_at ? ` Last update ${fmtDateTime(f.updated_at)}.` : ''}
@@ -239,7 +238,7 @@ function MaterialList({ preview, fp, onSend, onRefresh, sending, sendNote, isAdm
           </ul>
         </details>
       )}
-    </div>
+    </Section>
   )
 }
 
@@ -307,9 +306,7 @@ export function DocumentCustomerBody({
       <Documents docs={d.documents} onOpen={onOpenDocument} onDelete={onDeleteDocument}
         deletingId={deletingId} rowErrors={rowErrors} isAdmin={isAdmin} onUpload={onUpload}
         canUpload={isObj(d.customer)} />
-      <MaterialList preview={d.preview} fp={d.fieldpulse} onSend={onSend} onRefresh={onRefresh}
-        sending={sending} sendNote={sendNote} isAdmin={isAdmin} onRemove={onRemove} onRestore={onRestore}
-        itemBusy={itemBusy} itemNote={itemNote} />
+      {/* C1b: the estimate first, then the material list (both fold, open by default). */}
       {isObj(d.fill) && fill && (
         <FillCard d={d} busy={fill.busy} note={fill.note} choices={fill.choices} setChoice={fill.setChoice}
           onCheck={fill.onCheck} onChoose={fill.onChoose} onApply={fill.onApply} onUndo={fill.onUndo}
@@ -318,6 +315,9 @@ export function DocumentCustomerBody({
           warning={jobNameWarning(d.job_name_warnings)}
           applyNote={notAdmin ? ADMIN_ONLY_NOTE : null} />
       )}
+      <MaterialList preview={d.preview} fp={d.fieldpulse} onSend={onSend} onRefresh={onRefresh}
+        sending={sending} sendNote={sendNote} isAdmin={isAdmin} onRemove={onRemove} onRestore={onRestore}
+        itemBusy={itemBusy} itemNote={itemNote} />
       <Troubleshooting d={d} />
     </div>
   )

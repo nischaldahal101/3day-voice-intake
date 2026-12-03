@@ -40,3 +40,19 @@ export function IconButton({ icon, label, className = '', ...rest }) {
 export function BackButton({ onClick, disabled }) {
   return <IconButton icon={ArrowLeft} label="Back" className="topbar-back" onClick={onClick} disabled={disabled} />
 }
+
+// C1b: a card that folds, like "Details for troubleshooting". A native <details> (keyboard + screen
+// readers for free), OPEN by default. The summary row holds the title + status badge only: buttons are
+// never put inside a <summary> (nested interactive content); `actions` sit right under it, first thing
+// in the body. React sets `open` only from `defaultOpen`, so re-renders (polling) keep the user's choice.
+export function Section({ title, badge = null, actions = null, defaultOpen = true, className = '', children }) {
+  return (
+    <details className={className ? `admin-card fold-card ${className}` : 'admin-card fold-card'} open={defaultOpen}>
+      <summary className="fold-summary">
+        <h3 className="admin-card-title fold-title">{title}{badge}</h3>
+      </summary>
+      {actions ? <div className="card-actions fold-actions">{actions}</div> : null}
+      {children}
+    </details>
+  )
+}

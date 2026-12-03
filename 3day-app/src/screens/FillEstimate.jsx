@@ -9,7 +9,7 @@ import {
   fixByHandText, flagTexts, lineLabel, lineOptions, productLabel, typeGuessText, undoPrompt, waitKey,
 } from '../lib/carts.js'
 import { CheckCircle2, RefreshCw, RotateCw, Undo2 } from 'lucide-react'
-import { Btn } from './ui.jsx'
+import { Btn, Section } from './ui.jsx'
 
 const POLL_MS = 3000
 
@@ -77,21 +77,20 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
   const picked = Object.values(choices || {}).filter((v) => v && v !== 'skip').length
   const working = f.busy || busy
   return (
-    <div className="admin-card fill-card">
-      <div className="card-head">
-        <h3 className="admin-card-title">
-          Fill estimate
-          <span className={`pill fp-list fp-list-${cssToken(f.state) || 'not_filled'}`}>
-            {fillStateLabel(f.state)}
-          </span>
-        </h3>
-        <div className="card-actions">
+    <Section className="fill-card" title="Fill estimate"
+      badge={(
+        <span className={`pill fp-list fp-list-${cssToken(f.state) || 'not_filled'}`}>
+          {fillStateLabel(f.state)}
+        </span>
+      )}
+      actions={(
+        <>
           {f.can_check && (
             <Btn icon={RotateCw} className="btn btn-tertiary" disabled={working} onClick={onCheck}>Check again</Btn>
           )}
           <Btn icon={RefreshCw} className="btn btn-tertiary" onClick={onRefresh}>Refresh</Btn>
-        </div>
-      </div>
+        </>
+      )}>
       {needsCustomer ? (
         <p className="admin-note">Link a customer first. Then the app finds the customer&rsquo;s estimate.</p>
       ) : (
@@ -286,7 +285,7 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
       )}
       {applyNote && (f.can_apply || f.can_undo) && <p className="admin-note">{applyNote}</p>}
       {note && <p className="admin-note">{note}</p>}
-    </div>
+    </Section>
   )
 }
 

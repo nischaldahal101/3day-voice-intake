@@ -11,7 +11,7 @@ import {
 import CustomerPicker from './CustomerPicker.jsx'
 import { FillCard, FillDetails, useEstimateFill } from './FillEstimate.jsx'
 import { ArrowLeft, Link2, RotateCw, Trash2 } from 'lucide-react'
-import { BackButton, Btn } from './ui.jsx'
+import { BackButton, Btn, Section } from './ui.jsx'
 
 const POLL_MS = 3000
 const MAX_POLLS = 40 // ~2 min while the automatic match runs
@@ -130,17 +130,20 @@ function Warnings({ warnings }) {
 
 function Rooms({ items, typesInfo }) {
   const groups = groupByRoom(items)
+  // C1b: ONE folding "Items" section (open by default); each room is a sub-heading in it.
   if (!groups.length) {
     return (
-      <div className="admin-card">
-        <h3 className="admin-card-title">Items</h3>
+      <Section title="Items">
         <p className="admin-note">No items could be read from this email.</p>
-      </div>
+      </Section>
     )
   }
-  return groups.map((g) => (
-    <div className="admin-card" key={g.room}>
-      <h3 className="admin-card-title">{g.room} ({g.items.length})</h3>
+  const total = groups.reduce((n, g) => n + g.items.length, 0)
+  return (
+    <Section title={`Items (${total})`}>
+      {groups.map((g) => (
+    <div className="cart-room" key={g.room}>
+      <h4 className="doc-section-title">{g.room} ({g.items.length})</h4>
       <div className="doc-lines-wrap">
         <table className="doc-lines">
           <thead>
@@ -173,7 +176,9 @@ function Rooms({ items, typesInfo }) {
         </table>
       </div>
     </div>
-  ))
+      ))}
+    </Section>
+  )
 }
 
 // The cart page below the top bar (exported so it can be rendered with fixture data).

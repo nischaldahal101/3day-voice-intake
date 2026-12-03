@@ -10,7 +10,7 @@ import {
 } from '../lib/documents.js'
 import { FillCard, FillDetails, useEstimateFill } from './FillEstimate.jsx'
 import { ChevronRight, RotateCw, Trash2 } from 'lucide-react'
-import { BackButton, Btn, Icon } from './ui.jsx'
+import { BackButton, Btn, Icon, Section } from './ui.jsx'
 
 const REFRESH_MS = 5000
 // An earlier (O2) fill made from this document; new fills are made on the customer page (O3).
@@ -84,11 +84,22 @@ function Checks({ checks }) {
   )
 }
 
-function Lines({ lines }) {
-  const list = Array.isArray(lines) ? lines.filter(isObj) : []
+// The pre-C1b card: a title and its content, no fold.
+function PlainCard({ title, children }) {
   return (
     <div className="admin-card">
-      <h3 className="admin-card-title">Lines ({list.length})</h3>
+      <h3 className="admin-card-title">{title}</h3>
+      {children}
+    </div>
+  )
+}
+
+// `fold`: the main lines table is a Section (C1b); the copy inside troubleshooting stays a plain card.
+function Lines({ lines, fold = false }) {
+  const list = Array.isArray(lines) ? lines.filter(isObj) : []
+  const Wrap = fold ? Section : PlainCard
+  return (
+    <Wrap title={`Lines (${list.length})`}>
       {!list.length ? (
         <p className="admin-note">No product lines.</p>
       ) : (
@@ -118,7 +129,7 @@ function Lines({ lines }) {
           </table>
         </div>
       )}
-    </div>
+    </Wrap>
   )
 }
 
@@ -142,8 +153,7 @@ function Totals({ totals }) {
 function OnyxOrder({ v }) {
   const note = v.priceNote
   return (
-    <div className="admin-card">
-      <h3 className="admin-card-title">Onyx order</h3>
+    <Section title="Onyx order">
       <dl className="admin-fields">
         <Field label="Job name" value={v.jobName} />
         <Field label="Reference" value={v.reference} />
@@ -201,7 +211,7 @@ function OnyxOrder({ v }) {
       {!v.kits.length && !v.items.length && (
         <p className="admin-note">No kits or add-ons were read from this order.</p>
       )}
-    </div>
+    </Section>
   )
 }
 
@@ -226,15 +236,14 @@ export function DocumentDetailBody({ d, onDelete, deleting, deleteNote, isAdmin 
         {/* O3: the estimate is filled from the customer page; an earlier O2 record of this
             document stays here (history + Undo only). */}
         {d.fill_customer_page != null && (
-          <div className="admin-card">
-            <h3 className="admin-card-title">Fill estimate</h3>
+          <Section title="Fill estimate">
             <p className="admin-note">
               {str(d.fill_note) || 'Fill the estimate from the customer page.'}{' '}
               <a className="link-nav" href={`#documents/c/${encodeURIComponent(String(d.fill_customer_page))}`}>
                 Open the customer page<Icon icon={ChevronRight} />
               </a>
             </p>
-          </div>
+          </Section>
         )}
         {isObj(d.fill) && fill && (
           <FillCard d={d} busy={fill.busy} note={fill.note} choices={fill.choices} setChoice={fill.setChoice}
@@ -243,7 +252,7 @@ export function DocumentDetailBody({ d, onDelete, deleting, deleteNote, isAdmin 
             applyNote={notAdmin ? ADMIN_ONLY_NOTE : null} />
         )}
         {onyx && <OnyxOrder v={onyx} />}
-        {r && !onyx && <Lines lines={r.lines} />}
+        {r && !onyx && <Lines lines={r.lines} fold />}
         {r && onyx && (
           <details className="admin-trouble">
             <summary>Details for troubleshooting</summary>
