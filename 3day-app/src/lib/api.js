@@ -67,6 +67,16 @@ const ADMIN_ERRORS = {
   admin_not_configured: 'Only an admin can do this, and no admin is set up yet (ADMIN_USER_IDS on the server).',
 }
 
+// S9: the signed-in user isn't on the server's access list (403 {"error":"not_allowed"}).
+// Never a sign-out: App shows the "No access" screen. App subscribes with onNotAllowed();
+// every request that gets this answer tells it, so no screen can keep polling.
+export const NOT_ALLOWED_NOTE = "Your account doesn't have access yet. Ask the admin to add you."
+const notAllowedListeners = new Set()
+export function onNotAllowed(fn) {
+  notAllowedListeners.add(fn)
+  return () => notAllowedListeners.delete(fn)
+}
+
 // Throws a labeled Error on a non-2xx response; also triggers signOut on 401
 // so the app bounces back to the sign-in screen instead of quietly failing.
 async function assertOk(resp, opName) {
@@ -93,6 +103,13 @@ async function assertOk(resp, opName) {
     const err = new Error(rateLimitMessage(retryAfter))
     err.status = 429
     err.rateLimited = true
+    throw err
+  }
+  if (resp.status === 403 && detail === 'not_allowed') {
+    for (const fn of notAllowedListeners) { try { fn() } catch (_) { /* ignore */ } }
+    const err = new Error(NOT_ALLOWED_NOTE)
+    err.status = 403
+    err.notAllowed = true
     throw err
   }
   // S1: Delete / Send are admin-only on the server (403 with a fixed code).

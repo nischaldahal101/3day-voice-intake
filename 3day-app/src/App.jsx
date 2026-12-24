@@ -3,6 +3,7 @@ import {
   audioUploadType,
   fetchMe,
   fetchJobStatus,
+  onNotAllowed,
   filenameForBlob,
   putToR2,
   requestUploadUrl,
@@ -18,6 +19,7 @@ import Capture from './screens/Capture.jsx'
 import Processing from './screens/Processing.jsx'
 import Confirmation from './screens/Confirmation.jsx'
 import ErrorScreen from './screens/ErrorScreen.jsx'
+import NoAccess from './screens/NoAccess.jsx'
 import AdminList from './screens/AdminList.jsx'
 import AdminDetail from './screens/AdminDetail.jsx'
 import DocumentCustomers from './screens/DocumentCustomers.jsx'
@@ -103,14 +105,22 @@ export default function App() {
   // S1: Delete / Send to FieldPulse are admin-only (server-enforced). null = not known
   // (loading, or /me failed): buttons stay enabled and a 403 is shown as a note.
   const [isAdmin, setIsAdmin] = useState(null)
+  // S9: the server's access list refused this user (403 not_allowed on /me or any request).
+  // Sticky for this page load: the "No access" screen replaces every other screen.
+  const [noAccess, setNoAccess] = useState(false)
+
+  const pollTimerRef = useRef(null)
+
+  useEffect(() => onNotAllowed(() => {
+    if (pollTimerRef.current) { clearTimeout(pollTimerRef.current); pollTimerRef.current = null }
+    setNoAccess(true)
+  }), [])
 
   useEffect(() => {
     let live = true
     fetchMe().then((me) => { if (live) setIsAdmin(me.is_admin) }).catch(() => { /* unknown */ })
     return () => { live = false }
   }, [])
-
-  const pollTimerRef = useRef(null)
   const screenRef = useRef(screen)
   screenRef.current = screen
 
@@ -161,6 +171,8 @@ export default function App() {
         setScreen('error')
         return
       }
+      // S9: not on the access list: stop (the job stays stored), App shows "No access".
+      if (e && e.notAllowed) { stopPolling(); return }
       // transient — keep polling
       pollTimerRef.current = setTimeout(() => pollOnce(jobId), 3000)
     }
@@ -413,6 +425,8 @@ export default function App() {
     if (lastPayload) return handleSubmit(lastPayload)
     setScreen('capture')
   }, [lastPayload, handleSubmit])
+
+  if (noAccess) return <div className="app"><NoAccess /></div>
 
   return (
     <div className={isWideScreen(screen) ? 'app app-wide' : 'app'}>

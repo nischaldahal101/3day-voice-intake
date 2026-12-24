@@ -209,6 +209,8 @@ def _require_clerk_session():
       5. On success, stash the Clerk user id on flask.g in case a route
          wants to attribute writes to a specific user (Chunk C will use
          this for org-scoping).
+      6. S9: a signed-in user not on ALLOWED_USER_IDS (+ ADMIN_USER_IDS) → 403
+         {"error": "not_allowed"} (auth.refuse_unlisted; list unset = everyone).
     """
     if request.method == "OPTIONS" or request.path in _PUBLIC_PATHS:
         return
@@ -238,6 +240,8 @@ def _require_clerk_session():
     payload = state.payload or {}
     g.clerk_user_id = payload.get("sub")
     g.clerk_session_id = payload.get("sid")
+    # S9: only users on ALLOWED_USER_IDS (+ admins) get past here; unset = everyone.
+    return auth.refuse_unlisted(g.clerk_user_id)
 
 
 # --- Core pipeline ----------------------------------------------------------

@@ -1,4 +1,5 @@
-"""Security chunk A: S1 admin-only routes (ADMIN_USER_IDS) + S2 CORS (CORS_ALLOWED_ORIGINS).
+"""Security chunk A: S1 admin-only routes (ADMIN_USER_IDS) + S2 CORS (CORS_ALLOWED_ORIGINS)
++ S9 access list (ALLOWED_USER_IDS, checked by the REAL Clerk gate with Clerk's SDK doubled).
 
 Offline (stubs + network block from test_fieldpulse_sync). The Clerk gate is replaced by a
 tiny hook that sets g.clerk_user_id from the X-Test-User header (the real gate is used
@@ -12,6 +13,7 @@ import logging
 import os
 import unittest
 from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest import mock
 
 from flask import Flask, g, request
@@ -97,7 +99,8 @@ class Base(unittest.TestCase):
             return None
         st = ExitStack()
         st.enter_context(mock.patch.dict(self.orch.app.before_request_funcs, {None: [fake_gate]}))
-        env = {k: v for k, v in os.environ.items() if k != "ADMIN_USER_IDS"}
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("ADMIN_USER_IDS", "ALLOWED_USER_IDS")}
         if admin_ids is not None:
             env["ADMIN_USER_IDS"] = admin_ids
         st.enter_context(mock.patch.dict(os.environ, env, clear=True))
@@ -287,6 +290,131 @@ class TestPublicServerToServer(Base):
                 self.assertEqual(inbound.call_args[0][0], "s")
 
 
+class TestAccessList(Base):
+    """S9: the REAL Clerk gate (_require_clerk_session) with Clerk's authenticate_request
+    doubled: signed in as the X-Test-User header's id; no header = not signed in."""
+
+    LISTED = "user_2listedPRIVATE"
+
+    def gate(self, allowed, admins=IDS_ENV):
+        def fake_auth(req, _opts):
+            uid = req.headers.get("X-Test-User")
+            return SimpleNamespace(is_signed_in=bool(uid), message=None if uid else "Not signed in.",
+                                   payload={"sub": uid, "sid": "sess_1"} if uid else None)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("ADMIN_USER_IDS", "ALLOWED_USER_IDS")}
+        if admins is not None:
+            env["ADMIN_USER_IDS"] = admins
+        if allowed is not None:
+            env["ALLOWED_USER_IDS"] = allowed
+        st = ExitStack()
+        st.enter_context(mock.patch.dict(self.orch.app.before_request_funcs,
+                                         {None: [self.orch._require_clerk_session]}))
+        st.enter_context(mock.patch.object(self.orch._clerk_sdk, "authenticate_request", fake_auth))
+        st.enter_context(mock.patch.dict(os.environ, env, clear=True))
+        return st
+
+    def test_unset_or_empty_list_allows_every_signed_in_user(self):
+        for allowed in (None, "", " , ,"):
+            st, calls = self.stub_targets(OPEN_ROUTES[:1])
+            with st, self.gate(allowed):
+                for uid in (OTHER, ADMIN):
+                    with self.subTest(allowed=allowed, uid=uid):
+                        r = self.client.get("/me", headers={"X-Test-User": uid})
+                        self.assertEqual(r.status_code, 200)
+                        self.assertEqual(r.get_json(), {"is_admin": uid == ADMIN})
+                        r = self.client.get("/admin/consultations", headers={"X-Test-User": uid})
+                        self.assertEqual(r.status_code, 200, r.get_json())
+            self.assertEqual(len(calls["list_consultations"]), 2)
+
+    def test_listed_and_admins_allowed_others_403_not_allowed(self):
+        allowed = f" {self.LISTED} , ,"
+        st, calls = self.stub_targets(OPEN_ROUTES[:1] + ADMIN_ROUTES[:2])
+        with st, self.gate(allowed):
+            for uid, want_admin in ((self.LISTED, False), (ADMIN, True), (MIKE, True)):
+                with self.subTest(uid=uid):
+                    r = self.client.get("/me", headers={"X-Test-User": uid})
+                    self.assertEqual((r.status_code, r.get_json()), (200, {"is_admin": want_admin}))
+                    r = self.client.get("/admin/consultations", headers={"X-Test-User": uid})
+                    self.assertEqual(r.status_code, 200)
+            # allowed but not an admin: admin_only keeps its own code
+            r = self.client.post("/admin/consultations/job_1/send", json={},
+                                 headers={"X-Test-User": self.LISTED})
+            self.assertEqual((r.status_code, r.get_json()), (403, {"error": "admin_only"}))
+            before = {k: len(v) for k, v in calls.items()}
+            for method, path in (("get", "/me"), ("get", "/admin/consultations"),
+                                 ("delete", "/admin/consultations/job_1"),
+                                 ("post", "/consultation/upload-url"), ("get", "/carts"),
+                                 ("get", "/no-such-route")):
+                with self.subTest(path=path):
+                    r = getattr(self.client, method)(path, headers={
+                        "X-Test-User": OTHER, "Origin": "http://localhost:5173"})
+                    self.assertEqual(r.status_code, 403)
+                    self.assertEqual(r.get_json(), {"error": "not_allowed"})
+                    # readable by the browser (CORS headers on the 403)
+                    self.assertIsNotNone(r.headers.get("Access-Control-Allow-Origin"))
+            self.assertEqual({k: len(v) for k, v in calls.items()}, before)
+
+    def test_not_allowed_runs_before_the_rate_limiter(self):
+        rl = _mod("ratelimit")
+        with self.gate(self.LISTED), mock.patch.object(rl, "_incr") as incr:
+            r = self.client.post("/consultation/upload-url", json={},
+                                 headers={"X-Test-User": OTHER})
+        self.assertEqual(r.status_code, 403)
+        incr.assert_not_called()
+
+    def test_admin_env_unset_list_only(self):
+        with self.gate(self.LISTED, admins=None):
+            r = self.client.get("/me", headers={"X-Test-User": self.LISTED})
+            self.assertEqual((r.status_code, r.get_json()), (200, {"is_admin": False}))
+            r = self.client.get("/me", headers={"X-Test-User": ADMIN})
+            self.assertEqual((r.status_code, r.get_json()), (403, {"error": "not_allowed"}))
+
+    def test_no_session_stays_401_with_the_list_set(self):
+        with self.gate(self.LISTED):
+            for path in ("/me", "/admin/consultations"):
+                r = self.client.get(path)
+                self.assertEqual(r.status_code, 401)
+                self.assertEqual(r.get_json()["status"], "unauthorized")
+
+    def test_public_routes_and_preflight_unaffected(self):
+        with self.gate(self.LISTED), \
+                mock.patch.dict(os.environ, {"INBOUND_EMAIL_SECRET": "s"}), \
+                mock.patch.object(self.orch.jobs, "db_ping", return_value=True, create=True), \
+                mock.patch.object(_mod("carts_panel"), "receive_inbound",
+                                  return_value=(202, {"status": "dropped"})):
+            self.assertEqual(self.client.get("/health").status_code, 200)
+            self.assertEqual(self.client.get("/health", headers={"X-Test-User": OTHER}).status_code, 200)
+            r = self.client.post("/inbound/cart", json={"to": "x"},
+                                 headers={"X-Inbound-Secret": "s", "X-Test-User": OTHER})
+            self.assertEqual(r.status_code, 202)
+            r = self.client.options("/me", headers={
+                "Origin": "http://localhost:5173", "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "Authorization"})
+            self.assertEqual(r.status_code, 200)
+
+    def test_ids_never_logged(self):
+        with self.gate(self.LISTED), self.assertLogs("voice_intake", logging.DEBUG) as logs:
+            self.client.get("/me", headers={"X-Test-User": OTHER})
+            self.client.get("/me", headers={"X-Test-User": self.LISTED})
+        text = "\n".join(logs.output)
+        self.assertIn("not on ALLOWED_USER_IDS", text)
+        for uid in (OTHER, self.LISTED, ADMIN, MIKE, "PRIVATE"):
+            self.assertNotIn(uid, text)
+
+    def test_helpers(self):
+        with mock.patch.dict(os.environ, {"ADMIN_USER_IDS": ADMIN, "ALLOWED_USER_IDS": self.LISTED}):
+            self.assertIsNone(auth.access_problem(self.LISTED))
+            self.assertIsNone(auth.access_problem(ADMIN))
+            self.assertEqual(auth.access_problem(OTHER), "not_allowed")
+            self.assertEqual(auth.access_problem(None), "not_allowed")
+            self.assertEqual(auth.access_problem(""), "not_allowed")
+            self.assertTrue(auth.is_access_list_configured())
+        with mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": " , "}):
+            self.assertIsNone(auth.access_problem(None))
+            self.assertFalse(auth.is_access_list_configured())
+
+
 class TestCors(unittest.TestCase):
     def app_with(self, value):
         env = {k: v for k, v in os.environ.items() if k != "CORS_ALLOWED_ORIGINS"}
@@ -443,18 +571,22 @@ class TestNoUserIdsInActionLogs(Base):
 
 class TestStartupLogs(unittest.TestCase):
     def test_admin_warning_once_when_unset_and_no_ids_logged(self):
-        env = {k: v for k, v in os.environ.items() if k != "ADMIN_USER_IDS"}
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("ADMIN_USER_IDS", "ALLOWED_USER_IDS")}
         with mock.patch.dict(os.environ, env, clear=True), \
                 self.assertLogs("voice_intake.orchestrator.auth", logging.INFO) as logs:
             auth.init_app(Flask("a"))
         self.assertEqual(sum("ADMIN_USER_IDS is not set" in m for m in logs.output), 1)
+        self.assertEqual(sum("ALLOWED_USER_IDS is not set" in m for m in logs.output), 1)
         with mock.patch.dict(os.environ, {"ADMIN_USER_IDS": IDS_ENV,
+                                          "ALLOWED_USER_IDS": f"{OTHER}, x",
                                           "CORS_ALLOWED_ORIGINS": "https://app.example.com"}), \
                 self.assertLogs("voice_intake.orchestrator.auth", logging.INFO) as logs:
             auth.init_app(Flask("b"))
             auth.admin_problem(OTHER)
         text = "\n".join(logs.output)
         self.assertNotIn("ADMIN_USER_IDS is not set", text)
+        self.assertNotIn("ALLOWED_USER_IDS is not set", text)
         for uid in (ADMIN, MIKE, OTHER):
             self.assertNotIn(uid, text)
 

@@ -20,8 +20,16 @@ warning, so a deploy without the env doesn't break the app. Requests without an 
 (the Cloudflare Email Worker on /inbound/cart, Render's /health check, curl) are not
 affected either way: CORS only adds response headers for browsers.
 
+S9 (2026-12-24) access list: ALLOWED_USER_IDS = comma-separated Clerk user ids that may
+use the app at all (the free replacement for Clerk's paid allowlist). Allowed set =
+ALLOWED_USER_IDS + ADMIN_USER_IDS (an admin can't lock themselves out). Checked by the
+orchestrator's Clerk gate right after the session is verified (refuse_unlisted), so every
+protected route is covered: 403 {"error": "not_allowed"}. ABSENT or no valid id = every
+signed-in user allowed, as before, with one startup warning. Ids are never logged.
+
 Interface: init_app(app), admin_only(view), current_user_is_admin(), is_admin(user_id),
-admin_problem(user_id), is_admin_configured(), cors_origins().
+admin_problem(user_id), is_admin_configured(), cors_origins(), access_problem(user_id),
+refuse_unlisted(user_id), is_access_list_configured().
 """
 
 import functools
@@ -37,6 +45,7 @@ logger = logging.getLogger("voice_intake.orchestrator.auth")
 
 ADMIN_ONLY = "admin_only"
 ADMIN_NOT_CONFIGURED = "admin_not_configured"
+NOT_ALLOWED = "not_allowed"
 
 # Headers/methods the React app needs (Clerk bearer token; Sentry trace propagation:
 # sentry-trace + baggage; DELETE for the admin / document / cart deletes).
@@ -90,6 +99,32 @@ def admin_only(view):
     return wrapper
 
 
+# --- S9: access list ---------------------------------------------------------------
+
+def is_access_list_configured():
+    return bool(_csv("ALLOWED_USER_IDS"))
+
+
+def access_problem(user_id):
+    """None when `user_id` may use the app, else NOT_ALLOWED. No list = everyone signed in."""
+    allowed = frozenset(_csv("ALLOWED_USER_IDS"))
+    if not allowed:
+        return None
+    if isinstance(user_id, str) and (user_id in allowed or is_admin(user_id)):
+        return None
+    return NOT_ALLOWED
+
+
+def refuse_unlisted(user_id):
+    """For the Clerk gate, after the session is verified: None = go on, else the 403
+    response (fixed text in the log, never the id)."""
+    problem = access_problem(user_id)
+    if problem is None:
+        return None
+    logger.info("Refused request: signed-in user is not on ALLOWED_USER_IDS")
+    return jsonify({"error": problem}), 403
+
+
 # --- S2: CORS ----------------------------------------------------------------------
 
 def cors_origins():
@@ -126,4 +161,7 @@ def init_app(app):
     if not is_admin_configured():
         logger.warning("ADMIN_USER_IDS is not set: nobody is an admin, so Delete and "
                        "Send to FieldPulse are refused (403 admin_not_configured)")
+    if not is_access_list_configured():
+        logger.warning("ALLOWED_USER_IDS is not set: every signed-in Clerk user can use "
+                       "the app. Set it to the allowed Clerk user ids.")
     return origins
