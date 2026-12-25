@@ -1,0 +1,15 @@
+{
+  "appId": "app.voiceconsult.ios",
+  "appName": "VoiceConsult",
+  "webDir": "dist",
+  "server": {
+    "url": "https://app.voiceconsult.app",
+    "allowNavigation": [
+      "clerk.voiceconsult.app",
+      "accounts.voiceconsult.app"
+    ]
+  },
+  "ios": {
+    "contentInset": "never"
+  }
+}
