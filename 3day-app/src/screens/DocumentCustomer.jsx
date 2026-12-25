@@ -69,69 +69,55 @@ function Documents({ docs, onOpen, onDelete, deletingId, rowErrors, isAdmin, onU
       </div>
       {isAdmin === false && list.length > 0 && <p className="admin-note">Delete: {ADMIN_ONLY_NOTE}</p>}
       {!list.length ? <p className="admin-note">No documents.</p> : (
-        <div className="admin-table doc-cust-docs" role="table" aria-label="Documents">
-          <div className="admin-tr admin-th" role="row">
-            <span role="columnheader">Date</span>
-            <span role="columnheader">Vendor</span>
-            <span role="columnheader">Type</span>
-            <span role="columnheader">File</span>
-            <span role="columnheader">Status</span>
-            <span role="columnheader">Lines</span>
-            <span role="columnheader"><span className="visually-hidden">Delete</span></span>
-          </div>
+        // U1: phone-style rows. The open target is a real <button> (title, vendor · type · date,
+        // pills, chevron); Delete is its own button right-aligned at the row's bottom (F-85 kept:
+        // same rule, confirm and inline errors), never inside the open target.
+        <ul className="doc-rows" aria-label="Documents">
           {list.map((d) => {
             const warns = count(d.warn_count) || 0
             const lines = count(d.line_count)
             const notAdmin = isAdmin === false
             const canDelete = canDeleteDocument(d) && !notAdmin
             const isDeleting = deletingId === d.id
-            // A focusable row (not a <button>: the Delete button sits inside it).
-            const open = () => onOpen(d.id)
-            const onKey = (e) => {
-              if (e.target !== e.currentTarget) return // keys on the Delete button stay there
-              if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open() }
-            }
+            const name = str(d.filename) || 'Document'
+            const meta = [
+              str(d.vendor) || 'Vendor not read yet',
+              d.status === 'done' ? docTypeLabel(d.document_type) : null,
+              fmtDateTime(d.created_at),
+            ].filter(Boolean).join(' \u00b7 ')
             return (
-              <div key={d.id} role="row" tabIndex={0} onClick={open} onKeyDown={onKey}
-                aria-label={`Open ${str(d.filename) || 'document'}`}
-                className={`admin-tr admin-row${d.status === 'failed' ? ' is-attention' : ''}`}>
-                <span className="admin-td admin-td-date" role="cell">{fmtDateTime(d.created_at) || DASH}</span>
-                <span className="admin-td" role="cell"><span className="admin-cell-label">Vendor </span>{str(d.vendor) || DASH}</span>
-                <span className="admin-td" role="cell"><span className="admin-cell-label">Type </span>{d.status === 'done' ? docTypeLabel(d.document_type) : DASH}</span>
-                <span className="admin-td doc-td-file" role="cell"><span className="admin-cell-label">File </span>{str(d.filename) || DASH}</span>
-                <span className="admin-td" role="cell">
-                  <span className={`pill job-status status-${cssToken(d.status)}`}>
-                    {DOC_STATUS_LABEL[d.status] || str(d.status) || '?'}
+              <li key={d.id} className={`doc-row${d.status === 'failed' ? ' is-attention' : ''}`}>
+                <button type="button" className="doc-row-open" onClick={() => onOpen(d.id)}>
+                  <span className="doc-row-title">{name}</span>
+                  <span className="doc-row-meta">{meta}</span>
+                  <span className="doc-row-pills">
+                    <span className={`pill job-status status-${cssToken(d.status)}`}>
+                      {DOC_STATUS_LABEL[d.status] || str(d.status) || '?'}
+                    </span>
+                    {d.stuck && <span className="admin-sub">stuck</span>}
+                    {lines !== null && <span className="doc-row-count">{lines} line{lines === 1 ? '' : 's'}</span>}
+                    {warns > 0 && <span className="pill doc-warn-badge">{warns} warning{warns === 1 ? '' : 's'}</span>}
                   </span>
-                  {d.stuck && <span className="admin-sub"> · stuck</span>}
-                </span>
-                <span className="admin-td" role="cell">
-                  <span className="admin-cell-label">Lines </span>{lines !== null ? lines : DASH}
-                  {warns > 0 && <span className="pill doc-warn-badge">{warns} warning{warns === 1 ? '' : 's'}</span>}
-                </span>
-                <span className="admin-td doc-td-delete" role="cell">
+                </button>
+                <div className="doc-row-foot">
+                  {!notAdmin && !canDelete && (
+                    <span id={`why-${d.id}`} className="doc-delete-why">Still being read. Delete works once it is done or failed.</span>
+                  )}
                   <Btn icon={Trash2} type="button" className="btn btn-danger btn-row-delete"
                     disabled={!canDelete || !!deletingId}
                     aria-describedby={!notAdmin && !canDelete ? `why-${d.id}` : undefined}
-                    aria-label={`Delete ${str(d.filename) || 'document'}`}
-                    onClick={(e) => { e.stopPropagation(); onDelete(d) }}
-                    onKeyDown={(e) => e.stopPropagation()}>
+                    aria-label={`Delete ${name}`}
+                    onClick={() => onDelete(d)}>
                     {isDeleting ? 'Deleting…' : 'Delete'}
                   </Btn>
-                </span>
-                {!notAdmin && !canDelete && (
-                  <span id={`why-${d.id}`} className="doc-delete-why">Still being read. Delete works once it is done or failed.</span>
-                )}
+                </div>
                 {errs[d.id] && (
-                  <span className="admin-note is-error doc-row-error" role="alert"
-                    onClick={(e) => e.stopPropagation()}>
-                    {errs[d.id]}
-                  </span>
+                  <p className="admin-note is-error doc-row-error" role="alert">{errs[d.id]}</p>
                 )}
-              </div>
+              </li>
             )
           })}
-        </div>
+        </ul>
       )}
     </div>
   )
@@ -162,7 +148,7 @@ function MaterialList({ preview, fp, onSend, onRefresh, sending, sendNote, isAdm
         </>
       )}>
       <p className="admin-note">
-        Sent to FieldPulse as &ldquo;{str(p.title) || 'Vendor materials'}&rdquo;. Mike&rsquo;s own lists are never touched.
+        Sent to FieldPulse as &ldquo;{str(p.title) || 'Vendor materials'}&rdquo;. Your own lists in FieldPulse are never touched.
         {f.updated_at ? ` Last update ${fmtDateTime(f.updated_at)}.` : ''}
       </p>
       {f.last_error && (

@@ -13,20 +13,25 @@ export default function Home({ onStart, onConsultations, onDocuments, onCarts })
           afterSignOutUrl="/"
           appearance={{
             elements: {
+              // U1: the avatar stays 36 px; the trigger around it is the 44 x 44 pt target.
+              userButtonTrigger: {
+                width: '44px', height: '44px', display: 'inline-flex', alignItems: 'center',
+                justifyContent: 'center', borderRadius: '999px',
+              },
               userButtonAvatarBox: { width: '36px', height: '36px' },
             },
           }}
         />
       </div>
       <header className="hero">
-        <span className="hero-eyebrow">3 Day Kitchen <em>&amp;</em> Bath</span>
+        <span className="hero-eyebrow">VoiceConsult</span>
         <h1 className="hero-title">
-          Consultation <em>Capture</em>
+          Consultation <em>capture</em>
         </h1>
         <p className="hero-subtitle">
           Record an in-home consultation. We&rsquo;ll transcribe it,
-          summarize the scope, and push the result into FieldPulse so the
-          team can pick up right where you left off.
+          summarize the scope and send it to your CRM, so your team can
+          pick up right where you left off.
         </p>
       </header>
       <div className="footer-actions">
@@ -49,7 +54,7 @@ export default function Home({ onStart, onConsultations, onDocuments, onCarts })
           </Btn>
         )}
         <p className="footer-hint">
-          For 3 Day Kitchen <em>&amp;</em> Bath sales reps
+          VoiceConsult for contractor sales teams
         </p>
       </div>
     </section>

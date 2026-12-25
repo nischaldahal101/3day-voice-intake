@@ -7,8 +7,8 @@ export default function SignInScreen() {
   return (
     <section className="screen screen-signin">
       <header className="signin-header">
-        <span className="signin-eyebrow">3 Day Kitchen <em>&amp;</em> Bath</span>
-        <h1 className="signin-title">Consultation <em>Capture</em></h1>
+        <span className="signin-eyebrow">VoiceConsult</span>
+        <h1 className="signin-title">Consultation <em>capture</em></h1>
         <p className="signin-sub">Sign in to record and submit consultations.</p>
       </header>
       <div className="signin-card-slot">
