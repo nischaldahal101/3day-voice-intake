@@ -3,6 +3,15 @@ import Capacitor
 
 class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        // iOS chunk C2: a new process has no live recording, so any recorder Live Activity on screen
+        // is stale (app killed mid-recording). Then route the Live Activity buttons to the engine
+        // (LiveActivityIntent.perform runs in this process).
+        LiveActivityController.endStale(keep: nil)
+        RecorderControl.handler = { action in
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async { RecordingEngine.shared.control(action) { cont.resume() } }
+            }
+        }
         return true
     }
 

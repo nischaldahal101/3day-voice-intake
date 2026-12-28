@@ -2,8 +2,8 @@
 // available (nativeRecorder.available()). Never rendered on the web or in an older app build.
 // All plugin access goes through lib/nativeRecorder.js.
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { CheckCircle2, Mic, Play, Trash2, Upload } from 'lucide-react'
-import nativeRecorder, { recorderErrorMessage } from '../lib/nativeRecorder.js'
+import { CheckCircle2, Mic, Pause, Play, Trash2, Upload } from 'lucide-react'
+import nativeRecorder, { recorderErrorMessage, stoppedOutside } from '../lib/nativeRecorder.js'
 import { Btn, Icon } from './ui.jsx'
 
 export function fmtDuration(sec) {
@@ -62,9 +62,12 @@ export function NativeRecordZone({ customer, ready, onReadyChange, onStopped }) 
     const was = prevState.current
     prevState.current = s.state
     setSt(s)
-    // Stopped without our Stop button (4 h auto-stop): show it as ready.
-    if (s.state === 'idle' && (was === 'recording' || was === 'interrupted') && s.autoStoppedId) {
-      await markReady(s.autoStoppedId)
+    // Stopped without our Stop button (4 h auto-stop, or Stop on the lock screen / Dynamic Island,
+    // also while this page was frozen in the background): show it as ready. A stop this screen
+    // never saw live still lands in "Unsent recordings" (pending()).
+    const outside = stoppedOutside(was, s)
+    if (outside) {
+      await markReady(outside)
       if (onStopped) onStopped()
     }
   }, [markReady, onStopped])
@@ -109,6 +112,14 @@ export function NativeRecordZone({ customer, ready, onReadyChange, onStopped }) 
     }
   }
 
+  async function pause() {
+    setError(null)
+    setBusy(true)
+    try { await nativeRecorder.pause() } catch (e) { setError(recorderErrorMessage(e)) }
+    setBusy(false)
+    poll()
+  }
+
   async function resume() {
     setError(null)
     setBusy(true)
@@ -131,7 +142,7 @@ export function NativeRecordZone({ customer, ready, onReadyChange, onStopped }) 
   }
 
   const state = st ? st.state : null
-  const live = state === 'recording' || state === 'interrupted'
+  const live = state === 'recording' || state === 'interrupted' || state === 'paused'
   const forName = live ? customerName(st.customer) : null
   const otherCustomer = forName && forName !== customerName(customer)
 
@@ -154,9 +165,9 @@ export function NativeRecordZone({ customer, ready, onReadyChange, onStopped }) 
       {live && (
         <>
           {otherCustomer && <p className="record-hint">Recording for <strong>{forName}</strong></p>}
-          {state === 'recording' ? (
-            <p className="record-hint">Recording. You can lock the phone.</p>
-          ) : (
+          {state === 'recording' && <p className="record-hint">Recording. You can lock the phone.</p>}
+          {state === 'paused' && <p className="record-paused" role="status">Paused. Tap Resume to keep recording.</p>}
+          {state === 'interrupted' && (
             <p className="record-paused" role="status">
               Recording paused (call or another app). Tap Resume.
             </p>
@@ -171,7 +182,10 @@ export function NativeRecordZone({ customer, ready, onReadyChange, onStopped }) 
           </button>
           <p className="record-timer" aria-live="off">{fmtDuration(st.elapsedSec)}</p>
           <p className="record-cta">Tap to stop</p>
-          {state === 'interrupted' && (
+          {state === 'recording' && (
+            <Btn icon={Pause} className="btn btn-secondary" onClick={pause} disabled={busy}>Pause</Btn>
+          )}
+          {(state === 'interrupted' || state === 'paused') && (
             <Btn icon={Play} className="btn btn-secondary" onClick={resume} disabled={busy}>Resume</Btn>
           )}
         </>

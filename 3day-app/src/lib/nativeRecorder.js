@@ -38,6 +38,7 @@ export function recorderErrorMessage(err) {
     case 'MIC_DENIED':
       return 'Microphone access is off for VoiceConsult. Turn it on in Settings → VoiceConsult → Microphone, or use Upload.'
     case 'BUSY': return 'A recording is already in progress.'
+    case 'NOT_RECORDING': return 'The recording is not running.'
     case 'RESUME_FAILED': return "The recording couldn't resume yet. Close the other app or end the call, then tap Resume."
     case 'START_FAILED': return "The recording couldn't start. Try again, or use Upload."
     case 'STITCH_FAILED': return "The recording couldn't be saved as one file. It is still on this phone; try Submit again."
@@ -49,6 +50,18 @@ export function recorderErrorMessage(err) {
     default:
       return (err && err.message) || 'Something went wrong with the recording.'
   }
+}
+
+// States in which a recording is live.
+export const LIVE_STATES = new Set(['recording', 'paused', 'interrupted', 'stopping'])
+
+// C2: the recording id to show as "Recording ready" when a status() poll sees it was stopped
+// OUTSIDE the app's Stop button (4 h limit, Live Activity Stop, also while the page was frozen):
+// the previous poll saw a live state and now it is idle with autoStoppedId. Otherwise null (a stop
+// this screen never saw live still shows up in "Unsent recordings" via pending()).
+export function stoppedOutside(prevState, status) {
+  if (!status || status.state !== 'idle' || !status.autoStoppedId) return null
+  return LIVE_STATES.has(prevState) ? status.autoStoppedId : null
 }
 
 // env = { isNative(): bool, hasPlugin(): bool, getPlugin(): plugin, sleep?(ms) }. The default
@@ -64,8 +77,11 @@ export function createNativeRecorder(env) {
 
   const start = (customer) => p().start({ customer: customer || null })   // -> {id}
   const stop = () => p().stop()                                           // -> {id, durationSec, size}
-  const resume = () => p().resume()
-  const status = () => p().status()       // -> {state idle|recording|interrupted|stopping, id, elapsedSec, customer?}
+  const pause = () => p().pause()        // C2: user pause; status "paused", never auto-resumed
+  const resume = () => p().resume()      // from "interrupted" or "paused"
+  // -> {state idle|recording|paused|interrupted|stopping, id, elapsedSec, customer?, autoStoppedId?}
+  // autoStoppedId: the last recording stopped OUTSIDE the app's Stop button (4 h limit, Live Activity Stop).
+  const status = () => p().status()
   const pending = async () => {
     const res = await p().pending()
     return (res && Array.isArray(res.recordings)) ? res.recordings : []
@@ -148,7 +164,7 @@ export function createNativeRecorder(env) {
     return submitted
   }
 
-  return { available, start, stop, resume, status, pending, discard, markSubmitted, uploadRecording, sendRecording }
+  return { available, start, stop, pause, resume, status, pending, discard, markSubmitted, uploadRecording, sendRecording }
 }
 
 const nativeRecorder = createNativeRecorder({

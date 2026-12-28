@@ -322,12 +322,16 @@ enum RecordingStore {
 final class RecordingEngine: NSObject, AVAudioRecorderDelegate {
     static let shared = RecordingEngine()
 
-    enum State: String { case idle, recording, interrupted, stopping }
+    /// paused = by the user (in the app or from the Live Activity); never auto-resumed.
+    enum State: String { case idle, recording, paused, interrupted, stopping }
 
     static let segmentSeconds: TimeInterval = 600       // a new segment every 10 min
     static let maxSeconds: TimeInterval = 4 * 3600      // auto-stop at 4 h
 
-    private(set) var state: State = .idle
+    // C2: every state change updates (or ends) the Live Activity.
+    private(set) var state: State = .idle { didSet { syncLive() } }
+    private var liveName = ""
+    private var lastLiveSync = Date.distantPast
     private(set) var activeId: String?
     private var meta: RecordingMeta?
     private var recorder: AVAudioRecorder?
@@ -402,6 +406,7 @@ final class RecordingEngine: NSObject, AVAudioRecorderDelegate {
                 self.activeId = meta.id
                 self.closedSeconds = 0
                 self.lastAutoStopped = nil
+                self.liveName = Self.displayName(customer)
                 try self.startSegment()
                 self.state = .recording
                 self.startTicker()
@@ -416,10 +421,20 @@ final class RecordingEngine: NSObject, AVAudioRecorderDelegate {
         }
     }
 
-    /// Starts a new segment after an interruption. Only from .interrupted (main thread), so retries
-    /// can never double-start the recorder; a failed start leaves no segment behind (startSegment).
+    /// User pause (C2): closes the segment like an interruption, but the state is .paused and no
+    /// automatic resume ever runs for it. Only from .recording.
+    func pause() throws {
+        guard state == .recording else { throw RecorderError.notRecording }
+        closeSegment()
+        awaitingEnd = false
+        state = .paused
+    }
+
+    /// Starts a new segment after an interruption or a user pause. Only from .interrupted / .paused
+    /// (main thread), so retries can never double-start the recorder; a failed start leaves no
+    /// segment behind (startSegment).
     func resume() throws {
-        guard state == .interrupted else { throw RecorderError.notInterrupted }
+        guard state == .interrupted || state == .paused else { throw RecorderError.notInterrupted }
         #if DEBUG
         if debugFailResumes > 0 { debugFailResumes -= 1; throw RecorderError.resumeFailed }
         #endif
@@ -450,7 +465,13 @@ final class RecordingEngine: NSObject, AVAudioRecorderDelegate {
             NSLog("VoiceRecorder: auto-resume failed")
             if !pauseNotified {
                 pauseNotified = true
-                postPausedNotification()
+                // C2: the Live Activity already says "Paused (call)" + Resume; the notification is the
+                // fallback when Live Activities are off / unavailable.
+                if LiveActivityController.isShowing {
+                    NSLog("VoiceRecorder: paused shown on the live activity (no notification)")
+                } else {
+                    postPausedNotification()
+                }
             }
         }
     }
@@ -489,7 +510,7 @@ final class RecordingEngine: NSObject, AVAudioRecorderDelegate {
     }
 
     func stop(reason: String = "user", completion: @escaping (Result<RecordingMeta, RecorderError>) -> Void) {
-        guard let id = activeId, state == .recording || state == .interrupted else {
+        guard let id = activeId, state == .recording || state == .interrupted || state == .paused else {
             completion(.failure(state == .stopping ? .busy : .notRecording)); return
         }
         closeSegment()
@@ -508,6 +529,48 @@ final class RecordingEngine: NSObject, AVAudioRecorderDelegate {
                 completion(result)
             }
         }
+    }
+
+    /// Pause / Resume / Stop from the Live Activity (LiveActivityIntent.perform, app process) and the
+    /// DEBUG hook. A stop from outside the app is reported as status().autoStoppedId, so the app's
+    /// screen lands on "Recording ready" (or the Unsent list) when it comes back.
+    func control(_ action: String, done: @escaping () -> Void) {
+        switch action {
+        case "pause": try? pause(); done()
+        case "resume": try? resume(); done()
+        case "stop":
+            let id = activeId
+            stop(reason: "live_activity") { [weak self] result in
+                // F-198: only a stop that actually ran here counts as "stopped outside the app".
+                if case .success = result, let id = id { self?.lastAutoStopped = id }
+                done()
+            }
+        default: done()
+        }
+    }
+
+    private func syncLive() {
+        let phase: String?
+        switch state {
+        case .recording: phase = "recording"
+        case .paused: phase = "paused"
+        case .interrupted: phase = "interrupted"
+        case .stopping: phase = "saving"
+        case .idle: phase = nil
+        }
+        lastLiveSync = Date()
+        LiveActivityController.sync(recordingId: activeId, customerName: liveName,
+                                    phase: activeId == nil ? nil : phase, elapsedSec: elapsed)
+    }
+
+    static func displayName(_ customer: [String: Any]?) -> String {
+        if let name = customer?["display_name"] as? String, !name.trimmingCharacters(in: .whitespaces).isEmpty {
+            return name
+        }
+        let first = customer?["first_name"] as? String ?? ""
+        let last = customer?["last_name"] as? String ?? ""
+        let both = "\(first) \(last)".trimmingCharacters(in: .whitespaces)
+        return both.isEmpty ? "Consultation" : both
     }
 
     private func reset() {
@@ -587,10 +650,12 @@ final class RecordingEngine: NSObject, AVAudioRecorderDelegate {
     }
 
     private func tick() {
-        guard state == .recording || state == .interrupted else { return }
+        guard state == .recording || state == .interrupted || state == .paused else { return }
+        // Keep the Live Activity's stale date ahead while we are alive (F-194).
+        if Date().timeIntervalSince(lastLiveSync) >= LiveActivityController.refreshSeconds { syncLive() }
         if elapsed >= Self.maxSeconds {
             let id = activeId
-            stop(reason: "auto_4h") { [weak self] _ in self?.lastAutoStopped = id }
+            stop(reason: "auto_4h") { [weak self] result in if case .success = result { self?.lastAutoStopped = id } }
             return
         }
         if state == .interrupted {

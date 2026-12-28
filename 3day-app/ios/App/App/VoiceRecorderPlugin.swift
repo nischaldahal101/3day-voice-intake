@@ -4,8 +4,8 @@ import Foundation
 // iOS chunk C: the "VoiceRecorder" Capacitor plugin, local to the App target. Registered by
 // AppViewController.capacitorDidLoad (CapacitorView.swift). The ONLY JS caller is
 // 3day-app/src/lib/nativeRecorder.js. Methods:
-//   start({customer}) -> {id}          stop() -> {id, durationSec, size}       resume()
-//   status() -> {state, id, elapsedSec, customer?, autoStoppedId?}
+//   start({customer}) -> {id}          stop() -> {id, durationSec, size}       pause()   resume()
+//   status() -> {state idle|recording|paused|interrupted|stopping, id, elapsedSec, customer?, autoStoppedId?}
 //   pending() -> {recordings: [{id, created_at, customer, durationSec, size, state, lostSegments}]}
 //   upload({id, url, contentType}) -> {status}   (+ "uploadProgress" events {id, fraction})
 //   markSubmitted({id, jobId})   discard({id})   (DEBUG only: debugInterrupt({failResumes, end}))
@@ -20,6 +20,7 @@ public class VoiceRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "start", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "stop", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "resume", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "pause", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "status", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "pending", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "upload", returnType: CAPPluginReturnPromise),
@@ -27,6 +28,7 @@ public class VoiceRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
         ]
         #if DEBUG
         methods.append(CAPPluginMethod(name: "debugInterrupt", returnType: CAPPluginReturnPromise))
+        methods.append(CAPPluginMethod(name: "debugLive", returnType: CAPPluginReturnPromise))
         #endif
         return methods
     }()
@@ -75,6 +77,20 @@ public class VoiceRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    /// C2: user pause (status "paused"; never auto-resumed). Resume with resume().
+    @objc func pause(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            do {
+                try self.engine.pause()
+                call.resolve(self.engine.status())
+            } catch let error as RecorderError {
+                self.fail(call, error)
+            } catch {
+                self.fail(call, .notRecording)
+            }
+        }
+    }
+
     @objc func status(_ call: CAPPluginCall) {
         DispatchQueue.main.async { call.resolve(self.engine.status()) }
     }
@@ -101,6 +117,8 @@ public class VoiceRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
                 out.append(RecordingStore.summary(meta))
             }
             out.sort { ($0["created_at"] as? String ?? "") > ($1["created_at"] as? String ?? "") }
+            // C2: an activity left by a killed app (or any non-live one) never stays on screen.
+            DispatchQueue.main.async { LiveActivityController.endStale(keep: RecordingStore.liveId) }
             call.resolve(["recordings": out])
         }
     }
@@ -150,6 +168,16 @@ public class VoiceRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     #if DEBUG
+    /// Simulator test hook: runs a Live Activity button's action through the SAME path the
+    /// LiveActivityIntents use (RecorderControl.handler, set in AppDelegate).
+    @objc func debugLive(_ call: CAPPluginCall) {
+        let action = call.getString("action") ?? ""
+        Task {
+            await RecorderControl.handler?(action)
+            call.resolve(await MainActor.run { self.engine.status() })
+        }
+    }
+
     @objc func debugInterrupt(_ call: CAPPluginCall) {
         let fails = call.getInt("failResumes") ?? 0
         let end = call.getBool("end") ?? true
@@ -168,6 +196,7 @@ public class VoiceRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
                 RecordingStore.queue.async {
                     do {
                         try RecordingStore.discard(id)
+                        DispatchQueue.main.async { LiveActivityController.endStale(keep: RecordingStore.liveId) }
                         call.resolve()
                     } catch let error as RecorderError {
                         self.fail(call, error)

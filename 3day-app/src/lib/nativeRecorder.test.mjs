@@ -1,7 +1,7 @@
 // node --test src/lib/nativeRecorder.test.mjs  (fake plugin; no Capacitor, no network)
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import nativeRecorder, { createNativeRecorder, CONTENT_TYPE, recorderErrorMessage } from './nativeRecorder.js'
+import nativeRecorder, { createNativeRecorder, CONTENT_TYPE, recorderErrorMessage, stoppedOutside } from './nativeRecorder.js'
 
 function fakePlugin({ uploadResults = [] } = {}) {
   const calls = []
@@ -229,4 +229,22 @@ test('F-185: markSubmitted failing still discards; SUBMITTED upload is permanent
   assert.equal(plugin2.calls.filter((c) => c[0] === 'upload').length, 1)
   assert.equal(order.filter((o) => o[0] === 'submit').length, 0)
   assert.match(recorderErrorMessage(codeErr('SUBMITTED')), /already sent/)
+})
+
+test('C2: stoppedOutside lands a lock-screen / 4 h stop on "Recording ready" only after a live state', () => {
+  const idle = { state: 'idle', autoStoppedId: 'rec-9' }
+  for (const prev of ['recording', 'paused', 'interrupted', 'stopping']) assert.equal(stoppedOutside(prev, idle), 'rec-9')
+  assert.equal(stoppedOutside(null, idle), null)          // never saw it live: it is in the Unsent list
+  assert.equal(stoppedOutside('idle', idle), null)
+  assert.equal(stoppedOutside('recording', { state: 'idle' }), null)   // our own Stop button
+  assert.equal(stoppedOutside('recording', { state: 'paused', autoStoppedId: 'rec-9' }), null)
+  assert.equal(stoppedOutside('recording', null), null)
+})
+
+test('C2: pause() calls the plugin', async () => {
+  const plugin = fakePlugin()
+  plugin.pause = async () => { plugin.calls.push(['pause']); return { state: 'paused' } }
+  const res = await createNativeRecorder(env(plugin)).pause()
+  assert.equal(res.state, 'paused')
+  assert.deepEqual(plugin.calls.at(-1), ['pause'])
 })
