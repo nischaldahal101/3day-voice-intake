@@ -13,6 +13,7 @@ import { clearActiveJob, forgetJob, getActiveJob, setActiveJob } from './lib/act
 import { parseAdminHash } from './lib/admin.js'
 import { parseDocumentsHash } from './lib/documents.js'
 import { parseCartsHash } from './lib/carts.js'
+import nativeRecorder, { recorderErrorMessage, UPLOAD_FAILED_NOTE } from './lib/nativeRecorder.js'
 import Home from './screens/Home.jsx'
 import CustomerPicker from './screens/CustomerPicker.jsx'
 import Capture from './screens/Capture.jsx'
@@ -363,18 +364,36 @@ export default function App() {
   // Audio is PUT straight to R2 first; a pasted transcript is sent with the
   // submit itself. Either way the backend queues a job and we poll it.
 
+  // iOS chunk C: `nativeRecording` {id, size} = a recording on the phone (VoiceRecorder plugin):
+  // lib/nativeRecorder.sendRecording presigns audio/mp4 "<id>.m4a", uploads natively (3 tries,
+  // fresh URL each), submits, and discards the recording ONLY after the job exists.
+  // `payload.customer` (unsent recordings) = the customer the recording was made for; it
+  // becomes App's customer so Processing / Confirmation / the stored active job show it.
   const handleSubmitAsync = useCallback(async (payload) => {
-    const { audioBlob, transcript } = payload
+    const { audioBlob, transcript, nativeRecording } = payload
+    const forCustomer = payload.customer || customer
+    if (payload.customer) setCustomer(payload.customer)
     setLastPayload(payload)
     setUploadPct(0)
     setJobResult(null)
     setErrorState(null)
-    setPhase(audioBlob ? 'uploading' : 'submitting')
+    setPhase(audioBlob || nativeRecording ? 'uploading' : 'submitting')
     setScreen('processing')
 
     try {
       let input
-      if (audioBlob) {
+      let submitted
+      if (nativeRecording) {
+        submitted = await nativeRecorder.sendRecording({
+          id: nativeRecording.id,
+          size: nativeRecording.size,
+          customer: forCustomer,
+          source: '3day-app-record',
+          api: { requestUploadUrl, submitConsultationJob },
+          onProgress: (pct) => setUploadPct(pct),
+          onUploaded: () => setPhase('submitting'),
+        })
+      } else if (audioBlob) {
         // F-119: same value for the presign and the PUT (also on Retry: same File).
         const contentType = audioUploadType(audioBlob)
         const filename = filenameForBlob(audioBlob)
@@ -390,15 +409,17 @@ export default function App() {
       } else {
         input = { transcript }
       }
-      const submitted = await submitConsultationJob({
-        ...input,
-        customer,
-        // Capture tags uploads ('3day-app-upload'); recordings and pastes here.
-        source: payload.source || (audioBlob ? '3day-app-record' : '3day-app-paste'),
-      })
+      if (!submitted) {
+        submitted = await submitConsultationJob({
+          ...input,
+          customer: forCustomer,
+          // Capture tags uploads ('3day-app-upload'); recordings and pastes here.
+          source: payload.source || (audioBlob ? '3day-app-record' : '3day-app-paste'),
+        })
+      }
       const active = {
         job_id: submitted.job_id,
-        customer,
+        customer: forCustomer,
         submitted_at: new Date().toISOString(),
       }
       setActiveJob(active) // localStorage — survives reload
@@ -407,9 +428,13 @@ export default function App() {
       startPolling(submitted.job_id)
     } catch (e) {
       setPhase(null)
+      let message = (e && e.message) || String(e)
+      if (nativeRecording) {
+        message = e && e.code ? recorderErrorMessage(e) : `${message} ${UPLOAD_FAILED_NOTE}`
+      }
       setErrorState({
         title: "Couldn't submit the consultation",
-        message: (e && e.message) || String(e),
+        message,
       })
       setScreen('error')
     }
@@ -418,7 +443,9 @@ export default function App() {
   // ---- unified submit dispatcher --------------------------------------
 
   const handleSubmit = useCallback((payload) => {
-    if (payload && (payload.audioBlob || payload.transcript)) return handleSubmitAsync(payload)
+    if (payload && (payload.audioBlob || payload.transcript || payload.nativeRecording)) {
+      return handleSubmitAsync(payload)
+    }
   }, [handleSubmitAsync])
 
   const retry = useCallback(() => {

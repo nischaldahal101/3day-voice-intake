@@ -6,6 +6,16 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
+    // iOS chunk C: iOS relaunched the app for the background upload session's events.
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        guard identifier == BackgroundUploader.identifier else { completionHandler(); return }
+        BackgroundUploader.shared.reconnect(completionHandler: completionHandler)
+    }
+
     func application(
         _ application: UIApplication,
         configurationForConnecting connectingSceneSession: UISceneSession,

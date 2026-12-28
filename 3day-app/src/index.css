@@ -1930,3 +1930,41 @@ summary { min-height: 2.75rem; padding-block: 0.625rem; cursor: pointer; box-siz
 }
 /* U1: the first card of the customer / cart page no longer touches the header. */
 .doc-cust-page { padding-top: 0.75rem; }
+
+/* iOS chunk C: native recorder (only rendered in the iPhone app with the VoiceRecorder plugin) */
+.record-paused {
+  margin: 0;
+  padding: 0.75rem 1rem;
+  max-width: 22rem;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-md);
+  font-size: 1rem;
+  font-weight: var(--fw-semibold);
+}
+.record-zone .btn { min-height: 44px; }
+.unsent {
+  margin: 0 0 1rem;
+  padding: 0.875rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+}
+.unsent-title {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0 0 0.5rem;
+  font-weight: var(--fw-semibold);
+  color: var(--text);
+}
+.unsent-title .icon { width: 1.125rem; height: 1.125rem; color: var(--primary-strong); }
+.unsent-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.75rem; }
+.unsent-row { border-top: 1px solid var(--border); padding-top: 0.75rem; }
+.unsent-row:first-child { border-top: none; padding-top: 0; }
+.unsent-text { margin: 0 0 0.5rem; font-size: 0.9375rem; color: var(--text); overflow-wrap: anywhere; }
+.unsent-note { color: var(--text-muted); }
+.unsent-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; }
+.unsent-actions .btn { min-height: 44px; padding: 10px 16px; }

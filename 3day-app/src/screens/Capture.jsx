@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import CustomerProfileCard from './CustomerProfileCard.jsx'
 import { CheckCircle2, Mic, Upload } from 'lucide-react'
 import { BackButton, Icon } from './ui.jsx'
+import nativeRecorder from '../lib/nativeRecorder.js'
+import { NativeRecordZone, UnsentRecordings } from './NativeRecord.jsx'
 
 function pickMimeType() {
   if (typeof MediaRecorder === 'undefined') return ''
@@ -34,10 +36,15 @@ function fmtBytes(bytes) {
 }
 
 export default function Capture({ customer, onBack, onSubmit }) {
-  // Upload is the default mode: browser MediaRecorder can't record in the
-  // background on mobile, so long consults go through the phone's native
-  // recorder → Upload here. Record stays for quick, in-hand captures.
-  const [mode, setMode] = useState('upload')
+  // iOS chunk C: in the iPhone app with the VoiceRecorder plugin, Record is native (keeps
+  // recording when locked / in the background) and is the default. Everywhere else (Safari,
+  // desktop, an older app build) nothing below changes: Upload is the default mode, because
+  // browser MediaRecorder can't record in the background on mobile, so long consults go
+  // through the phone's own recorder → Upload here. Record stays for quick, in-hand captures.
+  const [native] = useState(() => nativeRecorder.available())
+  const [nativeReady, setNativeReady] = useState(null) // {id, size, durationSec, customer}
+  const [unsentKey, setUnsentKey] = useState(0)
+  const [mode, setMode] = useState(native ? 'record' : 'upload')
   const [isRecording, setIsRecording] = useState(false)
   const [audioBlob, setAudioBlob] = useState(null)
   const [transcript, setTranscript] = useState('')
@@ -215,7 +222,14 @@ export default function Capture({ customer, onBack, onSubmit }) {
   }
 
   function submit() {
-    if (mode === 'record' && audioBlob) {
+    if (native && mode === 'record') {
+      if (nativeReady) {
+        onSubmit({
+          nativeRecording: { id: nativeReady.id, size: nativeReady.size },
+          customer: nativeReady.customer || customer,
+        })
+      }
+    } else if (mode === 'record' && audioBlob) {
       onSubmit({ audioBlob })
     } else if (mode === 'paste' && transcript.trim()) {
       onSubmit({ transcript: transcript.trim() })
@@ -225,7 +239,8 @@ export default function Capture({ customer, onBack, onSubmit }) {
   }
 
   const canSubmit =
-    (mode === 'record' && !!audioBlob && !isRecording) ||
+    (native && mode === 'record' && !!nativeReady) ||
+    (!native && mode === 'record' && !!audioBlob && !isRecording) ||
     (mode === 'paste' && transcript.trim().length > 0) ||
     (mode === 'upload' && !!uploadedFile)
 
@@ -247,6 +262,17 @@ export default function Capture({ customer, onBack, onSubmit }) {
       <CustomerProfileCard customer={customer} />
 
       <div className="mode-tabs" role="tablist">
+        {native && (
+          <button
+            role="tab"
+            aria-selected={mode === 'record'}
+            className={`mode-tab ${mode === 'record' ? 'is-active' : ''}`}
+            onClick={() => setMode('record')}
+          >
+            Record
+            <span className="mode-tab-sub">Recommended</span>
+          </button>
+        )}
         <button
           role="tab"
           aria-selected={mode === 'upload'}
@@ -254,17 +280,19 @@ export default function Capture({ customer, onBack, onSubmit }) {
           onClick={() => setMode('upload')}
         >
           Upload
-          <span className="mode-tab-sub">Recommended</span>
+          <span className="mode-tab-sub">{native ? 'Audio file' : 'Recommended'}</span>
         </button>
-        <button
-          role="tab"
-          aria-selected={mode === 'record'}
-          className={`mode-tab ${mode === 'record' ? 'is-active' : ''}`}
-          onClick={() => setMode('record')}
-        >
-          Record
-          <span className="mode-tab-sub">Quick capture</span>
-        </button>
+        {!native && (
+          <button
+            role="tab"
+            aria-selected={mode === 'record'}
+            className={`mode-tab ${mode === 'record' ? 'is-active' : ''}`}
+            onClick={() => setMode('record')}
+          >
+            Record
+            <span className="mode-tab-sub">Quick capture</span>
+          </button>
+        )}
         <button
           role="tab"
           aria-selected={mode === 'paste'}
@@ -277,6 +305,14 @@ export default function Capture({ customer, onBack, onSubmit }) {
       </div>
 
       <div className="capture-body">
+        {native && (
+          <UnsentRecordings
+            excludeId={nativeReady && nativeReady.id}
+            refreshKey={unsentKey}
+            currentCustomer={customer}
+            onSubmit={onSubmit}
+          />
+        )}
         {mode === 'upload' && (
           <div className="upload-zone">
             <input
@@ -288,6 +324,14 @@ export default function Capture({ customer, onBack, onSubmit }) {
             />
             {!uploadedFile && (
               <>
+                {native ? (
+                <div className="upload-lead">
+                  <p className="upload-lead-body">
+                    Already recorded the consult with another app, such as Voice
+                    Memos? Pick the file here.
+                  </p>
+                </div>
+                ) : (
                 <div className="upload-lead">
                   <p className="upload-lead-title">
                     Best for real in-home consults
@@ -300,6 +344,7 @@ export default function Capture({ customer, onBack, onSubmit }) {
                     the consult is done, come back here and pick the file.
                   </p>
                 </div>
+                )}
                 <button
                   type="button"
                   className="upload-card"
@@ -329,7 +374,16 @@ export default function Capture({ customer, onBack, onSubmit }) {
           </div>
         )}
 
-        {mode === 'record' && (
+        {native && mode === 'record' && (
+          <NativeRecordZone
+            customer={customer}
+            ready={nativeReady}
+            onReadyChange={setNativeReady}
+            onStopped={() => setUnsentKey((k) => k + 1)}
+          />
+        )}
+
+        {!native && mode === 'record' && (
           <div className="record-zone">
             {!audioBlob && !isRecording && (
               <>
