@@ -332,6 +332,17 @@ final class RecordingEngine: NSObject, AVAudioRecorderDelegate {
     private(set) var state: State = .idle { didSet { syncLive() } }
     private var liveName = ""
     private var lastLiveSync = Date.distantPast
+    // C2b drift re-sync: the start date the Live Activity's timer counts from (now − recorded
+    // seconds at the last sync). While recording, tick() re-syncs when wall time since this anchor
+    // and the engine's recorded time drift apart by more than `driftTolerance`.
+    private var liveAnchor: Date?
+    static let driftTolerance: TimeInterval = 1.5
+    // C2b stall watchdog: recorder.currentTime must keep advancing while recording.
+    static let stallSeconds: TimeInterval = 4
+    static let maxStallRestarts = 3
+    private var lastRecorderTime: TimeInterval = 0
+    private var lastAdvanceAt = Date()
+    private var stallRestarts = 0
     private(set) var activeId: String?
     private var meta: RecordingMeta?
     private var recorder: AVAudioRecorder?
@@ -354,6 +365,7 @@ final class RecordingEngine: NSObject, AVAudioRecorderDelegate {
     private var askedNotifications = false
     #if DEBUG
     var debugFailResumes = 0          // simulator test hook: the next N resume() calls fail
+    var debugStallSegments = 0        // simulator test hook: the next N segments look stalled to the watchdog
     #endif
 
     private override init() {
@@ -559,6 +571,7 @@ final class RecordingEngine: NSObject, AVAudioRecorderDelegate {
         case .idle: phase = nil
         }
         lastLiveSync = Date()
+        liveAnchor = (state == .recording && activeId != nil) ? Date().addingTimeInterval(-elapsed) : nil
         LiveActivityController.sync(recordingId: activeId, customerName: liveName,
                                     phase: activeId == nil ? nil : phase, elapsedSec: elapsed)
     }
@@ -611,6 +624,8 @@ final class RecordingEngine: NSObject, AVAudioRecorderDelegate {
         meta.segments.append(.init(file: name, durationSec: nil))
         try RecordingStore.save(meta)
         self.meta = meta
+        lastRecorderTime = 0
+        lastAdvanceAt = Date()
         guard rec.record() else {
             // F-190: a failed (re)start leaves no empty segment behind.
             rec.deleteRecording()
@@ -624,12 +639,28 @@ final class RecordingEngine: NSObject, AVAudioRecorderDelegate {
 
     private func closeSegment() {
         guard let rec = recorder else { return }
-        let duration = rec.currentTime
+        var duration = rec.currentTime
+        let url = rec.url
         rec.stop()                         // flushes the last frames: the segment is complete
         recorder = nil
-        closedSeconds += duration
+        // F-204: decide "empty" from the FILE, never from currentTime (a recorder the system already
+        // stopped can report 0 while its file holds minutes of audio).
+        let bytes = ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.intValue ?? 0
+        let hasAudio = bytes >= 1024       // ~0.13 s at 64 kbps; an ADTS file with no frames is ~0 bytes
+        if hasAudio && duration < 0.1 {
+            // F-205: currentTime was lost; estimate from the size at the encoder bit rate
+            // (only for the timer; the stitch re-reads the real frames).
+            duration = Double(bytes) / (64_000.0 / 8.0)
+        }
+        closedSeconds += hasAudio ? duration : 0
         if var m = meta, !m.segments.isEmpty {
-            m.segments[m.segments.count - 1].durationSec = duration
+            if !hasAudio {
+                // C2b: nothing was captured (e.g. a stalled restart): drop the empty file + entry.
+                rec.deleteRecording()
+                m.segments.removeLast()
+            } else {
+                m.segments[m.segments.count - 1].durationSec = duration
+            }
             meta = m
             try? RecordingStore.save(m)
         }
@@ -665,10 +696,51 @@ final class RecordingEngine: NSObject, AVAudioRecorderDelegate {
             return
         }
         guard let rec = recorder else { return }
+        if checkStall(rec) { return }
         if rec.currentTime >= segmentLength {
             closeSegment()
             do { try startSegment() } catch { enterInterrupted(awaitingEnd: false) }
+            return
         }
+        // C2b: keep the Live Activity's timer equal to the recorded time (re-sync only on drift).
+        if let anchor = liveAnchor, abs(Date().timeIntervalSince(anchor) - elapsed) > Self.driftTolerance {
+            NSLog("VoiceRecorder: live activity re-synced (drift %.1f s)", Date().timeIntervalSince(anchor) - elapsed)
+            syncLive()
+        }
+    }
+
+    /// C2b stall watchdog (tick, main thread, state == .recording only, so it never runs during a
+    /// pause, an interruption or a stop). recorder.currentTime must advance; after `stallSeconds`
+    /// without progress (incl. a recorder that stopped recording), close the segment and start a new
+    /// one, at most `maxStallRestarts` times in a row; then go to "interrupted" so the user sees it
+    /// (Live Activity "Paused (call)", F-190 retries / notification) instead of a pretend timer.
+    /// The 4 s grace lets a real interruption's notification arrive first. Returns true if it acted.
+    private func checkStall(_ rec: AVAudioRecorder) -> Bool {
+        var now = rec.currentTime
+        #if DEBUG
+        if debugStallSegments > 0 { now = lastRecorderTime }   // pretend this segment captures nothing
+        #endif
+        if now > lastRecorderTime + 0.05 {
+            lastRecorderTime = now
+            lastAdvanceAt = Date()
+            if now > 2 { stallRestarts = 0 }                    // healthy again
+            return false
+        }
+        guard Date().timeIntervalSince(lastAdvanceAt) >= Self.stallSeconds else { return false }
+        #if DEBUG
+        if debugStallSegments > 0 { debugStallSegments -= 1 }
+        #endif
+        closeSegment()
+        if stallRestarts < Self.maxStallRestarts {
+            stallRestarts += 1
+            NSLog("VoiceRecorder: recorder stalled; restarting segment (%d/%d)", stallRestarts, Self.maxStallRestarts)
+            do { try startSegment() } catch { enterInterrupted(awaitingEnd: false) }
+        } else {
+            NSLog("VoiceRecorder: recorder still stalled after %d restarts; paused", Self.maxStallRestarts)
+            stallRestarts = 0
+            enterInterrupted(awaitingEnd: false)
+        }
+        return true
     }
 
     // MARK: system events
@@ -736,6 +808,18 @@ final class RecordingEngine: NSObject, AVAudioRecorderDelegate {
     #if DEBUG
     /// Simulator test hook (DEBUG builds only): post a real interruption began (and, after 1 s,
     /// ended) through NotificationCenter, so the same handlers run; the next `failResumes` resumes fail.
+    /// Simulator test hook (DEBUG): pretend the next `segments` segments capture nothing.
+    func debugStall(segments: Int) { debugStallSegments = max(0, segments) }
+
+    /// Simulator test hook (DEBUG): push the Live Activity's timer `seconds` ahead of the recorded
+    /// time (as if the card had drifted); tick()'s drift check must pull it back.
+    func debugSkewLive(seconds: Double) {
+        guard state == .recording else { return }
+        let skewed = elapsed + seconds
+        LiveActivityController.sync(recordingId: activeId, customerName: liveName, phase: "recording", elapsedSec: skewed)
+        liveAnchor = Date().addingTimeInterval(-skewed)
+    }
+
     func debugInterrupt(failResumes: Int, end: Bool) {
         debugFailResumes = max(0, failResumes)
         let session = AVAudioSession.sharedInstance()

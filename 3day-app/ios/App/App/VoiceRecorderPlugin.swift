@@ -1,5 +1,6 @@
 import Capacitor
 import Foundation
+import SwiftUI
 
 // iOS chunk C: the "VoiceRecorder" Capacitor plugin, local to the App target. Registered by
 // AppViewController.capacitorDidLoad (CapacitorView.swift). The ONLY JS caller is
@@ -29,6 +30,9 @@ public class VoiceRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
         #if DEBUG
         methods.append(CAPPluginMethod(name: "debugInterrupt", returnType: CAPPluginReturnPromise))
         methods.append(CAPPluginMethod(name: "debugLive", returnType: CAPPluginReturnPromise))
+        methods.append(CAPPluginMethod(name: "debugStall", returnType: CAPPluginReturnPromise))
+        methods.append(CAPPluginMethod(name: "debugSkewLive", returnType: CAPPluginReturnPromise))
+        methods.append(CAPPluginMethod(name: "debugRenderCard", returnType: CAPPluginReturnPromise))
         #endif
         return methods
     }()
@@ -176,6 +180,45 @@ public class VoiceRecorderPlugin: CAPPlugin, CAPBridgedPlugin {
             await RecorderControl.handler?(action)
             call.resolve(await MainActor.run { self.engine.status() })
         }
+    }
+
+    /// Simulator evidence (C2b): renders the SAME RecordingCard view the widget uses into PNGs
+    /// (recording / paused / interrupted × light / dark) under tmp/cards; resolves with the paths.
+    @objc func debugRenderCard(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            guard #available(iOS 16.1, *) else { call.resolve(["paths": []]); return }
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cards", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var paths: [String] = []
+            for phase in ["recording", "paused", "interrupted"] {
+                for dark in [false, true] {
+                    let state = RecordingActivityAttributes.ContentState(
+                        phase: phase, timerStart: Date().addingTimeInterval(-1925), elapsedSec: 1925)
+                    let view = RecordingCard(state: state, customerName: "Jane Rodriguez")
+                        .frame(width: 360)
+                        .background(dark ? Color(white: 0.13) : Color(white: 0.96))
+                        .environment(\.colorScheme, dark ? .dark : .light)
+                    let renderer = ImageRenderer(content: view)
+                    renderer.scale = 3
+                    if let image = renderer.uiImage, let png = image.pngData() {
+                        let url = dir.appendingPathComponent("card-\(phase)-\(dark ? "dark" : "light").png")
+                        try? png.write(to: url)
+                        paths.append(url.path)
+                    }
+                }
+            }
+            call.resolve(["paths": paths])
+        }
+    }
+
+    @objc func debugStall(_ call: CAPPluginCall) {
+        let n = call.getInt("segments") ?? 1
+        DispatchQueue.main.async { self.engine.debugStall(segments: n); call.resolve() }
+    }
+
+    @objc func debugSkewLive(_ call: CAPPluginCall) {
+        let seconds = call.getDouble("seconds") ?? 12
+        DispatchQueue.main.async { self.engine.debugSkewLive(seconds: seconds); call.resolve() }
     }
 
     @objc func debugInterrupt(_ call: CAPPluginCall) {

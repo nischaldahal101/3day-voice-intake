@@ -2,7 +2,7 @@
 // available (nativeRecorder.available()). Never rendered on the web or in an older app build.
 // All plugin access goes through lib/nativeRecorder.js.
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { CheckCircle2, Mic, Pause, Play, Trash2, Upload } from 'lucide-react'
+import { CheckCircle2, Mic, Pause, Play, Square, Trash2, Upload } from 'lucide-react'
 import nativeRecorder, { recorderErrorMessage, stoppedOutside } from '../lib/nativeRecorder.js'
 import { Btn, Icon } from './ui.jsx'
 
@@ -34,6 +34,19 @@ function fmtWhen(iso) {
 }
 
 const DISCARD_PROMPT = 'Delete this recording from the phone? It has not been sent. This cannot be undone.'
+
+// A round icon button with a short caption under it (the caption is not part of the button name).
+function RoundControl({ icon, label, caption, tone = 'primary', onClick, disabled }) {
+  return (
+    <div className="rec-control">
+      <button type="button" className={`round-ctl round-ctl-${tone}`} onClick={onClick} disabled={disabled}
+        aria-label={label}>
+        <Icon icon={icon} />
+      </button>
+      <span className="rec-control-caption" aria-hidden="true">{caption}</span>
+    </div>
+  )
+}
 
 // The Record tab. `ready` = {id, size, durationSec, customer} once stopped (lifted to Capture
 // for Submit). The timer is the native elapsed time (JS timers freeze in the background).
@@ -172,22 +185,18 @@ export function NativeRecordZone({ customer, ready, onReadyChange, onStopped }) 
               Recording paused (call or another app). Tap Resume.
             </p>
           )}
-          <button
-            className={`record-btn ${state === 'recording' ? 'is-recording' : ''}`}
-            onClick={stop}
-            disabled={busy}
-            aria-label="Stop recording"
-          >
-            <span className="record-btn-square" />
-          </button>
-          <p className="record-timer" aria-live="off">{fmtDuration(st.elapsedSec)}</p>
-          <p className="record-cta">Tap to stop</p>
-          {state === 'recording' && (
-            <Btn icon={Pause} className="btn btn-secondary" onClick={pause} disabled={busy}>Pause</Btn>
-          )}
-          {(state === 'interrupted' || state === 'paused') && (
-            <Btn icon={Play} className="btn btn-secondary" onClick={resume} disabled={busy}>Resume</Btn>
-          )}
+          <p className={`record-timer ${state === 'recording' ? 'is-live' : ''}`} aria-live="off">
+            {fmtDuration(st.elapsedSec)}
+          </p>
+          {/* C2b: round icon controls, Voice Memos style (caption under each; aria-label on the button). */}
+          <div className="rec-controls">
+            {state === 'recording' ? (
+              <RoundControl icon={Pause} label="Pause recording" caption="Pause" onClick={pause} disabled={busy} />
+            ) : (
+              <RoundControl icon={Play} label="Resume recording" caption="Resume" onClick={resume} disabled={busy} />
+            )}
+            <RoundControl icon={Square} label="Stop recording" caption="Stop" tone="stop" onClick={stop} disabled={busy} />
+          </div>
         </>
       )}
 

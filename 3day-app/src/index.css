@@ -1968,3 +1968,34 @@ summary { min-height: 2.75rem; padding-block: 0.625rem; cursor: pointer; box-siz
 .unsent-note { color: var(--text-muted); }
 .unsent-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; }
 .unsent-actions .btn { min-height: 44px; padding: 10px 16px; }
+
+/* C2b: native recorder round controls (Voice Memos style). Only rendered when native. */
+.rec-controls {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 2rem;
+  margin: 0.5rem 0 0.25rem;
+}
+.rec-control { display: flex; flex-direction: column; align-items: center; gap: 0.5rem; }
+.round-ctl {
+  width: 4.5rem;
+  height: 4.5rem;
+  border-radius: 50%;
+  border: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: var(--on-primary);
+  box-shadow: var(--shadow-lg);
+  transition: transform 80ms ease;
+}
+.round-ctl .icon { width: 1.75rem; height: 1.75rem; fill: currentColor; }
+.round-ctl:active:not(:disabled) { transform: scale(0.96); }
+.round-ctl:disabled { opacity: 0.55; cursor: default; }
+.round-ctl:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
+.round-ctl-primary { background: var(--grad-primary); }
+.round-ctl-stop { background: var(--bad); }
+.rec-control-caption { font-size: 0.875rem; font-weight: var(--fw-semibold); color: var(--text-muted); }
+.record-timer.is-live { color: var(--text); }
