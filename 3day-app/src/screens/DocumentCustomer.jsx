@@ -12,7 +12,7 @@ import { FillCard, FillDetails, useEstimateFill } from './FillEstimate.jsx'
 import { EMAIL_RE, telHref } from './CustomerProfileCard.jsx'
 import { formatCustomerDate } from '../lib/format.js'
 import { ArrowLeft, RefreshCw, RotateCw, Send, Trash2, Undo2, Upload } from 'lucide-react'
-import { BackButton, Btn, IconButton, Section } from './ui.jsx'
+import { BackButton, Btn, IconButton, Section, SwipeRow } from './ui.jsx'
 
 const REFRESH_MS = 5000
 const SEND_POLL_MS = 3000
@@ -87,6 +87,8 @@ function Documents({ docs, onOpen, onDelete, deletingId, rowErrors, isAdmin, onU
             ].filter(Boolean).join(' \u00b7 ')
             return (
               <li key={d.id} className={`doc-row${d.status === 'failed' ? ' is-attention' : ''}`}>
+                {/* Swipe left = the same handler as the row's Delete button (confirm, rule, inline error). */}
+                <SwipeRow canDelete={canDelete && (!deletingId || isDeleting)} deleteLabel={`Delete ${name}`} onDelete={() => onDelete(d)}>
                 <button type="button" className="doc-row-open" onClick={() => onOpen(d.id)}>
                   <span className="doc-row-title">{name}</span>
                   <span className="doc-row-meta">{meta}</span>
@@ -111,6 +113,7 @@ function Documents({ docs, onOpen, onDelete, deletingId, rowErrors, isAdmin, onU
                     {isDeleting ? 'Deleting…' : 'Delete'}
                   </Btn>
                 </div>
+                </SwipeRow>
                 {errs[d.id] && (
                   <p className="admin-note is-error doc-row-error" role="alert">{errs[d.id]}</p>
                 )}

@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react'
-import { fetchCartAddress, fetchCarts } from '../lib/api.js'
+import { useEffect, useRef, useState } from 'react'
+import { deleteCart, fetchCartAddress, fetchCarts } from '../lib/api.js'
 import { fmtDateTime, str } from '../lib/admin.js'
-import { cartBadge, cartMoney, count, fillStateLabel } from '../lib/carts.js'
+import { cartBadge, cartMoney, count, deleteCartPrompt, fillStateLabel } from '../lib/carts.js'
 import { RefreshCw, RotateCw } from 'lucide-react'
-import { BackButton, Btn } from './ui.jsx'
+import { BackButton, Btn, SwipeRow } from './ui.jsx'
 
 const REFRESH_MS = 10000
 const PAGE = 50
@@ -65,8 +65,14 @@ function AddressCard() {
 }
 
 // Ferguson carts (stage E2): the signed-in user's own carts, newest first. Refreshes
-// itself every 10 s while open (new carts arrive by email at any time).
+// itself every 10 s while open (new carts arrive by email at any time). Swipe a row left to
+// delete it (CartDetail's confirm text; the list has no delete-blocked info, so the server's 409
+// "a fill is running / unconfirmed" message is shown above the list).
 export default function CartList({ onBack, onOpen }) {
+  const [deleteNote, setDeleteNote] = useState(null)
+  const mounted = useRef(true)
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
+  useEffect(() => { setDeleteNote(null) }, [offset]) // F-212: a new search / page clears the note
   const [data, setData] = useState(null)
   const [error, setError] = useState(null)
   const [offset, setOffset] = useState(0)
@@ -92,6 +98,29 @@ export default function CartList({ onBack, onOpen }) {
     : null
   const total = data && typeof data.total === 'number' ? data.total : 0
 
+  // Swipe Delete: confirm -> DELETE /carts/<id> -> drop the row + refetch. 404 = already gone.
+  const deleteRow = async (it) => {
+    if (!window.confirm(deleteCartPrompt(str(it.project_name)))) return
+    setDeleteNote(null)
+    try {
+      await deleteCart(it.id)
+    } catch (e) {
+      if (!(e && e.status === 404)) {
+        if (mounted.current) {
+          setDeleteNote((e && e.message) || String(e))
+          setReload((n) => n + 1)
+        }
+        return
+      }
+    }
+    if (!mounted.current) return
+    setData((cur) => (cur && Array.isArray(cur.items)
+      ? { ...cur, items: cur.items.filter((x) => !(x && x.id === it.id)),
+          total: typeof cur.total === 'number' ? Math.max(0, cur.total - 1) : cur.total }
+      : cur))
+    setReload((n) => n + 1)
+  }
+
   return (
     <section className="screen screen-admin screen-documents screen-carts">
       <header className="topbar">
@@ -111,6 +140,7 @@ export default function CartList({ onBack, onOpen }) {
           </Btn>
         </div>
 
+        {deleteNote && <p className="admin-note is-error" role="alert">Couldn&rsquo;t delete: {deleteNote}</p>}
         {error && !items && (
           <div className="state error">
             <p><strong>Couldn&rsquo;t load carts.</strong></p>
@@ -138,7 +168,9 @@ export default function CartList({ onBack, onOpen }) {
               const n = count(it.item_count)
               const warns = count(it.warning_count) || 0
               return (
-                <button key={it.id} className="admin-tr admin-row" role="row" onClick={() => onOpen(it.id)}>
+                <SwipeRow key={it.id} onDelete={() => deleteRow(it)}
+                  deleteLabel={`Delete cart: ${str(it.project_name) || 'No project name'}`}>
+                <button className="admin-tr admin-row" role="row" onClick={() => onOpen(it.id)}>
                   <span className="admin-td admin-td-date" role="cell">
                     {fmtDateTime(it.received_at) || '—'}
                   </span>
@@ -175,6 +207,7 @@ export default function CartList({ onBack, onOpen }) {
                     )}
                   </span>
                 </button>
+                </SwipeRow>
               )
             })}
           </div>

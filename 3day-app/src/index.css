@@ -38,6 +38,8 @@
   --success-bg: var(--ok-bg);
   --danger: var(--bad-text);
   --danger-bg: var(--bad-bg);
+  --danger-solid: var(--bad);   /* swipe Delete action fill; white text on it = 4.83:1 */
+  --on-danger: #FFFFFF;
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
   --shadow-md: 0 4px 16px rgba(15, 23, 42, 0.08);
   --shadow-lg: 0 12px 32px rgba(15, 23, 42, 0.12);
@@ -1999,3 +2001,47 @@ summary { min-height: 2.75rem; padding-block: 0.625rem; cursor: pointer; box-siz
 .round-ctl-stop { background: var(--bad); }
 .rec-control-caption { font-size: 0.875rem; font-weight: var(--fw-semibold); color: var(--text-muted); }
 .record-timer.is-live { color: var(--text); }
+
+/* SwipeRow (screens/ui.jsx): swipe a list row left to reveal a round red Delete button (newer iOS
+   look, like the recorder's round buttons) with its label under it, on the background behind the row.
+   The wrapper clips the sliding row (no horizontal page scroll). Opening has a slight bounce. */
+.swipe-row { position: relative; overflow: hidden; border-radius: var(--radius-md); min-width: 0; }
+.swipe-row-content {
+  position: relative; z-index: 1; touch-action: pan-y; border-radius: inherit;
+  background: var(--surface); transition: transform 0.32s cubic-bezier(0.34, 1.4, 0.64, 1);
+}
+.swipe-row-content.is-dragging { transition: none; }
+.swipe-action {
+  position: absolute; top: 0; right: 0; bottom: 0; width: 88px; min-height: 2.75rem; margin: 0; padding: 0;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.3rem;
+  border: 0; background: transparent; color: var(--bad-text);
+  font: inherit; font-size: 0.75rem; font-weight: var(--fw-semibold); cursor: pointer;
+}
+.swipe-action-circle {
+  width: 2.75rem; height: 2.75rem; border-radius: 50%; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--danger-solid); color: var(--on-danger);
+  box-shadow: 0 4px 12px rgba(220, 38, 38, 0.32);
+  transition: transform 0.15s ease-out;
+}
+.swipe-action:active .swipe-action-circle { transform: scale(0.92); }
+.swipe-action .icon { width: 1.3rem; height: 1.3rem; }
+.swipe-action.is-hidden { visibility: hidden; }
+.swipe-action:disabled { cursor: progress; }
+.swipe-action:disabled .swipe-action-circle { opacity: 0.7; box-shadow: none; }
+.swipe-row .swipe-action:focus-visible { outline: none; }
+.swipe-row .swipe-action:focus-visible .swipe-action-circle { outline: 3px solid var(--primary); outline-offset: 2px; }
+/* The wrapper clips: keep focus rings inside the row. */
+.swipe-row .swipe-row-content :is(button, a, [tabindex]):focus-visible { outline-offset: -3px; }
+.doc-row > .swipe-row { border-radius: calc(var(--radius-md) - 1px); }
+/* The row's own shadow would be clipped by the wrapper; the row keeps its border. */
+.admin-table > .swipe-row .admin-row { box-shadow: none; }
+@media (min-width: 760px) {
+  .admin-table > .swipe-row { border-radius: 0; }
+  /* F-215: wide-screen table rows are ~45 px tall: smaller circle, label hidden (the button keeps its aria-label). */
+  .admin-table > .swipe-row .swipe-action-circle { width: 2.25rem; height: 2.25rem; }
+  .admin-table > .swipe-row .swipe-action-text { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .swipe-row-content, .swipe-action-circle { transition: none; }
+}

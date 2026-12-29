@@ -1,4 +1,6 @@
-import { ArrowLeft } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { ArrowLeft, Trash2 } from 'lucide-react'
+import { ACTION_WIDTH, dragOffset, settleOpen, swipeLock } from '../lib/swipe.js'
 
 // C1 (2026-12-02): the one place screens get icons from. Icons are Lucide (lucide-react, ISC),
 // imported by name so the build keeps only the ones used. Every icon is decorative: aria-hidden,
@@ -54,5 +56,186 @@ export function Section({ title, badge = null, actions = null, defaultOpen = tru
       {actions ? <div className="card-actions fold-actions">{actions}</div> : null}
       {children}
     </details>
+  )
+}
+
+// ---- SwipeRow: iOS-style swipe left to delete ------------------------------------------------
+// <SwipeRow onDelete={fn} deleteLabel="Delete <row name>" canDelete={bool}>{the row}</SwipeRow>
+// Drag the row LEFT (touch, pen or mouse) to reveal a red Delete action on the right
+// (lib/swipe.js: direction lock after 8 px, released past 40% of 88 px = stays open). A vertical
+// move is left to the browser (touch-action: pan-y), a horizontal drag never clicks the row, a tap
+// on an open row only closes it, and one row is open in the whole app at a time; scrolling,
+// tapping elsewhere or Escape closes it. The action is hidden (not focusable, not read) while the
+// row is closed. onDelete owns the confirm dialog and the error message; it may return a promise:
+// while it runs the action shows "Deleting…" and is disabled, then the row closes (if it is still
+// there). canDelete false = the plain row, no gesture. Keyboard users keep the screens' own Delete.
+let openRowClose = null // close() of the one open row
+
+export function SwipeRow({ onDelete, deleteLabel = 'Delete', canDelete = true, className = '', children }) {
+  const [isOpen, setIsOpen] = useState(false)
+  const [drag, setDrag] = useState(null)      // offset while a horizontal drag is under way
+  const [busy, setBusy] = useState(false)
+  const [closing, setClosing] = useState(false) // keeps the action visible while the row slides shut
+  const closingTimer = useRef(null)
+  const rootRef = useRef(null)
+  const gesture = useRef(null)                // { id, x, y, start, lock }
+  const openRef = useRef(false)
+  const busyRef = useRef(false)
+  const swallow = useRef({ drag: false, wasOpen: false, timer: null })
+  const mounted = useRef(true)
+  const enabled = !!canDelete && typeof onDelete === 'function'
+
+  const close = useCallback(() => {
+    if (busyRef.current) return
+    openRef.current = false
+    gesture.current = null
+    setDrag(null)
+    setIsOpen(false)
+    setClosing(true)
+    clearTimeout(closingTimer.current)
+    closingTimer.current = setTimeout(() => { if (mounted.current) setClosing(false) }, 250)
+    if (openRowClose === close) openRowClose = null
+  }, [])
+
+  const open = useCallback(() => {
+    if (openRowClose && openRowClose !== close) openRowClose()
+    openRowClose = close
+    openRef.current = true
+    setDrag(null)
+    setIsOpen(true)
+  }, [close])
+
+  useEffect(() => {
+    mounted.current = true
+    const sw = swallow.current
+    return () => {
+      mounted.current = false
+      clearTimeout(sw.timer)
+      clearTimeout(closingTimer.current)
+      if (openRowClose === close) openRowClose = null
+    }
+  }, [close])
+
+  // A refresh that makes the row not deletable any more closes it.
+  useEffect(() => { if (!enabled) { busyRef.current = false; close() } }, [enabled, close])
+
+  // While open: scrolling, a press outside this row, or Escape closes it.
+  useEffect(() => {
+    if (!isOpen) return undefined
+    const onDown = (e) => { if (rootRef.current && !rootRef.current.contains(e.target)) close() }
+    const onScroll = () => close()
+    const onKey = (e) => { if (e.key === 'Escape') close() }
+    document.addEventListener('pointerdown', onDown, true)
+    document.addEventListener('scroll', onScroll, { capture: true, passive: true })
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true)
+      document.removeEventListener('scroll', onScroll, { capture: true })
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [isOpen, close])
+
+  // The click that follows a drag (or a tap on an open row) is swallowed. Armed per press and
+  // disarmed shortly after release, so a later keyboard click is never eaten.
+  const disarmSoon = () => {
+    const sw = swallow.current
+    clearTimeout(sw.timer)
+    sw.timer = setTimeout(() => { sw.drag = false; sw.wasOpen = false }, 400)
+  }
+
+  const onPointerDown = (e) => {
+    if (!enabled || busyRef.current) return
+    if (e.pointerType === 'mouse' && e.button !== 0) return
+    const sw = swallow.current
+    clearTimeout(sw.timer)
+    sw.drag = false
+    sw.wasOpen = openRef.current
+    gesture.current = { id: e.pointerId, x: e.clientX, y: e.clientY,
+      start: openRef.current ? -ACTION_WIDTH : 0, lock: null }
+  }
+
+  const onPointerMove = (e) => {
+    const g = gesture.current
+    if (!g || g.id !== e.pointerId) return
+    const dx = e.clientX - g.x
+    const dy = e.clientY - g.y
+    if (!g.lock) {
+      g.lock = swipeLock(dx, dy)
+      if (!g.lock) return
+      if (g.lock === 'y') { // a scroll: hands off (and an open row closes)
+        gesture.current = null
+        disarmSoon()
+        if (openRef.current) close()
+        return
+      }
+      swallow.current.drag = true
+      if (openRowClose && openRowClose !== close) openRowClose()
+      try { e.currentTarget.setPointerCapture(e.pointerId) } catch (_) { /* not supported */ }
+    }
+    setDrag(dragOffset(g.start, dx))
+  }
+
+  const onPointerUp = (e) => {
+    const g = gesture.current
+    if (!g || g.id !== e.pointerId) return
+    gesture.current = null
+    disarmSoon()
+    if (g.lock !== 'x') return // a tap: the click handler decides
+    if (settleOpen(dragOffset(g.start, e.clientX - g.x))) open()
+    else close()
+  }
+
+  const onPointerCancel = (e) => {
+    const g = gesture.current
+    if (!g || g.id !== e.pointerId) return
+    gesture.current = null
+    disarmSoon()
+    setDrag(null) // back to where it was
+  }
+
+  const onClickCapture = (e) => {
+    const sw = swallow.current
+    if (!sw.drag && !sw.wasOpen) return
+    e.preventDefault()
+    e.stopPropagation()
+    if (!sw.drag) close() // a tap on an open row only closes it
+    sw.drag = false
+    sw.wasOpen = false
+  }
+
+  const runDelete = async () => {
+    if (busyRef.current || !enabled) return
+    busyRef.current = true
+    setBusy(true)
+    try { await onDelete() } catch (_) { /* the caller shows its own error */ }
+    busyRef.current = false
+    if (!mounted.current) return
+    setBusy(false)
+    close()
+  }
+
+  const offset = drag !== null ? drag : (isOpen ? -ACTION_WIDTH : 0)
+  const shown = enabled && (offset !== 0 || busy || closing)
+  const contentClass = `swipe-row-content${drag !== null ? ' is-dragging' : ''}`
+  return (
+    <div ref={rootRef} className={className ? `swipe-row ${className}` : 'swipe-row'}>
+      {enabled && (
+        <button type="button" className={`swipe-action${shown ? '' : ' is-hidden'}`}
+          aria-label={deleteLabel} aria-hidden={shown ? undefined : 'true'} tabIndex={shown ? 0 : -1}
+          disabled={busy} aria-busy={busy || undefined} onClick={runDelete}>
+          <span className="swipe-action-circle"><Icon icon={Trash2} /></span>
+          <span className="swipe-action-text">{busy ? 'Deleting…' : 'Delete'}</span>
+        </button>
+      )}
+      <div className={contentClass}
+        style={offset ? { transform: `translateX(${offset}px)` } : undefined}
+        onPointerDown={enabled ? onPointerDown : undefined}
+        onPointerMove={enabled ? onPointerMove : undefined}
+        onPointerUp={enabled ? onPointerUp : undefined}
+        onPointerCancel={enabled ? onPointerCancel : undefined}
+        onClickCapture={enabled ? onClickCapture : undefined}>
+        {children}
+      </div>
+    </div>
   )
 }

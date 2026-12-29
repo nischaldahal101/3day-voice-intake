@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { fetchAdminConsultations } from '../lib/api.js'
-import { FP_FILTERS, FP_LABEL, SOURCE_LABEL, fmtDateTime, str } from '../lib/admin.js'
+import { deleteAdminConsultation, fetchAdminConsultations } from '../lib/api.js'
+import {
+  FP_FILTERS, FP_LABEL, SOURCE_LABEL, canDeleteConsultation, deleteConsultationPrompt, fmtDateTime, str,
+} from '../lib/admin.js'
 import { RefreshCw, RotateCw } from 'lucide-react'
-import { BackButton, Btn } from './ui.jsx'
+import { BackButton, Btn, SwipeRow } from './ui.jsx'
 
 const PAGE = 50
 
@@ -16,8 +18,9 @@ function cssToken(s) {
 }
 
 // Every consultation, newest first (the one "Consultations" list). Search by customer
-// name, filter by FieldPulse status; 50 per page.
-export default function AdminList({ onBack, onOpen, initial }) {
+// name, filter by FieldPulse status; 50 per page. Swipe a row left to delete it (same rule,
+// confirm and API call as AdminDetail's Delete; onDeleted = App's forgetDeletedJob).
+export default function AdminList({ onBack, onOpen, initial, isAdmin = null, onDeleted = null }) {
   const [q, setQ] = useState((initial && initial.q) || '')
   const [fp, setFp] = useState((initial && initial.fp) || '')
   const [offset, setOffset] = useState((initial && initial.offset) || 0)
@@ -26,6 +29,10 @@ export default function AdminList({ onBack, onOpen, initial }) {
   const [reload, setReload] = useState(0)
   const debounced = useRef(null)
   const [query, setQuery] = useState(q)
+  const [deleteNote, setDeleteNote] = useState(null)
+  const mounted = useRef(true)
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
+  useEffect(() => { setDeleteNote(null) }, [query, fp, offset]) // F-212: a new search / page clears the note
 
   // Debounce typing so every keystroke isn't a request.
   useEffect(() => {
@@ -49,6 +56,31 @@ export default function AdminList({ onBack, onOpen, initial }) {
   const total = data && Number.isFinite(data.total) ? data.total : 0
   const counts = (data && data.counts && typeof data.counts === 'object') ? data.counts : {}
   const open = (id) => onOpen(id, { q, fp, offset })
+
+  // Swipe Delete: confirm -> DELETE -> drop the row + refetch. 404 = already gone (same as the
+  // detail). 409 / 403 / 429: the server's message above the list; the row closes (SwipeRow).
+  const deleteRow = async (it) => {
+    if (!window.confirm(deleteConsultationPrompt(it.customer_name, it.created_at))) return
+    setDeleteNote(null)
+    try {
+      await deleteAdminConsultation(it.id)
+    } catch (e) {
+      if (!(e && e.status === 404)) {
+        if (mounted.current) {
+          setDeleteNote((e && e.message) || String(e))
+          setReload((n) => n + 1) // e.g. 409: show the current status
+        }
+        return
+      }
+    }
+    if (onDeleted) onDeleted(it.id)
+    if (!mounted.current) return
+    setData((cur) => (cur && Array.isArray(cur.items)
+      ? { ...cur, items: cur.items.filter((x) => !(x && x.id === it.id)),
+          total: Number.isFinite(cur.total) ? Math.max(0, cur.total - 1) : cur.total }
+      : cur))
+    setReload((n) => n + 1)
+  }
 
   // The restored page can be past the end (e.g. its last row was just
   // deleted): step back instead of showing an empty page.
@@ -94,6 +126,7 @@ export default function AdminList({ onBack, onOpen, initial }) {
       </div>
 
       <div className="admin-body">
+        {deleteNote && <p className="admin-note is-error" role="alert">Couldn&rsquo;t delete: {deleteNote}</p>}
         {error && (
           <div className="state error">
             <p><strong>Couldn&rsquo;t load consultations.</strong></p>
@@ -117,8 +150,10 @@ export default function AdminList({ onBack, onOpen, initial }) {
                 <span role="columnheader">Close</span>
               </div>
               {items.map((it) => (
+                <SwipeRow key={it.id} canDelete={canDeleteConsultation(it.status, isAdmin)}
+                  deleteLabel={`Delete consultation: ${str(it.customer_name) || 'No customer'}, ${fmtDateTime(it.created_at) || 'unknown date'}`}
+                  onDelete={() => deleteRow(it)}>
                 <button
-                  key={it.id}
                   className={`admin-tr admin-row${it.needs_attention ? ' is-attention' : ''}`}
                   role="row"
                   onClick={() => open(it.id)}
@@ -154,6 +189,7 @@ export default function AdminList({ onBack, onOpen, initial }) {
                     {typeof it.close_score === 'number' ? `${it.close_score}/10` : '—'}
                   </span>
                 </button>
+                </SwipeRow>
               ))}
             </div>
             <div className="admin-pager">

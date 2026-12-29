@@ -259,9 +259,9 @@ export default function App() {
     setAdminHash(`#admin/${jobId}`)
   }, [])
 
-  // After AdminDetail deleted a consultation: forget it locally (stored
-  // in-flight job, polling, a loaded result), then back to a fresh list.
-  const onAdminDeleted = useCallback((jobId) => {
+  // A consultation was deleted (AdminDetail's Delete or a swipe on the AdminList row):
+  // forget it locally (stored in-flight job, polling, a loaded result).
+  const forgetDeletedJob = useCallback((jobId) => {
     forgetJob(jobId)
     if (activeJobId === jobId) {
       stopPolling()
@@ -269,10 +269,15 @@ export default function App() {
       setPhase(null)
       setJobResult(null)
     }
+  }, [activeJobId, stopPolling])
+
+  // After AdminDetail deleted a consultation: forget it, then back to a fresh list.
+  const onAdminDeleted = useCallback((jobId) => {
+    forgetDeletedJob(jobId)
     setAdminJobId(null)
     setScreen('admin')
     replaceAdminHash('#admin')
-  }, [activeJobId, stopPolling])
+  }, [forgetDeletedJob])
 
   const leaveAdmin = useCallback(() => {
     clearAdminHash()
@@ -497,7 +502,8 @@ export default function App() {
         <ErrorScreen error={errorState} onRetry={retry} onHome={reset} />
       )}
       {screen === 'admin' && (
-        <AdminList onBack={leaveAdmin} onOpen={openAdminDetail} initial={adminListState} />
+        <AdminList onBack={leaveAdmin} onOpen={openAdminDetail} initial={adminListState}
+          isAdmin={isAdmin} onDeleted={forgetDeletedJob} />
       )}
       {screen === 'admin-detail' && adminJobId && (
         <AdminDetail key={adminJobId} jobId={adminJobId} onBack={openAdmin} onDeleted={onAdminDeleted}

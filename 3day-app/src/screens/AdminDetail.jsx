@@ -5,8 +5,8 @@ import {
   requestAdminSend,
 } from '../lib/api.js'
 import {
-  FP_LABEL, JOB_STATUS_LABEL, MODE_LABEL, SOURCE_LABEL, STEP_NAME, WRITE_STATUS_LABEL,
-  copyText, display, fieldPulsePlain, fmtDateTime, fmtEpoch, groupExtraction, isObj,
+  CONSULTATION_BUSY, FP_LABEL, JOB_STATUS_LABEL, MODE_LABEL, SOURCE_LABEL, STEP_NAME, WRITE_STATUS_LABEL,
+  copyText, deleteConsultationPrompt, display, fieldPulsePlain, fmtDateTime, fmtEpoch, groupExtraction, isObj,
   keyResults, pretty, str,
 } from '../lib/admin.js'
 import { RotateCw, Send, Trash2 } from 'lucide-react'
@@ -490,7 +490,7 @@ function TranscriptSection({ d }) {
 
 // ---- Delete (our database only; FieldPulse is never touched) ----------------------
 
-const BUSY = new Set(['queued', 'processing'])
+const BUSY = CONSULTATION_BUSY
 
 function DeleteSection({ d, onDelete, deleting, deleteNote, sending, isAdmin }) {
   const busy = BUSY.has(d.status)
@@ -697,14 +697,7 @@ export default function AdminDetail({ jobId, onBack, onDeleted, isAdmin = null }
 
   const onDelete = async () => {
     if (!d || isAdmin === false) return
-    const ok = window.confirm(
-      'Delete this consultation?\n\n' +
-      `Customer: ${str(d.customer_name) || 'No customer linked'}\n` +
-      `Date: ${fmtDateTime(d.created_at) || 'unknown'}\n\n` +
-      'This permanently removes it from this app: transcript, extracted details, FieldPulse ' +
-      'step records and the audio recording. It cannot be undone.\n\n' +
-      'FieldPulse is NOT changed. Anything already sent to FieldPulse (comment, task) stays there.',
-    )
+    const ok = window.confirm(deleteConsultationPrompt(d.customer_name, d.created_at))
     if (!ok) return
     setDeleting(true)
     setDeleteNote(null)
