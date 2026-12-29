@@ -5,19 +5,17 @@ import {
 } from '../lib/api.js'
 import { fmtDateTime, isObj, str } from '../lib/admin.js'
 import {
-  DASH, DOC_STATUS_LABEL, canDeleteDocument, deleteDocumentPrompt, docTypeLabel, isReading, money,
-  onyxOrderView, qty, textOr,
+  DASH, DOC_STATUS_LABEL, NO_COST, canDeleteDocument, deleteDocumentPrompt, docTypeLabel, isReading, money,
+  onyxOrderView, qty, textOr, unitPriceText,
 } from '../lib/documents.js'
 import { FillCard, FillDetails, useEstimateFill } from './FillEstimate.jsx'
 import { ChevronRight, RotateCw, Trash2 } from 'lucide-react'
-import { BackButton, Btn, Icon, Section } from './ui.jsx'
+import { BackButton, Btn, Icon, ItemRow, ItemRows, Section } from './ui.jsx'
 
 const REFRESH_MS = 5000
 // An earlier (O2) fill made from this document; new fills are made on the customer page (O3).
-const ONYX_FILL_INTRO = 'Earlier fill from this document (new fills are made on the customer page): the shower line ' +
-  '(base and wall details, your kit cost) and the accessories line (every add-on, their total cost). It ' +
-  'never changes the customer price, quantities or the total, and never adds lines. Nothing changes ' +
-  'until you press Apply.'
+// UI-3: one line (the Apply / Undo confirms say what changes).
+const ONYX_FILL_INTRO = 'Earlier fill from this document. New fills are made on the customer page.'
 const CHECK_LABEL = { warn: 'Warning', ok: 'OK', info: 'Note' }
 
 function Field({ label, value }) {
@@ -94,7 +92,9 @@ function PlainCard({ title, children }) {
   )
 }
 
-// `fold`: the main lines table is a Section (C1b); the copy inside troubleshooting stays a plain card.
+// `fold`: the main lines list is a Section (C1b); the copy inside troubleshooting stays a plain card.
+// UI-1 (2026-12-29): one phone row per line: name + line total, then "Part # · Qty 2 ea · $199.00
+// each · details · notes" (empty values left out).
 function Lines({ lines, fold = false }) {
   const list = Array.isArray(lines) ? lines.filter(isObj) : []
   const Wrap = fold ? Section : PlainCard
@@ -103,31 +103,23 @@ function Lines({ lines, fold = false }) {
       {!list.length ? (
         <p className="admin-note">No product lines.</p>
       ) : (
-        <div className="doc-lines-wrap">
-          <table className="doc-lines">
-            <thead>
-              <tr>
-                <th>Part #</th><th>Name</th><th>Details</th><th>Notes</th>
-                <th className="num">Qty</th><th>Unit</th>
-                <th className="num">Unit price</th><th className="num">Line total</th>
-              </tr>
-            </thead>
-            <tbody>
-              {list.map((l, i) => (
-                <tr key={i}>
-                  <td data-label="Part #">{textOr(l.part_number)}</td>
-                  <td data-label="Name">{textOr(l.name)}</td>
-                  <td data-label="Details">{textOr(l.details)}</td>
-                  <td data-label="Notes">{textOr(l.notes)}</td>
-                  <td data-label="Qty" className="num">{qty(l.quantity)}</td>
-                  <td data-label="Unit">{textOr(l.unit)}</td>
-                  <td data-label="Unit price" className="num">{money(l.unit_price)}</td>
-                  <td data-label="Line total" className="num">{money(l.line_total)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <ItemRows label="Lines">
+          {list.map((l, i) => {
+            const name = str(l.name)
+            const total = typeof l.line_total === 'number' && Number.isFinite(l.line_total)
+            const q = typeof l.quantity === 'number' && Number.isFinite(l.quantity)
+              ? `Qty ${qty(l.quantity)}${str(l.unit) ? ` ${str(l.unit)}` : ''}` : null
+            return (
+              <ItemRow key={i} title={name || str(l.part_number) || 'Line'}
+                amount={total ? money(l.line_total) : unitPriceText(l.unit_price, l.quantity)}
+                meta={[name ? str(l.part_number) : null, q,
+                  // F-219: the unit price whenever it says something the total doesn't (qty 1 with a
+                  // different total, or no quantity); hidden only when it equals the line total.
+                  total && typeof l.unit_price === 'number' && Number.isFinite(l.unit_price) && l.unit_price !== l.line_total
+                    ? `${money(l.unit_price)} each` : null, str(l.details), str(l.notes)]} />
+            )
+          })}
+        </ItemRows>
       )}
     </Wrap>
   )
@@ -163,51 +155,30 @@ function OnyxOrder({ v }) {
       <ul className="doc-checks">
         <li className={`doc-check doc-check-${note.level}`}>{note.text}</li>
       </ul>
-      <div className="doc-lines-wrap">
-        <table className="doc-lines">
-          <thead>
-            <tr>
-              <th>#</th><th>Item</th><th>Color / details</th><th className="num">Qty</th>
-              <th className="num">Cost</th><th>Type</th>
-            </tr>
-          </thead>
-          <tbody>
-            {v.kits.map((k, i) => (
-              <tr key={`k${i}`}>
-                <td data-label="#">{k.number || DASH}</td>
-                <td data-label="Item">
-                  <strong>{k.title}</strong>
-                  {k.parts.length > 0 && (
-                    <details className="admin-fold">
-                      <summary>{k.parts.length} part(s) included in the kit</summary>
-                      <ul className="admin-note">
-                        {k.parts.map((p, j) => <li key={j}>{p}</li>)}
-                      </ul>
-                    </details>
-                  )}
-                </td>
-                <td data-label="Color / details">{k.summary}</td>
-                <td data-label="Qty" className="num">1 kit</td>
-                <td data-label="Cost" className="num">{k.cost}</td>
-                <td data-label="Type">{k.type}</td>
-              </tr>
-            ))}
-            {v.items.map((it, i) => (
-              <tr key={`i${i}`}>
-                <td data-label="#">{it.number || DASH}</td>
-                <td data-label="Item">{it.title}{it.itemNo ? ` (${it.itemNo})` : ''}</td>
-                <td data-label="Color / details">{it.colorFinish}</td>
-                <td data-label="Qty" className="num">{it.qty}</td>
-                <td data-label="Cost" className="num">
-                  {it.cost}
-                  {it.perPieceUnclear && <div className="admin-note">for all {it.qty}? check per piece</div>}
-                </td>
-                <td data-label="Type">{it.type}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      {/* UI-1: kits then add-ons as phone rows; a kit's parts stay folded inside its row. */}
+      {(v.kits.length > 0 || v.items.length > 0) && (
+        <ItemRows label="Kits and add-ons">
+          {v.kits.map((k, i) => (
+            <ItemRow key={`k${i}`} title={k.title} amount={k.cost !== NO_COST ? k.cost : null}
+              meta={['1 kit', k.summary, k.type]} flags={[k.cost === NO_COST ? NO_COST : null]}>
+              {k.parts.length > 0 && (
+                <details className="admin-fold">
+                  <summary>{k.parts.length} {k.parts.length === 1 ? 'part' : 'parts'} included in the kit</summary>
+                  <ul className="admin-note">
+                    {k.parts.map((p, j) => <li key={j}>{p}</li>)}
+                  </ul>
+                </details>
+              )}
+            </ItemRow>
+          ))}
+          {v.items.map((it, i) => (
+            <ItemRow key={`i${i}`} title={it.title} amount={it.cost !== NO_COST ? it.cost : null}
+              meta={[it.itemNo, it.colorFinish, it.qty !== DASH ? `Qty ${it.qty}` : null, it.type]}
+              flags={[it.cost === NO_COST ? NO_COST : null,
+                it.perPieceUnclear ? `Cost for all ${it.qty}? Check per piece` : null]} />
+          ))}
+        </ItemRows>
+      )}
       {!v.kits.length && !v.items.length && (
         <p className="admin-note">No kits or add-ons were read from this order.</p>
       )}

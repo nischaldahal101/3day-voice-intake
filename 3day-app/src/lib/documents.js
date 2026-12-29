@@ -68,6 +68,77 @@ export function count(v) {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null
 }
 
+// --- Phone rows (vendor documents UI-1, 2026-12-29) ----------------------------------------
+
+// "Qty 2" (a known quantity), else null (left out of the row).
+export function qtyMeta(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? `Qty ${qty(v)}` : null
+}
+
+// The price on the right of a row: "$199.00", "$199.00 each" when more than one, else null.
+export function unitPriceText(unitPrice, quantity) {
+  if (typeof unitPrice !== 'number' || !Number.isFinite(unitPrice)) return null
+  const many = typeof quantity === 'number' && Number.isFinite(quantity) && quantity > 1
+  return many ? `${money(unitPrice)} each` : money(unitPrice)
+}
+
+// A flag as plain words. The server sends words already ("No price yet"); a raw key that slips
+// through ("special_order") becomes "Special order" instead of showing the key.
+export function flagLabel(f) {
+  if (typeof f !== 'string' || !f.trim()) return null
+  const t = f.trim()
+  if (!/^[a-z0-9]+(_[a-z0-9]+)+$/.test(t)) return t
+  const w = t.replace(/_/g, ' ')
+  return w.charAt(0).toUpperCase() + w.slice(1)
+}
+
+// UI-2: the folded "Material list" header line: "5 items · $2,537.12". The total = quantity x
+// unit price of every line that has both (exact cents); lines without them are counted, not guessed:
+// "5 items · $2,197.12 + 1 without a price". No lines = "No items".
+export function materialListSummary(preview) {
+  const p = preview && typeof preview === 'object' ? preview : {}
+  const lines = (Array.isArray(p.sections) ? p.sections : [])
+    .filter((sec) => sec && typeof sec === 'object' && Array.isArray(sec.lines))
+    .flatMap((sec) => sec.lines.filter((l) => l && typeof l === 'object'))
+  if (!lines.length) return 'No items'
+  let cents = 0
+  let priced = 0
+  for (const l of lines) {
+    const u = l.unit_price
+    const q = l.quantity
+    if (typeof u === 'number' && Number.isFinite(u) && typeof q === 'number' && Number.isFinite(q)) {
+      cents += Math.round(u * q * 100)
+      priced += 1
+    }
+  }
+  const n = `${lines.length} item${lines.length === 1 ? '' : 's'}`
+  if (!priced) return n
+  const total = money(cents / 100)
+  const missing = lines.length - priced
+  return `${n} \u00b7 ${total}${missing ? ` + ${missing} without a price` : ''}`
+}
+
+const SHORT_DATE = { month: 'short', day: 'numeric' }
+
+// UI-3: a document named in a warning: "Onyx Collection order · Dec 20" (vendor + type + upload
+// day; the year only when it isn't this year) from the customer page's document row. Without a
+// read vendor or a date: the file name, `truncate` = true (the screen cuts it with an ellipsis in
+// CSS, never mid-word in the text). `now` is for tests.
+export function shortDocName(doc, filename, now = new Date()) {
+  const d = doc && typeof doc === 'object' ? doc : {}
+  const vendor = typeof d.vendor === 'string' && d.vendor.trim() ? d.vendor.trim() : null
+  const at = typeof d.created_at === 'string' ? new Date(d.created_at) : null
+  if (vendor && at && !Number.isNaN(at.getTime())) {
+    const opts = at.getFullYear() === now.getFullYear() ? SHORT_DATE : { ...SHORT_DATE, year: 'numeric' }
+    const type = typeof d.document_type === 'string' && DOC_TYPE_LABEL[d.document_type]
+      ? ` ${DOC_TYPE_LABEL[d.document_type].toLowerCase()}` : ''
+    return { text: `${vendor}${type} \u00b7 ${at.toLocaleDateString('en-US', opts)}`, truncate: false }
+  }
+  const f = typeof filename === 'string' && filename.trim() ? filename.trim()
+    : (typeof d.filename === 'string' && d.filename.trim() ? d.filename.trim() : 'a document')
+  return { text: f, truncate: f !== 'a document' }
+}
+
 // FieldPulse status of a customer's combined vendor list (documents_panel.list_status).
 export const LIST_STATUS_LABEL = {
   not_sent: 'Not sent',

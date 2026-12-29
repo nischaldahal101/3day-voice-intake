@@ -188,9 +188,9 @@ export function fillBusy(f) {
 
 // Plain words for the plan's flags.
 export const FLAG_TEXT = {
-  quantity_differs: 'The cart quantity differs from the estimate line (quantity not changed)',
-  kept_text: 'Your text on this line was kept; the product was added below it',
-  no_price: 'No price in the cart, so your cost was not changed',
+  quantity_differs: 'Quantity differs from the estimate (not changed)',
+  kept_text: 'Your text kept; ours added below',
+  no_price: 'No price, so your cost is unchanged',
   already_filled: 'Already filled in',
   remembered: 'Placed like last time',
 }
@@ -215,6 +215,44 @@ export function estimateLabel(est) {
   const bits = [typeof est.status === 'string' ? est.status : null, est.total != null ? cartMoney(String(est.total)) : null]
     .filter((b) => b && b !== DASH)
   return bits.length ? `${title} (${bits.join(', ')})` : title
+}
+
+// UI-3: the Fill card's subtitle: "Master Bath Remodel Estimate · Accepted · $24,850.50", or null.
+export function estimateLine(est) {
+  if (!est || typeof est !== 'object') return null
+  const title = typeof est.title === 'string' && est.title.trim() ? est.title.trim() : `Estimate ${est.id ?? ''}`.trim()
+  const status = typeof est.status === 'string' && est.status.trim() ? est.status.trim() : null
+  const total = est.total != null ? cartMoney(String(est.total)) : null
+  return [title, status, total && total !== DASH ? total : null].filter(Boolean).join(' \u00b7 ')
+}
+
+// UI-3: the write mode in plain words (only when it matters: live = nothing shown).
+export const FILL_MODE_NOTE = {
+  dry_run: 'Dry run: nothing is sent.',
+  test_customer_only: 'Test mode: only the test customer is changed.',
+  off: 'Writing is off: nothing is sent.',
+}
+export function fillModeNote(mode) {
+  return (typeof mode === 'string' && FILL_MODE_NOTE[mode]) || null
+}
+
+// UI-3: the server's commission notice (fieldpulse_sync.FILL_COMMISSION_NOTE) as one short line;
+// any other notice is shown as sent.
+export const COMMISSION_NOTICE = 'FieldPulse will set a commission recipient when the estimate is saved.'
+export function fillNoticeText(notice) {
+  const t = typeof notice === 'string' ? notice.trim() : ''
+  if (!t) return null
+  return t === COMMISSION_NOTICE ? 'FieldPulse will set the commission recipient on save.' : t
+}
+
+// UI-15: the preview message without its "Preview ready" opening (the pill already says it):
+// "Preview ready: 1 product needs you to pick its line." -> "1 product needs you to pick its line."
+// Only the opening is cut; every other word (and every other message) is shown as sent.
+export function fillMessageText(message) {
+  const t = typeof message === 'string' ? message.trim() : ''
+  const m = /^Preview ready[:.]\s*(\S[\s\S]*)$/.exec(t)
+  if (!m) return t || null
+  return m[1].charAt(0).toUpperCase() + m[1].slice(1)
 }
 
 // "Testbrand TB-100 (Master Bath)".

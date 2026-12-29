@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowLeft, Trash2 } from 'lucide-react'
 import { ACTION_WIDTH, dragOffset, settleOpen, swipeLock } from '../lib/swipe.js'
 import { groupByDate } from '../lib/infiniteList.js'
+import { cleanMeta } from '../lib/format.js'
 
 // C1 (2026-12-02): the one place screens get icons from. Icons are Lucide (lucide-react, ISC),
 // imported by name so the build keeps only the ones used. Every icon is decorative: aria-hidden,
@@ -48,15 +49,68 @@ export function BackButton({ onClick, disabled }) {
 // readers for free), OPEN by default. The summary row holds the title + status badge only: buttons are
 // never put inside a <summary> (nested interactive content); `actions` sit right under it, first thing
 // in the body. React sets `open` only from `defaultOpen`, so re-renders (polling) keep the user's choice.
-export function Section({ title, badge = null, actions = null, defaultOpen = true, className = '', children }) {
+// `summary` (2026-12-29): one muted line under the title, readable while the card is folded
+// ("5 items · $2,537.12", the estimate's name). Without it the summary row is exactly as before.
+export function Section({ title, badge = null, summary = null, actions = null, defaultOpen = true, className = '', children }) {
+  const head = <h3 className="admin-card-title fold-title">{title}{badge}</h3>
   return (
     <details className={className ? `admin-card fold-card ${className}` : 'admin-card fold-card'} open={defaultOpen}>
       <summary className="fold-summary">
-        <h3 className="admin-card-title fold-title">{title}{badge}</h3>
+        {summary ? <span className="fold-head">{head}<span className="fold-sub">{summary}</span></span> : head}
       </summary>
       {actions ? <div className="card-actions fold-actions">{actions}</div> : null}
       {children}
     </details>
+  )
+}
+
+// ---- Phone rows (vendor documents UI-1, 2026-12-29) -----------------------------------------
+// The ONE row pattern for item lists (material list, Onyx order, document lines, Fill card), like
+// iPhone Reminders / Wallet, at every width:
+//   line 1 = title (semibold) + amount right-aligned; line 2 = muted meta joined by " · " (empty
+//   values left out: lib/format.cleanMeta, no "—", no per-cell labels); flags = small amber pills;
+//   `children` = anything under it (a fold, a select, old / new text); `trailing` = one 44 px button.
+// <ItemRows label="Onyx Collection"><ItemRow title=… amount=… meta={[sku, 'Qty 2']} flags={[…]} /></ItemRows>
+export function ItemRows({ label, children, className = '' }) {
+  return <ul className={className ? `item-rows ${className}` : 'item-rows'} aria-label={label}>{children}</ul>
+}
+
+export function ItemRow({ title, amount = null, meta = [], flags = [], trailing = null, children }) {
+  const bits = cleanMeta(meta)
+  const pills = cleanMeta(flags)
+  const hasAmount = amount !== null && amount !== undefined && amount !== '' && amount !== false
+  return (
+    <li className="item-row">
+      <div className="item-row-main">
+        <div className="item-row-line1">
+          <span className="item-row-title">{title}</span>
+          {hasAmount && <span className="item-row-amount">{amount}</span>}
+        </div>
+        {bits.length > 0 && (
+          <div className="item-row-meta">
+            {bits.map((b, i) => <span key={i}>{i > 0 ? ' \u00b7 ' : ''}{b}</span>)}
+          </div>
+        )}
+        {pills.length > 0 && (
+          <div className="item-row-flags">{pills.map((f, i) => <span key={i} className="item-flag">{f}</span>)}</div>
+        )}
+        {children}
+      </div>
+      {trailing ? <div className="item-row-trailing">{trailing}</div> : null}
+    </li>
+  )
+}
+
+// UI-2: a round 44 px action link with a caption under it, like Contacts' call / mail / map.
+// `label` is what VoiceOver reads (e.g. "Call (555) 010-2030"); the caption is short visible text.
+export function RoundLink({ icon, label, caption, href, external = false }) {
+  if (!href) return null
+  return (
+    <a className="round-link" href={href} aria-label={label}
+      {...(external ? { target: '_blank', rel: 'noopener noreferrer' } : {})}>
+      <span className="round-link-circle"><Icon icon={icon} /></span>
+      <span className="round-link-text" aria-hidden="true">{caption}</span>
+    </a>
   )
 }
 

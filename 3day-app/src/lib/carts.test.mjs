@@ -99,7 +99,7 @@ test('E4 (history) labels and E6 fill labels, busy, texts, prompts', () => {
   assert.equal(fillBusy({ state: 'working' }), true)
   assert.equal(fillBusy({ state: 'preview', busy: false }), false)
   assert.equal(fillBusy(null), false)
-  assert.deepEqual(flagTexts(['no_price', 'odd', 3]), ['No price in the cart, so your cost was not changed', 'odd'])
+  assert.deepEqual(flagTexts(['no_price', 'odd', 3]), ['No price, so your cost is unchanged', 'odd'])
   assert.equal(costChangeText('300.00', '412.50', true), '$300.00 → $412.50')
   assert.equal(costChangeText('300.00', '300.00', false), '$300.00')
   assert.equal(costChangeText(null, null, false), '—')

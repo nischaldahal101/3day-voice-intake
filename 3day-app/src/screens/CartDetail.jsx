@@ -15,9 +15,8 @@ import { BackButton, Btn, Section } from './ui.jsx'
 
 const POLL_MS = 3000
 const MAX_POLLS = 40 // ~2 min while the automatic match runs
-const CART_INTRO = 'Fills in your estimate in FieldPulse from this cart: the line text (brand, model, color) and ' +
-  'your cost (\u201cmy price\u201d). It never changes the customer price, quantities or the total, and never ' +
-  'adds lines. Nothing changes until you press Apply.'
+// UI-3: one line (the Apply confirm says what changes and what never does).
+const CART_INTRO = 'Fills your estimate\u2019s line text and my price from this cart.'
 
 function Field({ label, value }) {
   return (

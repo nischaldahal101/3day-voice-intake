@@ -6,52 +6,70 @@ import {
 import { fmtDateTime, isObj, str } from '../lib/admin.js'
 import {
   DASH, DOC_STATUS_LABEL, canDeleteDocument, count, customerPageNeedsRefresh, deleteDocumentPrompt,
-  docTypeLabel, listStatusLabel, money, qty, textOr,
+  docTypeLabel, flagLabel, listStatusLabel, materialListSummary, qtyMeta, shortDocName, textOr, unitPriceText,
 } from '../lib/documents.js'
 import { FillCard, FillDetails, useEstimateFill } from './FillEstimate.jsx'
 import { EMAIL_RE, telHref } from './CustomerProfileCard.jsx'
-import { formatCustomerDate } from '../lib/format.js'
-import { ArrowLeft, RefreshCw, RotateCw, Send, Trash2, Undo2, Upload } from 'lucide-react'
-import { BackButton, Btn, IconButton, Section, SwipeRow } from './ui.jsx'
+import { formatCustomerDate, mapsHref } from '../lib/format.js'
+import { ArrowLeft, Mail, MapPin, Phone, RefreshCw, RotateCw, Send, Trash2, Undo2, Upload, X } from 'lucide-react'
+import { BackButton, Btn, IconButton, ItemRow, ItemRows, RoundLink, Section, SwipeRow } from './ui.jsx'
 
 const REFRESH_MS = 5000
 const SEND_POLL_MS = 3000
 const SEND_POLL_MAX = 40 // ~2 min waiting for the worker to record the send / list rebuild
-const ONYX_FILL_INTRO = "Fills your estimate's shower and accessories lines from the Onyx orders " +
-  'above. Nothing changes until you press Apply.'
+// UI-3: one line (the Apply confirm says what changes and that nothing changes before it).
+const ONYX_FILL_INTRO = 'Fills the shower and accessories lines from the Onyx orders.'
 
 // O3: every document whose job name doesn't match the customer, as one warning (or null).
-function jobNameWarning(list) {
+// UI-3: shortened, never removed; each document by a short name ("Onyx Collection order · Dec 20",
+// from its row on this page), else its file name cut with an ellipsis by CSS (full name on hover / VoiceOver).
+function jobNameWarning(list, docs) {
   const w = Array.isArray(list) ? list.filter(isObj) : []
   if (!w.length) return null
-  const names = w.map((x) => str(x.filename) || str(x.document_id)).filter(Boolean).join(', ')
-  return `The job name on ${w.length === 1 ? 'this document' : 'these documents'} doesn't match ` +
-    `the customer: ${names}. Check they belong to this customer.`
+  const rows = Array.isArray(docs) ? docs.filter(isObj) : []
+  const names = w.map((x) => {
+    const n = shortDocName(rows.find((r) => r.id === x.document_id), str(x.filename) || str(x.document_id))
+    return n.truncate ? <span className="short-name" title={n.text}>{n.text}</span> : n.text
+  })
+  return (
+    <>
+      <strong>Job name doesn&rsquo;t match</strong> on{' '}
+      {names.map((n, i) => <span key={i}>{i > 0 ? ', ' : ''}{n}</span>)}. Check {w.length === 1 ? 'it is' : 'they are'} this customer&rsquo;s.
+    </>
+  )
 }
 
 function cssToken(s) {
   return String(s || '').replace(/[^a-z_]/g, '')
 }
 
-// O3 UI: name + phone / email / address on one compact row (ids live in troubleshooting).
+// UI-2 (2026-12-29): name, company / address as ONE muted line, then round 44 px Call / Email / Map
+// links like Contacts (only those with data; ids live in troubleshooting). Same link rules as
+// CustomerProfileCard (F-156): extensions never dialled; a phone with no digits or an email that isn't
+// one can't be a link, so it stays readable as text in the muted line (nothing is lost).
 function CustomerHeader({ customer, fallback }) {
   const c = isObj(customer) ? customer : {}
   const name = str(c.display_name) || `${str(c.first_name) || ''} ${str(c.last_name) || ''}`.trim() || fallback
-  // Same link rules as CustomerProfileCard (F-156): extensions never dialled, no digits = plain text.
   const phone = str(c.phone) && str(c.phone).trim()
   const email = str(c.email) && str(c.email).trim()
-  const tel = phone && telHref(phone)
+  const address = str(c.address) && str(c.address).trim()
+  const tel = phone ? telHref(phone) : null
+  const mail = email && EMAIL_RE.test(email) ? `mailto:${email}` : null
+  const map = mapsHref(address)
   const company = str(c.company_name) && str(c.company_name).trim()
-  const bits = [
-    phone && (tel ? <a key="p" href={tel}>{phone}</a> : <span key="p">{phone}</span>),
-    email && (EMAIL_RE.test(email) ? <a key="e" href={`mailto:${email}`}>{email}</a> : <span key="e">{email}</span>),
-    str(c.address) && <span key="a">{str(c.address)}</span>,
-  ].filter(Boolean)
+  const line = [company && company !== name ? company : null, address, phone && !tel ? phone : null,
+    email && !mail ? email : null].filter(Boolean).join(' \u00b7 ')
   return (
-    <div className="admin-card">
+    <div className="admin-card cust-head">
       <h2 className="cust-head-name">{name}</h2>
-      {company && company !== name && <p className="cust-head-company">{company}</p>}
-      {bits.length > 0 && <div className="cust-head-row">{bits}</div>}
+      {line && <p className="cust-head-line">{line}</p>}
+      {(tel || mail || map) && (
+        <div className="cust-head-actions">
+          <RoundLink icon={Phone} href={tel} caption="Call" label={`Call ${phone}`} />
+          <RoundLink icon={Mail} href={mail} caption="Email" label={`Email ${email}`} />
+          <RoundLink icon={MapPin} href={map} caption="Map" label={`Show ${address} in Maps`} external />
+        </div>
+      )}
     </div>
   )
 }
@@ -127,6 +145,8 @@ function Documents({ docs, onOpen, onDelete, deletingId, rowErrors, isAdmin, onU
 }
 
 // O3 UI: the "Vendor materials" list and its FieldPulse status in ONE card (it is what Send sends).
+// UI-1/UI-2 (2026-12-29): folded by default; the header still shows the count + total and the status
+// pill; each line is one phone row (name + price, then "SKU · Qty 2 · description", flags as pills, ✕).
 function MaterialList({ preview, fp, onSend, onRefresh, sending, sendNote, isAdmin, onRemove, onRestore,
   itemBusy, itemNote }) {
   const p = isObj(preview) ? preview : {}
@@ -136,7 +156,7 @@ function MaterialList({ preview, fp, onSend, onRefresh, sending, sendNote, isAdm
   const sections = Array.isArray(p.sections) ? p.sections.filter(isObj) : []
   const removed = Array.isArray(p.removed) ? p.removed.filter((r) => isObj(r) && str(r.key)) : []
   return (
-    <Section title="Material list"
+    <Section title="Material list" defaultOpen={false} summary={materialListSummary(p)}
       badge={(
         <span className={`pill fp-list fp-list-${cssToken(f.status) || 'not_sent'}`}>
           {listStatusLabel(f.status)}
@@ -164,46 +184,26 @@ function MaterialList({ preview, fp, onSend, onRefresh, sending, sendNote, isAdm
       {!sections.length && <p className="admin-note">No lines yet.</p>}
       {sections.map((sec, si) => {
         const lines = Array.isArray(sec.lines) ? sec.lines.filter(isObj) : []
+        const vendor = str(sec.vendor) || 'Other'
         return (
           <div key={si}>
-            <h4 className="doc-section-title">{str(sec.vendor) || 'Other'} ({lines.length})</h4>
-            <div className="doc-lines-wrap">
-              <table className="doc-lines">
-                <thead>
-                  <tr>
-                    <th>Item</th><th>SKU</th><th className="num">Qty</th>
-                    <th className="num">Unit price</th><th>Flags</th><th>Description</th>
-                    {onRemove && <th aria-label="Remove" />}
-                  </tr>
-                </thead>
-                <tbody>
-                  {lines.map((l, i) => {
-                    const flags = Array.isArray(l.flags) ? l.flags.filter((x) => typeof x === 'string') : []
-                    return (
-                      <tr key={i}>
-                        <td data-label="Item">{textOr(l.title)}</td>
-                        <td data-label="SKU">{textOr(l.sku)}</td>
-                        <td data-label="Qty" className="num">{qty(l.quantity)}</td>
-                        <td data-label="Unit price" className="num">{money(l.unit_price)}</td>
-                        <td data-label="Flags">
-                          {flags.length ? flags.map((x) => <span key={x} className="doc-flag">{x}</span>) : DASH}
-                        </td>
-                        <td data-label="Description">{textOr(l.description)}</td>
-                        {onRemove && (
-                          <td data-label="Remove">
-                            {Array.isArray(l.keys) && l.keys.length > 0 && (
-                              <IconButton icon={Trash2} className="btn btn-tertiary doc-remove" disabled={itemBusy}
-                                label={`Remove ${str(l.title) || 'item'} from the estimate and list`}
-                                onClick={() => onRemove(l.keys, str(l.title))} />
-                            )}
-                          </td>
-                        )}
-                      </tr>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <h4 className="doc-section-title">{vendor} ({lines.length})</h4>
+            <ItemRows label={vendor}>
+              {lines.map((l, i) => {
+                const flags = Array.isArray(l.flags) ? l.flags.map(flagLabel) : []
+                const title = str(l.title) || str(l.sku) || 'Item'
+                return (
+                  <ItemRow key={i} title={title}
+                    amount={unitPriceText(l.unit_price, l.quantity) || <span className="item-row-none">No price</span>}
+                    meta={[str(l.title) ? str(l.sku) : null, qtyMeta(l.quantity), str(l.description)]} flags={flags}
+                    trailing={onRemove && Array.isArray(l.keys) && l.keys.length > 0 ? (
+                      <IconButton icon={X} className="btn btn-tertiary doc-remove" disabled={itemBusy}
+                        label={`Remove ${title} from the estimate and list`}
+                        onClick={() => onRemove(l.keys, str(l.title))} />
+                    ) : null} />
+                )
+              })}
+            </ItemRows>
           </div>
         )
       })}
@@ -212,19 +212,17 @@ function MaterialList({ preview, fp, onSend, onRefresh, sending, sendNote, isAdm
         <details className="admin-fold">
           <summary>Removed ({removed.length})</summary>
           <p className="admin-note">Left out of the estimate fill and the material list. The documents are unchanged.</p>
-          <ul className="doc-checks">
+          <ItemRows label="Removed items">
             {removed.map((r) => (
-              <li key={r.key} className="doc-check doc-check-info">
-                {str(r.title) || str(r.sku) || r.key}{str(r.filename) ? ` (${str(r.filename)})` : ''}{' '}
-                {onRestore && (
+              <ItemRow key={r.key} title={str(r.title) || str(r.sku) || r.key} meta={[str(r.filename)]}
+                trailing={onRestore ? (
                   <Btn icon={Undo2} className="btn btn-tertiary" disabled={itemBusy} onClick={() => onRestore(r.key)}
                     aria-label={`Put back ${str(r.title) || str(r.sku) || 'item'}`}>
                     Put back
                   </Btn>
-                )}
-              </li>
+                ) : null} />
             ))}
-          </ul>
+          </ItemRows>
         </details>
       )}
     </Section>
@@ -243,6 +241,9 @@ function Troubleshooting({ d }) {
         <h3 className="admin-card-title">Ids</h3>
         <dl className="admin-fields">
           <div className="admin-field"><dt>FieldPulse customer id</dt><dd>{textOr(str(c.id) || str(d.customer_id))}</dd></div>
+          {/* UI-14: readable (and copyable) here; the header only has the round Call / Email links. */}
+          {str(c.phone) && <div className="admin-field"><dt>Phone</dt><dd>{str(c.phone)}</dd></div>}
+          {str(c.email) && <div className="admin-field"><dt>Email</dt><dd>{str(c.email)}</dd></div>}
           {formatCustomerDate(str(c.created_at)) && (
             <div className="admin-field"><dt>Customer since</dt><dd>{formatCustomerDate(str(c.created_at))}</dd></div>
           )}
@@ -301,7 +302,7 @@ export function DocumentCustomerBody({
           onCheck={fill.onCheck} onChoose={fill.onChoose} onApply={fill.onApply} onUndo={fill.onUndo}
           onRefresh={fill.onRefresh} intro={ONYX_FILL_INTRO}
           blocked={str(d.fill.apply_blocked) || null}
-          warning={jobNameWarning(d.job_name_warnings)}
+          warning={jobNameWarning(d.job_name_warnings, d.documents)}
           applyNote={notAdmin ? ADMIN_ONLY_NOTE : null} />
       )}
       <MaterialList preview={d.preview} fp={d.fieldpulse} onSend={onSend} onRefresh={onRefresh}

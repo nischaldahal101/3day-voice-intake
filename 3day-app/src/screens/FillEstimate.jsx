@@ -5,11 +5,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { fmtDateTime, isObj, str } from '../lib/admin.js'
 import {
-  DASH, applyPrompt, autoFillWait, costChangeText, estimateLabel, fillStateLabel, fillWait, fillWaitStep,
-  fixByHandText, flagTexts, lineLabel, lineOptions, productLabel, typeGuessText, undoPrompt, waitKey,
+  DASH, applyPrompt, autoFillWait, costChangeText, estimateLabel, estimateLine, fillMessageText, fillModeNote, fillNoticeText,
+  fillStateLabel, fillWait, fillWaitStep, fixByHandText, flagTexts, lineLabel, lineOptions, productLabel,
+  typeGuessText, undoPrompt, waitKey,
 } from '../lib/carts.js'
 import { CheckCircle2, RefreshCw, RotateCw, Undo2 } from 'lucide-react'
-import { Btn, Section } from './ui.jsx'
+import { Btn, ItemRow, ItemRows, Section } from './ui.jsx'
 
 const POLL_MS = 3000
 
@@ -35,13 +36,22 @@ function Desc({ text }) {
 
 // E6b: a product with the AI's type guess next to it.
 function ProductName({ p }) {
-  const guess = typeGuessText(p)
+  return <>{productLabel(p)} <TypeGuess p={p} /></>
+}
+
+// The AI's type guess on its own (a row's muted line); "Type not identified" stays amber.
+function TypeGuess({ p }) {
   const known = isObj(p) && typeof p.item_type === 'string' && p.item_type.trim()
+  return <span className={known ? 'fill-type' : 'cart-type-flag fill-type'}>{typeGuessText(p)}</span>
+}
+
+// F-218: every amount in the Fill card is "my price" (unit cost), never the customer price: say so.
+function MyPrice({ children }) {
   return (
-    <>
-      {productLabel(p)}{' '}
-      <span className={known ? 'admin-note fill-type' : 'cart-type-flag fill-type'}>{guess}</span>
-    </>
+    <span className="fill-price">
+      <span className="fill-price-cap">My price</span>
+      {children}
+    </span>
   )
 }
 
@@ -70,14 +80,21 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
   const [pick, setPick] = useState('')
   const applied = isObj(f.applied) ? f.applied : null
   const attention = f.state === 'attention'
-  const text = str(f.problem) || str(f.error) || str(f.message)
+  // UI-15: "Preview ready" is cut from the message (the pill says it); problems / errors as sent.
+  const text = str(f.problem) || str(f.error) || fillMessageText(str(f.message))
   const refOf = (m) => (isObj(m.product) ? str(m.product.ref) : '')
   // E6b: a matched row the user moved or skipped is a pick; its planned change no longer counts.
   const changes = matched.filter((m) => m.changes && !(choices && choices[refOf(m)]))
   const picked = Object.values(choices || {}).filter((v) => v && v !== 'skip').length
   const working = f.busy || busy
+  const modeNote = fillModeNote(f.mode)
+  const notice = fillNoticeText(f.notice)
+  // UI-1/UI-3 (2026-12-29): the estimate is the card's subtitle (readable folded too); one-line intro;
+  // the mode in plain words only when it isn't live (date + raw mode moved to troubleshooting); planned
+  // changes as phone rows; Apply full width right under them. Safety texts are shortened, never removed:
+  // Needs attention / restore messages, kept text, the job-name warning, apply_blocked, Fix it by hand.
   return (
-    <Section className="fill-card" title="Fill estimate"
+    <Section className="fill-card" title="Fill estimate" summary={estimateLine(f.estimate)}
       badge={(
         <span className={`pill fp-list fp-list-${cssToken(f.state) || 'not_filled'}`}>
           {fillStateLabel(f.state)}
@@ -94,17 +111,14 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
       {needsCustomer ? (
         <p className="admin-note">Link a customer first. Then the app finds the customer&rsquo;s estimate.</p>
       ) : (
-        <p className="admin-note">{intro}</p>
+        intro && !plan && <p className="admin-note">{intro}</p>
       )}
-      {f.estimate && (
-        <p className="fill-estimate"><span className="fill-estimate-label">Estimate</span> {estimateLabel(f.estimate)}</p>
-      )}
-      {f.updated_at && <p className="admin-note">Last check: {fmtDateTime(f.updated_at)}{f.mode ? ` (${str(f.mode)})` : ''}</p>}
+      {modeNote && <p className="admin-note fill-quiet">{modeNote}</p>}
+      {notice && <div className="admin-warn fill-notice">{notice}</div>}
       {working && <p className="admin-note">Working on it…</p>}
       {text && (
         <div className={attention ? 'admin-alert' : 'admin-note'} role={attention ? 'alert' : undefined}>{text}</div>
       )}
-      {str(f.notice) && <div className="admin-warn">{str(f.notice)}</div>}
 
       {f.can_choose && candidates.length > 0 && (
         <div className="fill-choose">
@@ -127,93 +141,88 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
         <p className="admin-note">To move or skip a matched line, press Check again first.</p>
       )}
       {matched.length > 0 && (
-        <div className="doc-lines-wrap">
-          <table className="doc-lines">
-            <thead>
-              <tr><th>Estimate line</th><th>Product</th><th>Line text</th><th className="num">My price</th><th>Notes</th></tr>
-            </thead>
-            <tbody>
-              {matched.map((m) => {
-                const ref = refOf(m)
-                const { suggested, others } = lineOptions(plan, { candidates: [m] })
-                const pick = (choices && choices[ref]) || ''
-                return (
-                <tr key={m.key}>
-                  <td data-label="Estimate line">
-                    {f.can_apply && ref && canMove ? (
-                      <>
-                        <select aria-label={`Line for ${productLabel(m.product)}`} value={pick || m.key}
-                          disabled={working} onChange={(e) => setChoice(ref, e.target.value === m.key ? '' : e.target.value)}>
-                          <optgroup label="Matched line">
-                            {suggested.map((c) => <option key={c.key} value={c.key}>{lineLabel(c)}</option>)}
-                          </optgroup>
-                          {others.length > 0 && (
-                            <optgroup label="Other lines">
-                              {others.map((c) => <option key={c.key} value={c.key}>{lineLabel(c)}</option>)}
-                            </optgroup>
-                          )}
-                          <option value="skip">Skip this product</option>
-                        </select>
-                        {pick && (
-                          <span className="admin-note"> {pick === 'skip' ? 'Will be left out.'
-                            : 'Moved: it fills the picked line the same way when you press Apply; its old line stays as it is.'}</span>
-                        )}
-                      </>
-                    ) : lineLabel(m)}
-                  </td>
-                  <td data-label="Product"><ProductName p={m.product} /></td>
-                  <td data-label="Line text">
-                    {m.description_changes
+        <ItemRows label="Planned changes" className="fill-rows">
+          {matched.map((m) => {
+            const ref = refOf(m)
+            const { suggested, others } = lineOptions(plan, { candidates: [m] })
+            const pick = (choices && choices[ref]) || ''
+            const movable = f.can_apply && ref && canMove
+            const flags = flagTexts(m.flags)
+            return (
+              <ItemRow key={m.key} title={productLabel(m.product)}
+                amount={<MyPrice>{m.cost_changes
+                  ? <OldNew old={costChangeText(m.old_unit_cost, m.old_unit_cost, false)}
+                      next={costChangeText(m.new_unit_cost, m.new_unit_cost, false)} />
+                  : costChangeText(m.old_unit_cost, m.new_unit_cost, false)}</MyPrice>}
+                meta={[<TypeGuess key="t" p={m.product} />, movable ? null : `Line: ${lineLabel(m)}`,
+                  !m.changes && !flags.length ? 'No change' : null]}
+                flags={flags}>
+                {movable && (
+                  <div className="fill-line-pick">
+                    <select aria-label={`Line for ${productLabel(m.product)}`} value={pick || m.key}
+                      disabled={working} onChange={(e) => setChoice(ref, e.target.value === m.key ? '' : e.target.value)}>
+                      <optgroup label="Matched line">
+                        {suggested.map((c) => <option key={c.key} value={c.key}>{lineLabel(c)}</option>)}
+                      </optgroup>
+                      {others.length > 0 && (
+                        <optgroup label="Other lines">
+                          {others.map((c) => <option key={c.key} value={c.key}>{lineLabel(c)}</option>)}
+                        </optgroup>
+                      )}
+                      <option value="skip">Skip this product</option>
+                    </select>
+                    {pick && (
+                      <p className="admin-note">{pick === 'skip' ? 'Will be left out.'
+                        : 'Moved: fills the picked line on Apply; its old line stays as it is.'}</p>
+                    )}
+                  </div>
+                )}
+                <div className="fill-text">
+                  {/* UI-12: kept_text = his text stays (it is inside the new text): only the result, never struck. */}
+                  {m.description_changes && (Array.isArray(m.flags) && m.flags.includes('kept_text'))
+                    ? <Desc text={m.new_description} />
+                    : m.description_changes
                       ? <OldNew old={<Desc text={m.old_description} />} next={<Desc text={m.new_description} />} />
                       : <><Desc text={m.old_description} /> <span className="admin-note">(no change)</span></>}
-                  </td>
-                  <td data-label="My price" className="num">
-                    {m.cost_changes
-                      ? <OldNew old={costChangeText(m.old_unit_cost, m.old_unit_cost, false)}
-                          next={costChangeText(m.new_unit_cost, m.new_unit_cost, false)} />
-                      : costChangeText(m.old_unit_cost, m.new_unit_cost, false)}
-                  </td>
-                  <td data-label="Notes">
-                    {flagTexts(m.flags).map((t, i) => <span key={i} className="cart-type-flag fill-flag">{t}</span>)}
-                    {!m.changes && !flagTexts(m.flags).length ? 'No change' : null}
-                  </td>
-                </tr>
-                )
-              })}
-            </tbody>
-          </table>
-        </div>
+                </div>
+              </ItemRow>
+            )
+          })}
+        </ItemRows>
       )}
 
       {ambiguous.length > 0 && (
         <div className="fill-ambiguous">
-          <p className="admin-note"><strong>Which line?</strong> The app isn&rsquo;t sure where these products go.
-            Pick any line of the estimate (suggested lines first), or leave it on Skip. Products on Skip are left out.</p>
-          {ambiguous.map((a) => {
-            const ref = isObj(a.product) ? str(a.product.ref) : ''
-            const { suggested, others } = lineOptions(plan, a)
-            return (
-              <div key={ref} className="fill-choice">
-                <label htmlFor={`fill-${ref}`}><ProductName p={a.product} /></label>
-                <select id={`fill-${ref}`} value={(choices && choices[ref]) || ''} disabled={working || !f.can_apply}
-                  onChange={(e) => setChoice(ref, e.target.value)}>
-                  <option value="">Skip (not picked)</option>
-                  {suggested.length > 0 && (
-                    <optgroup label="Suggested">
-                      {suggested.map((c) => <option key={c.key} value={c.key}>{lineLabel(c)}</option>)}
-                    </optgroup>
-                  )}
-                  {others.length > 0 && (
-                    <optgroup label={suggested.length > 0 ? 'Other lines' : 'All lines'}>
-                      {others.map((c) => <option key={c.key} value={c.key}>{lineLabel(c)}</option>)}
-                    </optgroup>
-                  )}
-                  <option value="skip">Skip this product</option>
-                </select>
-                {str(a.reason) && <span className="admin-note"> {str(a.reason)}</span>}
-              </div>
-            )
-          })}
+          <p className="admin-note"><strong>Which line?</strong> Pick a line or leave it on Skip.</p>
+          <ItemRows label="Which line?" className="fill-rows">
+            {ambiguous.map((a) => {
+              const ref = isObj(a.product) ? str(a.product.ref) : ''
+              const { suggested, others } = lineOptions(plan, a)
+              return (
+                <ItemRow key={ref} title={productLabel(a.product)}
+                  meta={[<TypeGuess key="t" p={a.product} />, str(a.reason)]}>
+                  <div className="fill-line-pick fill-choice">
+                    <select id={`fill-${ref}`} aria-label={`Line for ${productLabel(a.product)}`}
+                      value={(choices && choices[ref]) || ''} disabled={working || !f.can_apply}
+                      onChange={(e) => setChoice(ref, e.target.value)}>
+                      <option value="">Skip (not picked)</option>
+                      {suggested.length > 0 && (
+                        <optgroup label="Suggested">
+                          {suggested.map((c) => <option key={c.key} value={c.key}>{lineLabel(c)}</option>)}
+                        </optgroup>
+                      )}
+                      {others.length > 0 && (
+                        <optgroup label={suggested.length > 0 ? 'Other lines' : 'All lines'}>
+                          {others.map((c) => <option key={c.key} value={c.key}>{lineLabel(c)}</option>)}
+                        </optgroup>
+                      )}
+                      <option value="skip">Skip this product</option>
+                    </select>
+                  </div>
+                </ItemRow>
+              )
+            })}
+          </ItemRows>
         </div>
       )}
 
@@ -244,20 +253,13 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
             <strong>Fix it by hand in FieldPulse.</strong> {fixByHandText(applied)}
           </p>
           {Array.isArray(applied.saved_lines) && applied.saved_lines.filter(isObj).length > 0 ? (
-            <div className="doc-lines-wrap">
-              <table className="doc-lines">
-                <thead><tr><th>Estimate line</th><th>Line text</th><th className="num">My price</th></tr></thead>
-                <tbody>
-                  {applied.saved_lines.filter(isObj).map((s, i) => (
-                    <tr key={i}>
-                      <td data-label="Estimate line">{lineLabel(s)}</td>
-                      <td data-label="Line text"><Desc text={s.description} /></td>
-                      <td data-label="My price" className="num">{costChangeText(s.unit_cost, s.unit_cost, false)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <ItemRows label="Lines before the app changed them" className="fill-rows">
+              {applied.saved_lines.filter(isObj).map((sl, i) => (
+                <ItemRow key={i} title={lineLabel(sl)} amount={<MyPrice>{costChangeText(sl.unit_cost, sl.unit_cost, false)}</MyPrice>}>
+                  <div className="fill-text"><Desc text={sl.description} /></div>
+                </ItemRow>
+              ))}
+            </ItemRows>
           ) : (
             <p className="admin-note">The full saved copy is in Details for troubleshooting (saved copy id).</p>
           )}
@@ -268,10 +270,10 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
         <div className="admin-alert" role="alert">{blocked}</div>
       )}
       {warning && (
-        <div className="admin-warn"><strong>Check first:</strong> {warning}</div>
+        <div className="admin-warn">{warning}</div>
       )}
       {(f.can_apply || f.can_undo) && (
-        <div className="doc-cust-actions">
+        <div className="fill-apply">
           {f.can_apply && (
             <Btn icon={CheckCircle2} className="btn btn-primary" disabled={working || (changes.length === 0 && picked === 0)}
               onClick={() => onApply(changes.length + picked)}>
@@ -299,8 +301,10 @@ export function FillDetails({ fill }) {
       <h3 className="admin-card-title">Estimate fill</h3>
       <dl className="admin-fields">
         <Field label="Estimate id" value={isObj(f.estimate) && f.estimate.id ? String(f.estimate.id) : DASH} />
+        <Field label="Estimate" value={estimateLabel(f.estimate)} />
         <Field label="State" value={str(f.raw_state) || DASH} />
         <Field label="Mode" value={str(f.mode) || DASH} />
+        <Field label="Last check" value={fmtDateTime(f.updated_at) || DASH} />
         <Field label="Saved copy id" value={isObj(f.applied) && f.applied.snapshot_id ? String(f.applied.snapshot_id) : DASH} />
       </dl>
       {[['request', 'Last request'], ['response', 'Last response'], ['diffs', 'What changed unexpectedly'],

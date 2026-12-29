@@ -21,3 +21,24 @@ export function rateLimitMessage(retryAfter) {
   const min = Math.min(60, Math.ceil(s / 60))
   return `Too many requests. Wait ${min} minutes and try again.`
 }
+
+// Vendor documents UI-1 (2026-12-29): the parts of a phone row's muted second line
+// ("SKU · Qty 2 · details"). Empty values are simply left out: null / false / '' / '—'
+// (the old empty-cell dash). Strings are trimmed; anything else (a React node, a number) is kept.
+export function cleanMeta(parts) {
+  return (Array.isArray(parts) ? parts : []).flatMap((p) => {
+    if (p === null || p === undefined || p === false || p === true) return []
+    if (typeof p === 'string') {
+      const t = p.trim()
+      return t && t !== '\u2014' ? [t] : []
+    }
+    if (typeof p === 'number') return Number.isFinite(p) ? [String(p)] : []
+    return [p]
+  })
+}
+
+// UI-2: Apple Maps search link for an address (opens Maps on an iPhone, the web map elsewhere), or null.
+export function mapsHref(address) {
+  const a = typeof address === 'string' ? address.trim() : ''
+  return a ? `https://maps.apple.com/?q=${encodeURIComponent(a)}` : null
+}
