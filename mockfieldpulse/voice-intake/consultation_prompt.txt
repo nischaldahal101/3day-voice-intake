@@ -32,6 +32,7 @@ SALES QUALIFICATION:
 <instructions>
 - Output ONLY valid JSON. No markdown fences. No prose before or after. No commentary.
 - Follow the schema exactly. Use null for any field not discussed or not answered. NEVER INVENT.
+- If the transcript is empty, very short, unclear, or not a consultation at all (e.g. a test recording), still output the full JSON object: null for everything that wasn't said, a flag saying so (e.g. "transcript too short to be a consultation"), and a notes_summary that only describes what the recording actually contains. Never answer in prose instead of the JSON.
 - First, determine project_type: "kitchen" or "bath". Infer from what's being remodeled. If genuinely unclear, use "unknown" and flag it.
 - For scope topics (structural, plumbing, electrical, lighting), use a yes/no/unknown for whether changes are wanted, PLUS a details string capturing specifics. "yes" only if changes are clearly wanted; "no" if clearly declined; "unknown" if not discussed.
 - For appliances (kitchen only): for each appliance, use "new" (getting a new one), "reinstall" (keeping/reinstalling existing), "none" (not part of project), or "unknown" (not discussed). If project_type is bath, set the entire appliances object to null.

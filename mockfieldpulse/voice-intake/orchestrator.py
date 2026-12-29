@@ -899,6 +899,16 @@ def admin_consultation_send(job_id):
     return jsonify(out), code
 
 
+@app.post("/admin/consultations/<job_id>/reprocess")
+@ratelimit.limit(ratelimit.UPLOAD)
+@auth.admin_only
+def admin_consultation_reprocess(job_id):
+    """F-206 "Process again" for a FAILED consultation: re-queue only (409 unless
+    failed; 202). The worker reuses a saved transcript, else re-runs the recording."""
+    code, out = admin_panel.request_reprocess(job_id)
+    return jsonify(out), code
+
+
 @app.delete("/admin/consultations/<job_id>")
 @ratelimit.limit(ratelimit.DELETE)
 @auth.admin_only
@@ -1215,7 +1225,7 @@ if __name__ == "__main__":
     print(f"    GET  /app/customers             (Clerk-protected — picker list)")
     print(f"    GET  /me                        (Clerk-protected — {{is_admin}})")
     print(f"    GET  /admin/consultations[/<id>[/audio-url]]  (Clerk-protected)")
-    print(f"    POST /admin/consultations/<id>/send, DELETE /admin/consultations/<id>  (admin only)")
+    print(f"    POST /admin/consultations/<id>/send|reprocess, DELETE /admin/consultations/<id>  (admin only)")
     print(f"    POST /documents/upload-url, POST /documents/submit, GET /documents[/<id>]  (Clerk-protected — vendor PDFs)")
     print(f"    DELETE /documents/<id>, POST /documents/customers/<customer_id>/send  (admin only)")
     print(f"    GET  /documents/customers[/<customer_id>]  (Clerk-protected — vendor lists)")

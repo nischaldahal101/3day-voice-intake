@@ -772,7 +772,13 @@ class TestWorker(unittest.TestCase):
         self.run_job({"id": "job_a", "audio_key": "consultations/a-1.webm",
                       "customer_id": "111", "customer": {"id": "111"}})
         kinds = [c[0] for c in self.calls]
-        self.assertEqual(kinds[:4], ["update", "download", "transcribe", "extract"])
+        # F-206: the transcript is saved (still 'processing') BEFORE extraction.
+        self.assertEqual(kinds[:5], ["update", "download", "transcribe", "update", "extract"])
+        early = self.calls[3]
+        self.assertEqual(early[1][1], "processing")
+        self.assertEqual(early[2]["result"]["transcript"], "audio text")
+        self.assertIsNone(early[2]["result"]["extraction"])
+        self.assertNotIn("fieldpulse_sync", early[2]["result"])
         self.assertEqual(self.calls[-1][2]["result"]["input"], "audio")
         self.assertEqual(self.calls[-1][2]["result"]["transcription_seconds"], 12.0)
 

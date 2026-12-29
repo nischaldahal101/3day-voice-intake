@@ -72,7 +72,7 @@ const APP_PATH_WORDS = new Set(['index.html'])
 const API_ROUTES = [
   '/health', '/me', '/app/customers', '/consultation/upload-url', '/consultation/submit', '/jobs/recent',
   '/job-status/:id', '/admin/consultations', '/admin/consultations/:id',
-  '/admin/consultations/:id/send', '/admin/consultations/:id/audio-url',
+  '/admin/consultations/:id/send', '/admin/consultations/:id/audio-url', '/admin/consultations/:id/reprocess',
   // Vendor documents (stage P1b); the fixed words before '/documents/:id'.
   // Stage P2 (per customer) BEFORE '/documents/:id', which would also match 'customers'.
   '/documents/customers', '/documents/customers/:id', '/documents/customers/:id/send',

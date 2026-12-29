@@ -213,6 +213,7 @@ class TestOrchestratorRoutes(RoutesBase):
             ("POST", "/consultation/upload-url"): U, ("POST", "/consultation/submit"): U,
             ("POST", "/documents/upload-url"): U, ("POST", "/documents/submit"): U,
             ("POST", "/admin/consultations/<job_id>/send"): F,
+            ("POST", "/admin/consultations/<job_id>/reprocess"): U,   # F-206 Process again
             ("POST", "/documents/customers/<customer_id>/send"): F,
             ("POST", "/carts/<cart_id>/send"): F, ("POST", "/carts/<cart_id>/match"): F,
             ("POST", "/carts/<cart_id>/customer"): F,

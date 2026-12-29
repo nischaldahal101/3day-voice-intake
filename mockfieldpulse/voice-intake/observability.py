@@ -82,6 +82,8 @@ _SAFE_VALUES = [re.compile(p) for p in (
     r"DEEPGRAM_API_KEY is not set in \.env",
     r"ANTHROPIC_API_KEY not found\. Set it in voice-intake/\.env",
     r"Parsed response is not a JSON object",
+    r"The AI summary couldn't be read \(twice\)\.",            # extractor F-206
+    r"The consultation was too long for one AI summary\.",
     r"Not a consultation recording key",
     r"R2 is not configured — missing in \.env: [A-Z0-9_, ]{1,120}",
     r"R2 key not found: consultations/[0-9a-f-]{36}\.[a-z0-9]{1,10}",

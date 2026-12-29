@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useUser } from '@clerk/clerk-react'
 import {
-  ADMIN_ONLY_NOTE, deleteAdminConsultation, fetchAdminAudioUrl, fetchAdminConsultation, requestAdminSend,
+  ADMIN_ONLY_NOTE, deleteAdminConsultation, fetchAdminAudioUrl, fetchAdminConsultation, reprocessConsultation,
+  requestAdminSend,
 } from '../lib/api.js'
 import {
   FP_LABEL, JOB_STATUS_LABEL, MODE_LABEL, SOURCE_LABEL, STEP_NAME, WRITE_STATUS_LABEL,
@@ -58,7 +59,44 @@ function Field({ label, children }) {
 
 const NOT_MENTIONED = <em className="muted">Not mentioned</em>
 
-function Summary({ d }) {
+// F-206: "Process again" for a failed consultation (admin only on the server). After
+// the 202 the detail reloads; the job is queued, so the 5 s in-progress refresh runs.
+function ReprocessControls({ d, onReprocess, reprocessing, reprocessNote, isAdmin }) {
+  if (d.status !== 'failed' && !reprocessNote) return null
+  const notAdmin = isAdmin === false
+  const fromTranscript = d.reprocess_from === 'transcript'
+  return (
+    <div className="admin-send">
+      {d.status === 'failed' && (
+        <>
+          <Btn icon={RotateCw}
+            className="btn btn-secondary"
+            disabled={!d.can_reprocess || reprocessing || notAdmin || !onReprocess}
+            onClick={onReprocess}
+          >
+            {reprocessing ? 'Starting…' : 'Process again'}
+          </Btn>
+          {notAdmin && <p className="admin-note">{ADMIN_ONLY_NOTE}</p>}
+          {!notAdmin && d.can_reprocess && (
+            <p className="admin-note">
+              {fromTranscript
+                ? 'Uses the saved transcript (no new transcription).'
+                : 'Transcribes the recording again.'}
+            </p>
+          )}
+          {!notAdmin && !d.can_reprocess && (
+            <p className="admin-note">No recording or transcript is saved, so it can&rsquo;t be processed again.</p>
+          )}
+        </>
+      )}
+      {reprocessNote && (
+        <p className={`admin-note ${reprocessNote.kind === 'error' ? 'is-error' : ''}`}>{reprocessNote.text}</p>
+      )}
+    </div>
+  )
+}
+
+function Summary({ d, onReprocess, reprocessing, reprocessNote, isAdmin }) {
   const c = isObj(d.customer) ? d.customer : {}
   const phone = str(c.phone)
   const email = str(c.email)
@@ -92,6 +130,8 @@ function Summary({ d }) {
           <strong>Error:</strong> {d.error}
         </div>
       )}
+      <ReprocessControls d={d} onReprocess={onReprocess} reprocessing={reprocessing}
+        reprocessNote={reprocessNote} isAdmin={isAdmin} />
     </div>
   )
 }
@@ -485,11 +525,13 @@ function DeleteSection({ d, onDelete, deleting, deleteNote, sending, isAdmin }) 
 
 export function AdminDetailBody({
   d, onSend, sending, sendNote, onDelete, deleting, deleteNote, isAdmin = null,
+  onReprocess = null, reprocessing = false, reprocessNote = null,
 }) {
   return (
     <div className="admin-detail">
       <div className="admin-col">
-        <Summary d={d} />
+        <Summary d={d} onReprocess={onReprocess} reprocessing={reprocessing}
+          reprocessNote={reprocessNote} isAdmin={isAdmin} />
       </div>
       <div className="admin-col">
         <KeyResults extraction={d.extraction} />
@@ -538,6 +580,8 @@ export default function AdminDetail({ jobId, onBack, onDeleted, isAdmin = null }
   const [sendNote, setSendNote] = useState(null)
   const [deleting, setDeleting] = useState(false)
   const [deleteNote, setDeleteNote] = useState(null)
+  const [reprocessing, setReprocessing] = useState(false)
+  const [reprocessNote, setReprocessNote] = useState(null)
   const pollRef = useRef(null)
   const mounted = useRef(true)
 
@@ -552,6 +596,7 @@ export default function AdminDetail({ jobId, onBack, onDeleted, isAdmin = null }
     setD(null)
     setError(null)
     setSendNote(null)
+    setReprocessNote(null)
     load().catch((e) => { if (mounted.current) setError((e && e.message) || String(e)) })
     return () => {
       mounted.current = false
@@ -625,6 +670,31 @@ export default function AdminDetail({ jobId, onBack, onDeleted, isAdmin = null }
     }
   }
 
+  const onReprocess = async () => {
+    if (!d || isAdmin === false || reprocessing) return
+    const ok = window.confirm(
+      'Process this consultation again?\n\n' +
+      (d.reprocess_from === 'transcript'
+        ? 'The saved transcript is summarised by the AI again (no new transcription).'
+        : 'The recording is transcribed and summarised again.') +
+      '\n\nFieldPulse then follows the normal rules: in dry run nothing is sent, and steps ' +
+      'that already succeeded are never sent twice.',
+    )
+    if (!ok) return
+    setReprocessing(true)
+    setReprocessNote(null)
+    try {
+      await reprocessConsultation(jobId)
+      if (!mounted.current) return
+      setReprocessNote({ kind: 'ok', text: 'Queued. This page refreshes until it finishes.' })
+    } catch (e) {
+      if (!mounted.current) return
+      setReprocessNote({ kind: 'error', text: (e && e.message) || String(e) })
+    }
+    try { await load() } catch (_) { /* keep the current view; the refresh retries */ }
+    if (mounted.current) setReprocessing(false)
+  }
+
   const onDelete = async () => {
     if (!d || isAdmin === false) return
     const ok = window.confirm(
@@ -674,7 +744,8 @@ export default function AdminDetail({ jobId, onBack, onDeleted, isAdmin = null }
         {!error && d && (
           <AdminDetailBody d={d} onSend={onSend} sending={sending} sendNote={sendNote}
             onDelete={onDeleted ? onDelete : null} deleting={deleting} deleteNote={deleteNote}
-            isAdmin={isAdmin} />
+            isAdmin={isAdmin} onReprocess={onReprocess} reprocessing={reprocessing}
+            reprocessNote={reprocessNote} />
         )}
       </div>
     </section>

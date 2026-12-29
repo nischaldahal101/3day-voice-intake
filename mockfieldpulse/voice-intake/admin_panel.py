@@ -12,6 +12,7 @@ orchestrator.py stay one-liners:
     request_manual_send(job_id, user_id, user_name)
     audio_url(job_id)
     delete_consultation(job_id, user_id)
+    request_reprocess(job_id)          ("Process again" for a FAILED consultation)
 
 Hidden in here: the FieldPulse status of a consultation (one label per row,
 computed from the write rows + the stored sync summary, legacy mock jobs
@@ -284,6 +285,12 @@ def consultation_detail(job_id):
         "fieldpulse_label": FP_LABELS[fp],
         "needs_attention": _needs_attention(job.get("status"), fp),
         "can_send": job.get("status") == "done" and extraction is not None,
+        # F-206 "Process again": only a failed job, from its saved transcript
+        # (no new transcription) or else from its recording.
+        "can_reprocess": _reprocess_refusal(job) is None,
+        "reprocess_from": reprocess_source(job),
+        "extraction_failure": (_dict(result.get("extraction_failure")) or None
+                               if job.get("status") == "failed" else None),
         "fieldpulse_sync": sync,
         "fieldpulse_writes": writes,
         "manual_sends": sends,
@@ -340,6 +347,58 @@ def request_manual_send(job_id, user_id=None, user_name=None):
     # No user id in logs (F-118); who asked is kept in the job's manual-send entry.
     logger.info("[%s] manual FieldPulse send queued (%s)", job_id, entry["id"])
     return 202, {"request_id": entry["id"], "status": "queued"}
+
+
+def reprocess_source(job):
+    """"transcript" when the row holds a transcript (pasted, or saved by an earlier
+    run: extraction only, no Deepgram cost), else "recording" when it has audio,
+    else None (nothing to process again)."""
+    result = _dict(job.get("result"))
+    for text in (job.get("transcript"), result.get("transcript")):
+        if isinstance(text, str) and text.strip():
+            return "transcript"
+    return "recording" if job.get("audio_key") else None
+
+
+def _reprocess_refusal(job):
+    """Why this job can't be processed again, or None. Runs under the row lock."""
+    if job.get("status") != "failed":
+        return "Only a consultation that failed can be processed again."
+    if reprocess_source(job) is None:
+        return ("This consultation can't be processed again: no recording or transcript "
+                "is saved for it.")
+    return None
+
+
+def request_reprocess(job_id):
+    """"Process again" for a FAILED consultation: back to 'queued' (error cleared,
+    the saved transcript kept) under the row lock, then the normal consultation job
+    is queued. The worker reuses a saved transcript (extraction only) or else runs
+    the whole job from the recording; FieldPulse sync then runs as for any job (its
+    write mode and never-resend rules unchanged). No Claude / Deepgram / FieldPulse
+    I/O here."""
+    out = jobs.requeue_job(job_id, guard=_reprocess_refusal)
+    if out is None:
+        return 404, {"error": f"Consultation not found: {job_id}"}
+    if not out["requeued"]:
+        return 409, {"error": out["reason"]}
+    source = reprocess_source(out["job"])
+    try:
+        queue_setup.enqueue_consultation(job_id)
+    except Exception as exc:  # noqa: BLE001 — Redis down etc.
+        logger.error("[%s] could not queue process again: %s", job_id, type(exc).__name__)
+        report(exc, "Could not queue process again", job_id=job_id)
+        try:
+            jobs.restore_failed_job(job_id, out["job"].get("error") or
+                                    "Processing failed. Try Process again.")
+        except Exception as exc2:  # noqa: BLE001
+            logger.error("[%s] could not put the job back to failed: %s",
+                         job_id, type(exc2).__name__)
+            report(exc2, "Could not restore failed job after a queue error", job_id=job_id)
+        return 503, {"error": "Could not start processing (the job queue is unreachable). "
+                              "Try again shortly."}
+    logger.info("[%s] process again queued (from %s)", job_id, source)
+    return 202, {"id": job_id, "status": "queued", "from": source}
 
 
 def audio_url(job_id):

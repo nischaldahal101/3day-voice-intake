@@ -44,6 +44,7 @@ IDS_ENV = f" {ADMIN} , ,{MIKE},"            # spaces + empties must be ignored
 # Every admin-only route: (method, path, module, function the route calls).
 ADMIN_ROUTES = [
     ("post", "/admin/consultations/job_1/send", "admin_panel", "request_manual_send"),
+    ("post", "/admin/consultations/job_1/reprocess", "admin_panel", "request_reprocess"),
     ("delete", "/admin/consultations/job_1", "admin_panel", "delete_consultation"),
     ("post", "/documents/customers/42/send", "documents_panel", "request_send"),
     ("delete", "/documents/doc_0123456789ab", "documents_panel", "delete_document"),
@@ -218,6 +219,7 @@ class TestAdminRoutes(Base):
                 (admin_rules if wrapper_code in chain else other_writes).add(key)
         self.assertEqual(admin_rules, {
             ("POST", "/admin/consultations/<job_id>/send"),
+            ("POST", "/admin/consultations/<job_id>/reprocess"),     # F-206 Process again
             ("DELETE", "/admin/consultations/<job_id>"),
             ("POST", "/documents/customers/<customer_id>/send"),
             ("DELETE", "/documents/<doc_id>"),

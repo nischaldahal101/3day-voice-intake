@@ -1173,6 +1173,51 @@ def delete_job(job_id: str, guard=None) -> dict | None:
     return {"deleted": True, "job": job, "writes_deleted": writes_deleted}
 
 
+def requeue_job(job_id: str, guard) -> dict | None:
+    """"Process again" (F-206): put a consultation back to 'queued' in ONE locked
+    transaction. `guard(job)` (the serialized row) runs under the row lock and
+    returns a reason string to refuse, or None to go ahead, so two presses (or a
+    press racing a worker) can't both re-queue it. On go: status 'queued', error
+    cleared; result is untouched (the saved transcript stays and the worker reuses
+    it; the worker's next save replaces the old extraction_failure). Enqueueing is the caller's job (see restore_failed_job).
+
+    Returns None if the job doesn't exist, else
+      {"requeued": False, "reason": str, "job": job}   (refused; rolled back)
+      {"requeued": True, "job": job}                   (job = the row BEFORE)"""
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM consultation_jobs WHERE id = %s FOR UPDATE", [job_id])
+            row = cur.fetchone()
+            if row is None:
+                conn.rollback()
+                return None
+            job = _serialize_job(row)
+            reason = guard(job)
+            if reason:
+                conn.rollback()
+                return {"requeued": False, "reason": reason, "job": job}
+            cur.execute(
+                "UPDATE consultation_jobs SET status = 'queued', error = NULL, "
+                "updated_at = now() WHERE id = %s", [job_id])
+        conn.commit()
+    logger.info("Re-queued job %s (was %s)", job_id, job["status"])
+    return {"requeued": True, "job": job}
+
+
+def restore_failed_job(job_id: str, error: str) -> bool:
+    """Undo requeue_job when the queue couldn't take the job: back to 'failed'
+    with `error`, only while it is still 'queued' (a worker that somehow picked
+    it up wins). True when the row was changed."""
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE consultation_jobs SET status = 'failed', error = %s, updated_at = now() "
+                "WHERE id = %s AND status = 'queued'", [error, job_id])
+            changed = cur.rowcount == 1
+        conn.commit()
+    return changed
+
+
 _MANUAL_SENDS_KEPT = 20
 
 

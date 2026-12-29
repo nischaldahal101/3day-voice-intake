@@ -6,6 +6,11 @@ For each job on the `consultations` queue:
   3. Get the transcript:
        - recorded/uploaded audio (audio_key): download from R2, transcribe;
        - pasted transcript (jobs.transcript): use it as-is, no transcription.
+     The transcript of a recording is SAVED on the row right away (result:
+     input, transcript, transcript_chars, transcription_seconds, extraction
+     null; still 'processing'), so a failed extraction never loses it (F-206).
+     A job re-queued by "Process again" (admin_panel.request_reprocess) whose
+     row already holds a saved transcript reuses it: no second transcription.
   4. Extract (Claude, null-flagged), told the consultation's date so a
      relative return appointment ("next Thursday") can be resolved. Then
      match the extracted materials to Mike's FieldPulse item list (optional,
@@ -84,7 +89,8 @@ def process_consultation_job(job_id):
     audio_key = job.get("audio_key")
     pasted = job.get("transcript")
     pasted = pasted.strip() if isinstance(pasted, str) else ""
-    if not audio_key and not pasted:
+    saved = saved_transcript(job)
+    if not audio_key and not pasted and not saved:
         _fail(job_id, "job has no audio_key and no transcript")
         raise JobError(f"Job {job_id} has no audio_key and no transcript")
 
@@ -96,8 +102,19 @@ def process_consultation_job(job_id):
     update_job_status(job_id, "processing")
 
     tmp_path = None
+    base = None
     try:
-        if audio_key:
+        if pasted:
+            transcript, transcription_seconds, input_ = pasted, None, "paste"
+        elif saved:
+            # "Process again" after a failed extraction: the transcript is on the
+            # row already, so no download and no second Deepgram call.
+            prev = job["result"]
+            transcript = saved
+            transcription_seconds = prev.get("transcription_seconds")
+            input_ = prev.get("input") if prev.get("input") in ("audio", "paste") else "audio"
+            logger.info("[%s] reusing the saved transcript (%d chars)", job_id, len(transcript))
+        else:
             # Keep the R2 key's extension so the transcriber sends Deepgram
             # the right Content-Type.
             ext = os.path.splitext(audio_key)[1] or ".bin"
@@ -106,8 +123,18 @@ def process_consultation_job(job_id):
             logger.info("[%s] downloading r2 -> %s", job_id, tmp_path)
             download_audio(audio_key, tmp_path)
             transcript, transcription_seconds = transcribe(tmp_path)
-        else:
-            transcript, transcription_seconds = pasted, None
+            input_ = "audio"
+
+        base = {
+            "input": input_,
+            "transcript": transcript,
+            "transcript_chars": len(transcript),
+            "transcription_seconds": transcription_seconds,
+            "extraction": None,
+        }
+        if not pasted and not saved:
+            # F-206: keep the (paid-for) transcript before extraction can fail.
+            update_job_status(job_id, "processing", result=base)
 
         # The consultation's own date (job created_at in FIELDPULSE_TIMEZONE),
         # the same day fieldpulse_sync later validates the return date against.
@@ -118,14 +145,8 @@ def process_consultation_job(job_id):
 
         # Save first: everything the app (and the stage-3 admin panel) needs
         # is on the row before FieldPulse is touched.
-        summary = {
-            "input": "audio" if audio_key else "paste",
-            "extraction": extraction,
-            "transcription_seconds": transcription_seconds,
-            "transcript_chars": len(transcript),
-            "transcript": transcript,
-            "fieldpulse_sync": {"status": "pending"},
-        }
+        summary = {**base, "extraction": extraction,
+                   "fieldpulse_sync": {"status": "pending"}}
         update_job_status(job_id, "processing", result=summary)
 
     except StorageError as exc:
@@ -135,7 +156,11 @@ def process_consultation_job(job_id):
         _fail(job_id, f"Transcription failed: {exc}")
         raise
     except ExtractionError as exc:
-        _fail(job_id, f"Extraction failed: {exc}")
+        # The transcript stays on the failed row (+ a short excerpt of what the
+        # AI answered, for troubleshooting); "Process again" re-runs from it.
+        _fail(job_id, f"Extraction failed: {exc}",
+              result=({**base, "extraction_failure": extraction_failure(exc)}
+                      if base else None))
         raise
     except Exception as exc:  # noqa: BLE001 — job must never stay 'processing'
         _fail(job_id, f"Unexpected {type(exc).__name__}: {exc}")
@@ -452,11 +477,52 @@ def _fail_document(doc_id, message):
         return False
 
 
-def _fail(job_id, message):
-    """Mark a job as failed. Never raises — we're already in an error path."""
+RAW_EXCERPT_CHARS = 2000      # F-206: how much of an unusable AI reply is kept
+
+
+def saved_transcript(job):
+    """The transcript an earlier run saved on the row (result.transcript), or ""."""
+    result = job.get("result") if isinstance(job.get("result"), dict) else {}
+    text = result.get("transcript")
+    return text if isinstance(text, str) and text.strip() else ""
+
+
+def extraction_failure(exc):
+    """What is kept on a failed row about an unusable AI reply: the fixed message,
+    Claude's stop_reason and a bounded excerpt of the reply (control characters
+    removed, first RAW_EXCERPT_CHARS characters). Stored in OUR Postgres only, never
+    logged or sent to Sentry."""
+    from datetime import datetime, timezone
+    raw = getattr(exc, "raw_response", None)
+    raw = raw if isinstance(raw, str) else None
+    excerpt = None
+    if raw:
+        excerpt = "".join(ch for ch in raw[:RAW_EXCERPT_CHARS]
+                          if ch in "\n\t" or ch.isprintable())
+    stop = getattr(exc, "stop_reason", None)
+    return {
+        "message": str(exc)[:300],
+        "stop_reason": stop if isinstance(stop, str) else None,
+        "raw_response_excerpt": excerpt,
+        "raw_response_chars": len(raw) if raw else 0,
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _fail(job_id, message, result=None):
+    """Mark a job as failed. Never raises — we're already in an error path.
+    Without `result` the row's saved result (e.g. the transcript) is left as is;
+    with it, `result` replaces it (falling back to error-only if that write fails)."""
     logger.error("[%s] FAILED: %s", job_id, message)
     try:
-        update_job_status(job_id, "failed", error=message)
+        try:
+            update_job_status(job_id, "failed", result=result, error=message)
+        except Exception as exc:  # noqa: BLE001
+            if result is None:
+                raise
+            logger.error("[%s] could not save the failed result (%s); saving the error only",
+                         job_id, type(exc).__name__)
+            update_job_status(job_id, "failed", error=message)
     except Exception as exc:  # noqa: BLE001
         logger.error("[%s] additionally failed to record failure: %s", job_id, exc)
         # The row may now be stuck in 'processing': worth an alert of its own.

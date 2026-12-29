@@ -342,6 +342,19 @@ export async function requestAdminSend(jobId, requestedBy) {
   return resp.json()
 }
 
+// "Process again" for a FAILED consultation (admin only): the server puts it back
+// in the queue (202 {id, status: 'queued', from: 'transcript'|'recording'}); the
+// worker reuses the saved transcript, else transcribes the recording again.
+// 409 = not failed any more / nothing saved to process.
+export async function reprocessConsultation(jobId) {
+  const resp = await fetch(
+    `${API_BASE}/admin/consultations/${encodeURIComponent(jobId)}/reprocess`,
+    { method: 'POST', headers: await authHeaders() },
+  )
+  await assertOk(resp, 'Process again')
+  return resp.json()
+}
+
 // Short-lived (15 min) link to the recording. Returns the URL string.
 export async function fetchAdminAudioUrl(jobId) {
   const resp = await fetch(

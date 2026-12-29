@@ -42,16 +42,25 @@ if not logger.handlers:
     logger.setLevel(logging.INFO)
 
 
+# Fixed, readable messages for a reply that still can't be used after the one
+# retry (F-206). Listed in observability._SAFE_VALUES so they stay readable in
+# Sentry; they never carry transcript or reply text.
+UNREADABLE_MESSAGE = "The AI summary couldn't be read (twice)."
+TRUNCATED_MESSAGE = "The consultation was too long for one AI summary."
+
+
 class ExtractionError(Exception):
     """Raised when extraction fails (API error or unparseable response).
 
     The raw model response (if any) is preserved on `.raw_response` for
-    debugging malformed-JSON cases.
+    debugging malformed-JSON cases, and Claude's `stop_reason` (if any) on
+    `.stop_reason`. Neither is part of the message.
     """
 
-    def __init__(self, message, raw_response=None):
+    def __init__(self, message, raw_response=None, stop_reason=None):
         super().__init__(message)
         self.raw_response = raw_response
+        self.stop_reason = stop_reason
 
 
 # --- Module load: API key + cached system prompt ----------------------------
@@ -133,59 +142,145 @@ def _user_message(transcript, reference_date=None, reference_tz=None):
     return f"Consultation date: {day}{tz}\n\nTranscript:\n{transcript}"
 
 
+def _first_json_object(text):
+    """The first complete top-level {...} object in `text` that parses to a
+    dict, or None. A brace-matching scan that respects JSON strings (braces
+    and escaped quotes inside a string don't count). An object that closes but
+    doesn't parse is skipped as a whole, so an object NESTED inside it is never
+    returned on its own; an object that never closes (a cut-off reply) ends
+    the scan with None. Never repairs or completes anything."""
+    i, n = 0, len(text)
+    while True:
+        start = text.find("{", i)
+        if start < 0:
+            return None
+        depth, in_str, esc, end = 0, False, False, None
+        for j in range(start, n):
+            ch = text[j]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = j
+                    break
+        if end is None:
+            return None                  # never closed: cut off, nothing usable
+        try:
+            value = json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            value = None
+        if isinstance(value, dict):
+            return value
+        i = end + 1                      # skip the whole thing, never its insides
+
+
+def parse_json_reply(raw_text):
+    """The JSON object in a model reply, or None. Tries, in order: the whole
+    reply (code fences stripped), then the first complete top-level object in
+    the reply (prose or a fence around it). Only a dict counts."""
+    stripped = _strip_code_fences(raw_text or "")
+    try:
+        value = json.loads(stripped)
+    except json.JSONDecodeError:
+        value = None
+    if isinstance(value, dict):
+        return value
+    return _first_json_object(raw_text or "")
+
+
+# Sent as a second text block in the user turn on the ONE retry. It only asks
+# for the format the system prompt already demands; it adds no content rules,
+# so the retry can't change what is extracted (flag, don't fabricate).
+_RETRY_REMINDER = {
+    "unreadable": ("Reply with only the JSON object described in your instructions: "
+                   "nothing before or after it, no markdown fences. If the transcript is "
+                   "too short or isn't a consultation, still return the JSON object with "
+                   "nulls and flags."),
+    "truncated": ("Your previous reply was cut off before the JSON object ended. Reply "
+                  "with only the JSON object described in your instructions, written "
+                  "compactly (no indentation or line breaks)."),
+}
+
+
 def _extract(system_prompt_template: str, transcript: str, label: str,
              user_message: str = None) -> dict:
     """Send the transcript to Claude with the given system prompt and parse JSON.
 
-    Used by both extract_intake() and extract_consultation(). The behavior
-    matches the original extract_intake exactly so existing callers are
-    unchanged. `user_message` (default: the transcript) is what is sent.
+    Used by both extract_intake() and extract_consultation() (callers
+    unchanged). `user_message` (default: the transcript) is what is sent.
+
+    F-206: the reply is parsed robustly (parse_json_reply). A reply that still
+    can't be read, isn't a JSON object, or was cut off (stop_reason
+    "max_tokens") gets ONE retry: the same request plus a short format
+    reminder in the user turn. Still failing -> ExtractionError with a fixed
+    message (TRUNCATED_MESSAGE when the last reply was cut off, else
+    UNREADABLE_MESSAGE), the last raw reply on .raw_response and its
+    stop_reason on .stop_reason. Logs carry lengths and stop_reason only,
+    never the transcript or the reply.
     """
     logger.info(
         "%s extraction started (transcript length: %d chars)", label, len(transcript)
     )
 
     system_prompt = _inject_date(system_prompt_template)
+    content = transcript if user_message is None else user_message
 
-    try:
-        response = _client.messages.create(
-            model=MODEL,
-            max_tokens=MAX_TOKENS,
-            temperature=TEMPERATURE,
-            system=[
-                {
-                    "type": "text",
-                    "text": system_prompt,
-                    # Cache the (large, stable) system prompt across calls.
-                    "cache_control": {"type": "ephemeral"},
-                }
-            ],
-            messages=[{"role": "user",
-                       "content": transcript if user_message is None else user_message}],
+    raw_text, stop_reason, problem = None, None, None
+    for attempt in (1, 2):
+        if attempt == 1:
+            message_content = content
+        else:
+            message_content = [{"type": "text", "text": content},
+                               {"type": "text", "text": _RETRY_REMINDER[problem]}]
+        try:
+            response = _client.messages.create(
+                model=MODEL,
+                max_tokens=MAX_TOKENS,
+                temperature=TEMPERATURE,
+                system=[
+                    {
+                        "type": "text",
+                        "text": system_prompt,
+                        # Cache the (large, stable) system prompt across calls.
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ],
+                messages=[{"role": "user", "content": message_content}],
+            )
+        except anthropic.APIError as exc:
+            logger.error("%s extraction failed: API error: %s", label, exc)
+            raise ExtractionError(f"Claude API error: {exc}",
+                                  raw_response=raw_text, stop_reason=stop_reason)
+
+        raw_text = _response_text(response)
+        stop_reason = getattr(response, "stop_reason", None)
+        stop_reason = stop_reason if isinstance(stop_reason, str) else None
+        result = None if stop_reason == "max_tokens" else parse_json_reply(raw_text)
+        if result is not None:
+            if attempt > 1:
+                logger.info("%s extraction succeeded on the retry (stop_reason=%s)",
+                            label, stop_reason)
+            return result
+        problem = "truncated" if stop_reason == "max_tokens" else "unreadable"
+        logger.warning(
+            "%s extraction attempt %d unusable: %s (stop_reason=%s, reply length: %d chars)",
+            label, attempt, problem, stop_reason, len(raw_text),
         )
-    except anthropic.APIError as exc:
-        logger.error("%s extraction failed: API error: %s", label, exc)
-        raise ExtractionError(f"Claude API error: {exc}")
 
-    raw_text = _response_text(response)
-
-    try:
-        result = json.loads(_strip_code_fences(raw_text))
-    except json.JSONDecodeError as exc:
-        logger.error(
-            "%s extraction failed: could not parse JSON response: %s", label, exc
-        )
-        raise ExtractionError(
-            f"Claude returned malformed JSON: {exc}", raw_response=raw_text
-        )
-
-    if not isinstance(result, dict):
-        logger.error("%s extraction failed: parsed response is not a JSON object", label)
-        raise ExtractionError(
-            "Parsed response is not a JSON object", raw_response=raw_text
-        )
-
-    return result
+    message = TRUNCATED_MESSAGE if problem == "truncated" else UNREADABLE_MESSAGE
+    logger.error("%s extraction failed after one retry: %s (stop_reason=%s)",
+                 label, problem, stop_reason)
+    raise ExtractionError(message, raw_response=raw_text, stop_reason=stop_reason)
 
 
 # --- Materials (flag, don't fabricate) ----------------------------------------
