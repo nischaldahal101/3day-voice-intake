@@ -5,13 +5,13 @@ import {
 } from '../lib/api.js'
 import { fmtDateTime, isObj, str } from '../lib/admin.js'
 import {
-  DASH, DOC_STATUS_LABEL, canDeleteDocument, count, customerPageNeedsRefresh, deleteDocumentPrompt,
-  docTypeLabel, flagLabel, listStatusLabel, materialListSummary, qtyMeta, shortDocName, textOr, unitPriceText,
+  DASH, canDeleteDocument, count, customerPageNeedsRefresh, deleteDocumentPrompt,
+  docNames, docRowStatus, docsDeleteHint, flagLabel, listStatusLabel, materialListSummary, qtyMeta, textOr, unitPriceText,
 } from '../lib/documents.js'
 import { FillCard, FillDetails, useEstimateFill } from './FillEstimate.jsx'
 import { EMAIL_RE, telHref } from './CustomerProfileCard.jsx'
 import { formatCustomerDate, mapsHref } from '../lib/format.js'
-import { ArrowLeft, Mail, MapPin, Phone, RefreshCw, RotateCw, Send, Trash2, Undo2, Upload, X } from 'lucide-react'
+import { ArrowLeft, Mail, MapPin, Phone, RefreshCw, RotateCw, Send, Undo2, Upload, X } from 'lucide-react'
 import { BackButton, Btn, IconButton, ItemRow, ItemRows, RoundLink, Section, SwipeRow } from './ui.jsx'
 
 const REFRESH_MS = 5000
@@ -21,15 +21,18 @@ const SEND_POLL_MAX = 40 // ~2 min waiting for the worker to record the send / l
 const ONYX_FILL_INTRO = 'Fills the shower and accessories lines from the Onyx orders.'
 
 // O3: every document whose job name doesn't match the customer, as one warning (or null).
-// UI-3: shortened, never removed; each document by a short name ("Onyx Collection order · Dec 20",
-// from its row on this page), else its file name cut with an ellipsis by CSS (full name on hover / VoiceOver).
+// UI-3: shortened, never removed. Each document by the same name as its row on this page
+// ("Onyx Collection order · Dec 20"; F-220: + the time, else the file name, when two would read the
+// same: documents.docNames); a document not in the list: its file name cut with an ellipsis by CSS.
 function jobNameWarning(list, docs) {
   const w = Array.isArray(list) ? list.filter(isObj) : []
   if (!w.length) return null
-  const rows = Array.isArray(docs) ? docs.filter(isObj) : []
+  const known = docNames(docs)
   const names = w.map((x) => {
-    const n = shortDocName(rows.find((r) => r.id === x.document_id), str(x.filename) || str(x.document_id))
-    return n.truncate ? <span className="short-name" title={n.text}>{n.text}</span> : n.text
+    const n = known.get(x.document_id)
+    if (n) return n.name
+    const f = str(x.filename) || str(x.document_id) || 'a document'
+    return <span className="short-name" title={f}>{f}</span>
   })
   return (
     <>
@@ -38,6 +41,8 @@ function jobNameWarning(list, docs) {
     </>
   )
 }
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
 
 function cssToken(s) {
   return String(s || '').replace(/[^a-z_]/g, '')
@@ -77,6 +82,8 @@ function CustomerHeader({ customer, fallback }) {
 function Documents({ docs, onOpen, onDelete, deletingId, rowErrors, isAdmin, onUpload, canUpload }) {
   const list = Array.isArray(docs) ? docs.filter((d) => isObj(d) && typeof d.id === 'string') : []
   const errs = isObj(rowErrors) ? rowErrors : {}
+  const names = docNames(list)
+  const notAdmin = isAdmin === false
   return (
     <div className="admin-card">
       <div className="card-head">
@@ -85,52 +92,38 @@ function Documents({ docs, onOpen, onDelete, deletingId, rowErrors, isAdmin, onU
           <Btn icon={Upload} className="btn btn-secondary" onClick={onUpload} disabled={!canUpload}>Upload document</Btn>
         </div>
       </div>
-      {isAdmin === false && list.length > 0 && <p className="admin-note">Delete: {ADMIN_ONLY_NOTE}</p>}
+      {list.length > 0 && (
+        <p className="admin-note">
+          {notAdmin ? `Delete: ${ADMIN_ONLY_NOTE}` : docsDeleteHint(list, isAdmin)}
+        </p>
+      )}
       {!list.length ? <p className="admin-note">No documents.</p> : (
-        // U1: phone-style rows. The open target is a real <button> (title, vendor · type · date,
-        // pills, chevron); Delete is its own button right-aligned at the row's bottom (F-85 kept:
-        // same rule, confirm and inline errors), never inside the open target.
+        // UI-4/UI-5 (chunk 2): one tap target per row (vendor + type, "Dec 20 · 3 lines", at most a
+        // status / warnings pill). Delete = swipe left (same handler: rule, confirm, errors under the
+        // row) or the document page's Delete button; no per-row Delete band any more.
         <ul className="doc-rows" aria-label="Documents">
           {list.map((d) => {
             const warns = count(d.warn_count) || 0
             const lines = count(d.line_count)
-            const notAdmin = isAdmin === false
             const canDelete = canDeleteDocument(d) && !notAdmin
-            const isDeleting = deletingId === d.id
-            const name = str(d.filename) || 'Document'
-            const meta = [
-              str(d.vendor) || 'Vendor not read yet',
-              d.status === 'done' ? docTypeLabel(d.document_type) : null,
-              fmtDateTime(d.created_at),
-            ].filter(Boolean).join(' \u00b7 ')
+            const n = names.get(d.id)
+            const status = docRowStatus(d)
+            const sub = [n.when, lines !== null ? `${lines} line${lines === 1 ? '' : 's'}` : null, n.file]
+              .filter(Boolean).join(' \u00b7 ')
             return (
               <li key={d.id} className={`doc-row${d.status === 'failed' ? ' is-attention' : ''}`}>
-                {/* Swipe left = the same handler as the row's Delete button (confirm, rule, inline error). */}
-                <SwipeRow canDelete={canDelete && (!deletingId || isDeleting)} deleteLabel={`Delete ${name}`} onDelete={() => onDelete(d)}>
-                <button type="button" className="doc-row-open" onClick={() => onOpen(d.id)}>
-                  <span className="doc-row-title">{name}</span>
-                  <span className="doc-row-meta">{meta}</span>
-                  <span className="doc-row-pills">
-                    <span className={`pill job-status status-${cssToken(d.status)}`}>
-                      {DOC_STATUS_LABEL[d.status] || str(d.status) || '?'}
-                    </span>
-                    {d.stuck && <span className="admin-sub">stuck</span>}
-                    {lines !== null && <span className="doc-row-count">{lines} line{lines === 1 ? '' : 's'}</span>}
-                    {warns > 0 && <span className="pill doc-warn-badge">{warns} warning{warns === 1 ? '' : 's'}</span>}
-                  </span>
-                </button>
-                <div className="doc-row-foot">
-                  {!notAdmin && !canDelete && (
-                    <span id={`why-${d.id}`} className="doc-delete-why">Still being read. Delete works once it is done or failed.</span>
-                  )}
-                  <Btn icon={Trash2} type="button" className="btn btn-danger btn-row-delete"
-                    disabled={!canDelete || !!deletingId}
-                    aria-describedby={!notAdmin && !canDelete ? `why-${d.id}` : undefined}
-                    aria-label={`Delete ${name}`}
-                    onClick={() => onDelete(d)}>
-                    {isDeleting ? 'Deleting…' : 'Delete'}
-                  </Btn>
-                </div>
+                <SwipeRow canDelete={canDelete && (!deletingId || deletingId === d.id)}
+                  deleteLabel={`Delete ${n.name}`} onDelete={() => onDelete(d)}>
+                  <button type="button" className="doc-row-open" onClick={() => onOpen(d.id)}>
+                    <span className="doc-row-title">{n.title}</span>
+                    {sub && <span className="doc-row-meta">{sub}</span>}
+                    {(status || warns > 0) && (
+                      <span className="doc-row-pills">
+                        {status && <span className={status.className}>{status.text}</span>}
+                        {warns > 0 && <span className="pill doc-warn-badge">{warns} warning{warns === 1 ? '' : 's'}</span>}
+                      </span>
+                    )}
+                  </button>
                 </SwipeRow>
                 {errs[d.id] && (
                   <p className="admin-note is-error doc-row-error" role="alert">{errs[d.id]}</p>
@@ -257,7 +250,7 @@ function Troubleshooting({ d }) {
           <div className="admin-field"><dt>Status</dt><dd>{textOr(f.raw_status)}</dd></div>
           <div className="admin-field"><dt>Mode</dt><dd>{textOr(f.mode)}</dd></div>
           <div className="admin-field"><dt>Lines / documents</dt>
-            <dd>{count(p.line_count) ?? 0} line(s) from {count(p.document_count) ?? 0} read document(s)</dd></div>
+            <dd>{plural(count(p.line_count) ?? 0, 'line')} from {plural(count(p.document_count) ?? 0, 'read document')}</dd></div>
         </dl>
         {str(p.notes) && (
           <details className="admin-raw">
@@ -473,7 +466,7 @@ export default function DocumentCustomer({
     const ok = window.confirm(
       'Send the combined vendor material list to FieldPulse?\n\n' +
       `Customer: ${str(d.customer_name) || customerId}\n` +
-      `${count(d.preview && d.preview.line_count) ?? 0} line(s).\n\n` +
+      `${plural(count(d.preview && d.preview.line_count) ?? 0, 'line')}.\n\n` +
       'It creates (or replaces) the "Vendor materials" list the app made for this customer. ' +
       "The worker's write mode still decides: in a dry run nothing is sent.",
     )

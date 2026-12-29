@@ -1,15 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import { fetchDocumentCustomers } from '../lib/api.js'
-import { fmtDateTime, str } from '../lib/admin.js'
-import { count, customerRowNeedsRefresh, listStatusLabel } from '../lib/documents.js'
-import { RefreshCw, RotateCw, Upload } from 'lucide-react'
-import { BackButton, Btn } from './ui.jsx'
+import { str } from '../lib/admin.js'
+import { customerRowNeedsRefresh, customerRowPill, customerRowSummary } from '../lib/documents.js'
+import { Plus, RefreshCw, RotateCw } from 'lucide-react'
+import { BackButton, Btn, IconButton } from './ui.jsx'
 
 const REFRESH_MS = 5000
-
-function cssToken(s) {
-  return String(s || '').replace(/[^a-z_]/g, '')
-}
 
 // Vendor documents, customer first (stage P2): every customer with documents,
 // newest upload first, searchable by name. Refreshes itself every 5 s while any
@@ -49,12 +45,18 @@ export default function DocumentCustomers({ onBack, onOpenCustomer, onUpload }) 
   }, [items, q])
 
   return (
-    <section className="screen screen-admin screen-documents">
+    <section className="screen screen-admin screen-documents screen-doc-customers">
+      {/* UI-9 (chunk 2): Upload = round "+" and Refresh = a round icon in the header (Notes / Files);
+          the search is the first thing under it. The list still refreshes itself while anything is read.
+          UI-18 / F-223: no eyebrow line here (the title says it), and the title never breaks inside a word. */}
       <header className="topbar">
         <BackButton onClick={onBack} />
         <div className="topbar-text">
-          <span className="topbar-eyebrow">Quotes, orders, receipts</span>
           <h2 className="topbar-title">Vendor documents</h2>
+        </div>
+        <div className="topbar-actions">
+          <IconButton icon={RefreshCw} label="Refresh" className="topbar-icon" onClick={() => setReload((n) => n + 1)} />
+          <IconButton icon={Plus} label="Upload document" className="topbar-icon is-round" onClick={onUpload} />
         </div>
       </header>
 
@@ -67,12 +69,6 @@ export default function DocumentCustomers({ onBack, onOpenCustomer, onUpload }) 
           onChange={(e) => setQ(e.target.value)}
           aria-label="Search customers by name"
         />
-        <Btn icon={Upload} className="btn btn-primary doc-upload-btn" onClick={onUpload}>
-          Upload document
-        </Btn>
-        <Btn icon={RefreshCw} className="btn btn-tertiary admin-refresh" onClick={() => setReload((n) => n + 1)}>
-          Refresh
-        </Btn>
       </div>
 
       <div className="admin-body">
@@ -88,6 +84,7 @@ export default function DocumentCustomers({ onBack, onOpenCustomer, onUpload }) 
         {items && items.length === 0 && (
           <div className="state empty">
             <p className="empty-msg">No vendor documents yet. Upload a quote, order or receipt PDF.</p>
+            <Btn icon={Plus} className="btn btn-primary" onClick={onUpload}>Upload document</Btn>
           </div>
         )}
         {shown && items.length > 0 && shown.length === 0 && (
@@ -98,42 +95,25 @@ export default function DocumentCustomers({ onBack, onOpenCustomer, onUpload }) 
             <div className="admin-tr admin-th" role="row">
               <span role="columnheader">Customer</span>
               <span role="columnheader">Documents</span>
-              <span role="columnheader">Last upload</span>
-              <span role="columnheader">FieldPulse list</span>
+              <span role="columnheader">Status</span>
             </div>
+            {/* UI-9: "3 documents · Dec 20" + at most ONE pill (documents.customerRowPill). */}
             {shown.map((it) => {
-              const docs = count(it.document_count)
-              const busy = count(it.processing_count) || 0
-              const warns = count(it.warn_count) || 0
-              const fp = cssToken(it.fieldpulse_status)
+              const pill = customerRowPill(it)
+              const sub = customerRowSummary(it)
               return (
                 <button
                   key={it.customer_id}
-                  className={`admin-tr admin-row${fp === 'attention' ? ' is-attention' : ''}`}
+                  className={`admin-tr admin-row${it.fieldpulse_status === 'attention' ? ' is-attention' : ''}`}
                   role="row"
                   onClick={() => onOpenCustomer(it.customer_id)}
                 >
                   <span className="admin-td admin-td-name" role="cell">
                     {str(it.customer_name) || <em className="muted">Customer #{it.customer_id}</em>}
                   </span>
+                  <span className="admin-td admin-td-date" role="cell">{sub || '\u2014'}</span>
                   <span className="admin-td" role="cell">
-                    <span className="admin-cell-label">Documents </span>
-                    {docs !== null ? docs : '—'}
-                    {busy > 0 && <span className="admin-sub"> · {busy} reading…</span>}
-                    {warns > 0 && (
-                      <span className="pill doc-warn-badge" title="Checks have warnings">
-                        {warns} warning{warns === 1 ? '' : 's'}
-                      </span>
-                    )}
-                  </span>
-                  <span className="admin-td admin-td-date" role="cell">
-                    <span className="admin-cell-label">Last upload </span>
-                    {fmtDateTime(it.last_upload_at) || '—'}
-                  </span>
-                  <span className="admin-td" role="cell">
-                    <span className={`pill fp-list fp-list-${fp || 'not_sent'}`}>
-                      {listStatusLabel(it.fieldpulse_status)}
-                    </span>
+                    <span className={pill.className}>{pill.text}</span>
                   </span>
                 </button>
               )

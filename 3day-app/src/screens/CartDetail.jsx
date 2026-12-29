@@ -5,13 +5,13 @@ import {
 } from '../lib/api.js'
 import { fmtDateTime, isObj, str } from '../lib/admin.js'
 import {
-  DASH, cartBadge, cartMoney, deleteCartPrompt, expiryText, fillWait, fpStateLabel, groupByRoom, itemTitle,
-  itemTypeView, lineTotal, matchPending, matchText, qtyText, safeLink,
+  DASH, cartBadge, cartItemRow, cartMoney, deleteCartPrompt, expiryText, fillWait, fpStateLabel, groupByRoom,
+  matchPending, matchText, safeLink,
 } from '../lib/carts.js'
 import CustomerPicker from './CustomerPicker.jsx'
 import { FillCard, FillDetails, useEstimateFill } from './FillEstimate.jsx'
 import { ArrowLeft, Link2, RotateCw, Trash2 } from 'lucide-react'
-import { BackButton, Btn, Section } from './ui.jsx'
+import { BackButton, Btn, ItemRow, ItemRows, Section } from './ui.jsx'
 
 const POLL_MS = 3000
 const MAX_POLLS = 40 // ~2 min while the automatic match runs
@@ -138,43 +138,32 @@ function Rooms({ items, typesInfo }) {
     )
   }
   const total = groups.reduce((n, g) => n + g.items.length, 0)
+  // Vendor UI chunk 2: the same phone rows as the material list (carts.cartItemRow): brand + model +
+  // price, muted "Qty 2 · $X each · finish · Looks like: X", "Type couldn't be identified" as a pill,
+  // the Ferguson product page as a 44 px "View" link under the grey line (UI-16: never beside the
+  // price, so every price sits at the right edge).
   return (
     <Section title={`Items (${total})`}>
       {groups.map((g) => (
-    <div className="cart-room" key={g.room}>
-      <h4 className="doc-section-title">{g.room} ({g.items.length})</h4>
-      <div className="doc-lines-wrap">
-        <table className="doc-lines">
-          <thead>
-            <tr>
-              <th>Item</th><th>Type</th><th>Finish</th><th className="num">Qty</th>
-              <th className="num">Unit price</th><th className="num">Line total</th><th>Link</th>
-            </tr>
-          </thead>
-          <tbody>
+        <div className="cart-room" key={g.room}>
+          <h4 className="doc-section-title">{g.room} ({g.items.length})</h4>
+          <ItemRows label={g.room}>
             {g.items.map((it, i) => {
+              const row = cartItemRow(it, typesInfo)
               const href = safeLink(it.product_url)
-              const type = itemTypeView(it, typesInfo)
               return (
-                <tr key={i}>
-                  <td data-label="Item">{itemTitle(it)}</td>
-                  <td data-label="Type">
-                    {type.flag ? <span className="cart-type-flag">{type.text}</span> : type.text}
-                  </td>
-                  <td data-label="Finish">{str(it.finish) || DASH}</td>
-                  <td data-label="Qty" className="num">{qtyText(it.quantity)}</td>
-                  <td data-label="Unit price" className="num">{cartMoney(it.unit_price)}</td>
-                  <td data-label="Line total" className="num">{lineTotal(it.quantity, it.unit_price)}</td>
-                  <td data-label="Link">
-                    {href ? <a href={href} target="_blank" rel="noopener noreferrer">View</a> : DASH}
-                  </td>
-                </tr>
+                <ItemRow key={i} title={row.title}
+                  amount={row.amount || <span className="item-row-none">No price</span>}
+                  meta={row.meta} flags={[row.flag]}>
+                  {href ? (
+                    <a className="btn btn-tertiary item-row-link" href={href} target="_blank" rel="noopener noreferrer"
+                      aria-label={`View ${row.title} on Ferguson`}>View</a>
+                  ) : null}
+                </ItemRow>
               )
             })}
-          </tbody>
-        </table>
-      </div>
-    </div>
+          </ItemRows>
+        </div>
       ))}
     </Section>
   )

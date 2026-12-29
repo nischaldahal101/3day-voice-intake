@@ -1393,8 +1393,10 @@ a { color: var(--link); }
 }
 .admin-card-title {
   margin: 0 0 10px;
-  font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
-  color: var(--text-secondary);
+  /* UI-11 (chunk 2): sentence case, iOS "headline" (17 pt ~ 1.0625rem semibold), so a card title no
+     longer looks like a field label. Small caps stay only for in-card section labels (.doc-section-title). */
+  font-size: 1.0625rem; font-weight: var(--fw-semibold); line-height: 1.35; letter-spacing: -0.005em;
+  color: var(--text);
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
 }
 .admin-fields { margin: 0; display: grid; gap: 8px; }
@@ -1522,14 +1524,14 @@ code { font-size: 12px; overflow-wrap: anywhere; }
 }
 
 /* ---- Vendor documents (stage P1b) ---- */
-.doc-upload-btn { justify-self: start; }
 .doc-td-file { color: var(--text-secondary); }
 .doc-warn-badge {
   margin-left: 6px; background: var(--warn-bg); color: var(--warn-text);
   text-transform: none; letter-spacing: 0; white-space: nowrap;
 }
 @media (min-width: 760px) {
-  .screen-documents .admin-tools { grid-template-columns: auto 1fr auto; }
+  /* F-222: the search is the only tool left (Upload / Refresh moved to the header): full width. */
+  .screen-documents .admin-tools { grid-template-columns: 1fr; }
   .doc-table .admin-tr {
     grid-template-columns: 170px minmax(140px, 1fr) 130px 90px minmax(140px, 1fr) 110px 150px;
   }
@@ -1549,30 +1551,9 @@ code { font-size: 12px; overflow-wrap: anywhere; }
 .cart-type-flag { color: var(--warn-text); font-style: italic; }
 .doc-check-ok { color: var(--ok-text); }
 .doc-check-info { color: var(--text-secondary); }
-.doc-lines-wrap { overflow-x: auto; }
-.doc-lines { width: 100%; border-collapse: collapse; font-size: 13px; }
-.doc-lines th, .doc-lines td {
-  padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top;
-  overflow-wrap: anywhere;
-}
-.doc-lines th {
-  font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em;
-  color: var(--text-muted); white-space: nowrap;
-}
-.doc-lines .num { text-align: right; white-space: nowrap; }
-/* Phones: each line as a small card, label before each value. */
-@media (max-width: 759px) {
-  .doc-lines thead { display: none; }
-  .doc-lines, .doc-lines tbody, .doc-lines tr, .doc-lines td { display: block; width: 100%; }
-  .doc-lines tr { padding: 8px 0; border-bottom: 1px solid var(--border); }
-  .doc-lines td { border: 0; padding: 2px 0; text-align: left; }
-  .doc-lines .num { text-align: left; }
-  .doc-lines td::before { content: attr(data-label) ": "; color: var(--text-muted); }
-}
-
 /* ---- Vendor documents per customer (stage P2) ---- */
 @media (min-width: 760px) {
-  .doc-cust-table .admin-tr { grid-template-columns: minmax(160px, 1fr) 220px 170px 150px; }
+  .doc-cust-table .admin-tr { grid-template-columns: minmax(160px, 1fr) 220px 170px; }
   .doc-cust-docs .admin-tr {
     /* Shrinkable tracks + an auto action column: Delete always fits the row (F-87). */
     grid-template-columns:
@@ -1637,7 +1618,8 @@ code { font-size: 12px; overflow-wrap: anywhere; }
   display: inline-block; margin: 0 4px 2px 0; padding: 1px 6px; border-radius: var(--radius-sm);
   background: var(--warn-bg); color: var(--warn-text); font-size: 12px; white-space: nowrap;
 }
-.doc-section-title { margin: 12px 0 4px; font-size: 15px; }
+.doc-section-title { margin: 0.875rem 0 0.25rem; font-size: 0.8125rem; font-weight: var(--fw-semibold);
+  text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
 .doc-list-notes { white-space: pre-wrap; font-size: 13px; color: var(--text-secondary); margin: 0; }
 .doc-cust-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 
@@ -1658,12 +1640,9 @@ code { font-size: 12px; overflow-wrap: anywhere; }
    shared Fill estimate card (.fill-card, also on carts). Relative units so iOS text size works. */
 /* (C1: the old local AA grey override is gone: the global --text-muted is AA everywhere now.) */
 .doc-cust-page { font-size: 1rem; padding-left: var(--safe-left); padding-right: var(--safe-right); }
-:is(.doc-cust-page, .fill-card) .doc-lines { font-size: 1rem; }
-:is(.doc-cust-page, .fill-card) .doc-lines td { overflow-wrap: break-word; }
 :is(.doc-cust-page, .fill-card) :is(.admin-note, .admin-td, .admin-warn, .admin-alert, .fill-estimate,
-  .admin-field dd, .doc-delete-why, .doc-section-title, .doc-check) { font-size: 1rem; }
+  .admin-field dd, .doc-check) { font-size: 1rem; }
 .doc-cust-page .cust-head-row { font-size: 1rem; }
-:is(.doc-cust-page, .fill-card) .admin-card-title { font-size: 0.8125rem; }
 /* Table headers, cell labels and badges: never under 12 px. */
 :is(.doc-cust-page, .fill-card) :is(th, .admin-th > *, .admin-cell-label, .admin-sub, .doc-warn-badge,
   .doc-flag) { font-size: 0.75rem; }
@@ -1674,7 +1653,6 @@ code { font-size: 12px; overflow-wrap: anywhere; }
 :is(.doc-cust-page, .fill-card) :is(button, select, summary) { min-height: 2.75rem; }
 :is(.doc-cust-page, .fill-card) .card-actions, :is(.doc-cust-page, .fill-card) .doc-cust-actions { gap: 0.5rem; }
 .doc-cust-page .doc-remove { min-width: 2.75rem; font-size: 1.125rem; }
-.doc-cust-page .btn-row-delete { min-width: 2.75rem; }
 :is(.doc-cust-page, .fill-card) select { max-width: 100%; font-size: 1rem; }
 /* Visible focus for keyboard / switch control. */
 :is(.doc-cust-page, .fill-card) :is(button, select, summary, a, [tabindex]):focus-visible {
@@ -1695,7 +1673,6 @@ code { font-size: 12px; overflow-wrap: anywhere; }
 .doc-cust-page .cust-head-row a { display: inline-flex; align-items: center; min-height: 2.75rem;
   min-width: 2.75rem; }
 .doc-cust-page .cust-head-company { margin: 0.25rem 0 0; font-size: 1rem; color: var(--text-secondary); }
-.doc-delete-why { grid-column: 1 / -1; color: var(--text-muted); } /* own row: never squeezes the cells */
 /* This page's own top bar: 44 px Back, 12 px+ eyebrow in the AA grey (F-159/F-160). */
 /* (C1: the 44 px Back, 12 px eyebrow, focus ring and side safe areas are now on every .topbar.) */
 /* Phone document cards: the right column may take at most half the row, so 16 px file names can't
@@ -1717,7 +1694,6 @@ code { font-size: 12px; overflow-wrap: anywhere; }
 .cart-page .cart-back { align-self: center; width: auto; }
 /* (2026-12-29: the Fill card's table + its column shares are gone: it uses .item-rows, below.) */
 .doc-cust-top .topbar-title { white-space: normal; overflow-wrap: anywhere; }
-.cart-page .doc-lines a { display: inline-flex; align-items: center; min-height: 2.75rem; min-width: 2.75rem; }
 /* F-166: long status pills (e.g. "Linked: <long customer name>") wrap inside their card / row instead of
    running past it; the full name stays. Cart page, shared Fill card and the cart list. */
 :is(.doc-cust-page, .fill-card, .cart-table) .pill { white-space: normal; overflow-wrap: anywhere;
@@ -1794,7 +1770,7 @@ code { font-size: 12px; overflow-wrap: anywhere; }
 summary { min-height: 2.75rem; padding-block: 0.625rem; cursor: pointer; box-sizing: border-box; }
 .admin-stat-label { font-size: 0.75rem; }
 .admin-fields dd a, .profile-row a { display: inline-flex; align-items: center; min-height: 2.75rem; min-width: 2.75rem; }
-.admin-th, .doc-lines th { font-size: 0.75rem; }
+.admin-th { font-size: 0.75rem; }
 .mode-tab-sub { font-size: 0.75rem; }
 /* 12 px floor app-wide (C1): every former 10-11 px label is 0.75rem now (sed over this file). */
 .profile-rows { gap: 8px; }
@@ -1858,8 +1834,8 @@ summary { min-height: 2.75rem; padding-block: 0.625rem; cursor: pointer; box-siz
 .doc-row.is-attention { border-left: 4px solid var(--danger); }
 .doc-row-open {
   appearance: none; width: 100%; min-height: 2.75rem; margin: 0; border: 0; background: transparent;
-  font: inherit; color: inherit; text-align: left; cursor: pointer; border-radius: var(--radius-md) var(--radius-md) 0 0;
-  display: flex; flex-direction: column; gap: 0.25rem; padding: 0.75rem 2.75rem 0.5rem 0.875rem; position: relative;
+  font: inherit; color: inherit; text-align: left; cursor: pointer; border-radius: inherit;
+  display: flex; flex-direction: column; gap: 0.25rem; padding: 0.75rem 2.75rem 0.75rem 0.875rem; position: relative;
 }
 .doc-row-open::after {
   content: ''; position: absolute; right: 0.75rem; top: 50%; width: 1.25rem; height: 1.25rem;
@@ -1874,12 +1850,7 @@ summary { min-height: 2.75rem; padding-block: 0.625rem; cursor: pointer; box-siz
 .doc-row-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 0.375rem 0.5rem; margin-top: 0.25rem; }
 .doc-row-pills .doc-warn-badge { margin-left: 0; }
 .doc-row-count { font-size: 0.875rem; color: var(--text-secondary); }
-.doc-row-foot {
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 0.5rem;
-  padding: 0.5rem 0.75rem 0.625rem; border-top: 1px solid var(--border);
-}
-.doc-row-foot .doc-delete-why { flex: 1 1 12rem; font-size: 0.875rem; }
-.doc-row .doc-row-error { margin: 0; padding: 0 0.875rem 0.75rem; }
+.doc-row .doc-row-error { margin: 0; padding: 0.5rem 0.875rem 0.75rem; border-top: 1px solid var(--border); }
 
 /* Phone lists (Consultations, Vendor documents customers, Carts) under 760 px: a title line, then the
    other cells flowing as one wrapped secondary line + pills, chevron at the end (desktop table unchanged). */
@@ -1892,24 +1863,6 @@ summary { min-height: 2.75rem; padding-block: 0.625rem; cursor: pointer; box-siz
   .admin-table .admin-row > .admin-td-name { flex: 1 0 100%; order: -2; font-size: 1rem; color: var(--text); }
   .admin-table .admin-row > .admin-td-date { flex: 1 0 100%; order: -1; color: var(--text-muted); }
   .admin-table .admin-row .pill { margin: 0.125rem 0.25rem 0.125rem 0; }
-}
-
-/* Tables on phones (material list, Fill items, cart items, document lines): each row is a small card,
-   label ABOVE its value, no horizontal scroll. */
-@media (max-width: 759px) {
-  .doc-lines tr { padding: 0.625rem 0; display: grid; gap: 0.375rem 0.75rem;
-    grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  /* Text cells take the full row; number cells (qty, prices, totals) sit side by side. */
-  .doc-lines td { display: block; padding: 0; font-size: 1rem; grid-column: 1 / -1; min-width: 0; }
-  .doc-lines td.num { grid-column: auto; }
-  .doc-lines td::before {
-    content: attr(data-label); display: block; font-size: 0.75rem; font-weight: var(--fw-semibold);
-    text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); margin-bottom: 0.125rem;
-  }
-  .doc-lines td:first-child { font-weight: var(--fw-semibold); }
-  .doc-lines td[data-label="Remove"]::before { content: none; }
-  .doc-lines td[data-label="Remove"] { justify-self: end; grid-column: 1 / -1; }
-  .doc-lines-wrap { overflow-x: visible; }
 }
 
 /* Body text 16 px (HIG body 17 pt ~ 16 CSS px); secondary lines 14 px; never under 12 px. */
@@ -2138,3 +2091,71 @@ summary { min-height: 2.75rem; padding-block: 0.625rem; cursor: pointer; box-siz
 .fill-price-cap { font-size: 0.75rem; font-weight: var(--fw-semibold); color: var(--text-muted); line-height: 1.3; }
 .item-row-none { font-weight: var(--fw-regular); font-size: 0.875rem; color: var(--text-muted); }
 .fill-card .fill-notice { margin: 0.25rem 0; }
+
+/* =========================================================================
+   Vendor documents UI chunk 2 (2026-12-29, UI-4..UI-11).
+   ========================================================================= */
+/* UI-9: icon actions on the right of a header (Refresh, round "+" Upload): white 44 px like Back. */
+.topbar-actions { margin-left: auto; display: flex; align-items: center; gap: 0.5rem; flex-shrink: 0; }
+.topbar .topbar-icon {
+  width: 2.75rem; height: 2.75rem; border: 0; border-radius: 50%; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  background: rgba(255, 255, 255, 0.16); color: var(--on-primary);
+  transition: background 120ms ease, transform 80ms ease;
+}
+.topbar .topbar-icon.is-round { border-radius: 50%; background: var(--surface); color: var(--primary); box-shadow: var(--shadow-sm); }
+.topbar .topbar-icon .icon { width: 1.375rem; height: 1.375rem; }
+.topbar .topbar-icon:hover { background: rgba(255, 255, 255, 0.28); }
+.topbar .topbar-icon.is-round:hover { background: var(--primary-tint); color: var(--primary-strong); }
+.topbar .topbar-icon:active { transform: translateY(1px); }
+
+/* UI-6: Settings-style rows (ui.jsx InfoRows): label left, value right, one line each; a long value
+   wraps under its label at 320 px instead of squeezing it. */
+.info-rows { margin: 0; display: flex; flex-direction: column; min-width: 0; }
+.info-row {
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0.125rem 1rem;
+  padding: 0.5rem 0; border-bottom: 1px solid var(--border); font-size: 1rem; line-height: 1.4; min-width: 0;
+}
+.info-row:last-child { border-bottom: 0; }
+.info-row dt { color: var(--text-muted); flex: 0 0 auto; }
+.info-row dd { margin: 0 0 0 auto; min-width: 0; max-width: 100%; text-align: right; color: var(--text);
+  overflow-wrap: anywhere; }
+.info-row.is-strong :is(dt, dd) { color: var(--text); font-weight: var(--fw-bold); }
+/* Receipt totals under a list: a little room above, the rows' own lines are enough. */
+.doc-receipt { margin-top: 0.5rem; border-top: 1px solid var(--border-strong); }
+.doc-receipt .doc-section-title { margin-top: 0.625rem; }
+.doc-checks-passed { margin-top: 0.5rem; }
+.doc-page .admin-delete .btn { width: auto; }
+/* Cart item rows (UI-16): the Ferguson page link is a 44 px target UNDER the grey line, so every
+   price stays at the right edge. The negative margin lines its text up with the row text. */
+.item-row-link { min-height: 2.75rem; min-width: 2.75rem; padding: 0.5rem 0.75rem; width: auto; font-size: 0.875rem;
+  margin-left: -0.75rem; margin-bottom: -0.5rem; }
+/* UI-18 / F-223: the vendor documents list title breaks only between words (a word that can't fit
+   the line at all still wraps rather than running off the screen). */
+/* With very large text the round buttons drop to their own line (right-aligned) instead of
+   squeezing the title: the title keeps at least its longest word's width (min-width: auto). */
+.screen-doc-customers .topbar { flex-wrap: wrap; row-gap: 0.5rem; }
+.screen-doc-customers .topbar-text { min-width: auto; flex: 1 1 0; max-width: 100%; }
+.screen-doc-customers .topbar-title { overflow-wrap: break-word; word-break: normal; hyphens: manual; }
+/* UI-20: the Onyx document page's pointer to the customer page: one plain 44 px link row. */
+.doc-fill-link {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; min-height: 2.75rem;
+  color: var(--primary); font-weight: var(--fw-semibold); text-decoration: none;
+}
+.doc-fill-link:hover { text-decoration: underline; }
+.doc-fill-link .icon { flex-shrink: 0; }
+
+/* UI-10: selects (Fill card's "Which line?" / "Which estimate?" and every other select): token radius,
+   44 px, a Lucide ChevronDown on the right, the chosen option cut with an ellipsis (the full names
+   stay in the option list). `select.admin-select` so the Consultations filter's own padding /
+   background (earlier in this file) can't drop the chevron. */
+select, select.admin-select {
+  appearance: none; -webkit-appearance: none;
+  min-height: 2.75rem; max-width: 100%; padding: 0.5rem 2.5rem 0.5rem 0.875rem;
+  border: 1px solid var(--border-strong); border-radius: var(--radius-md); color: var(--text);
+  background: var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='%23475569' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 0.75rem center / 1.125rem;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
+}
+select:disabled, select.admin-select:disabled { background-color: var(--surface-2); color: var(--text-muted); cursor: not-allowed; }
+select:focus { border-color: var(--primary); }
+.fill-card .fill-choose select { display: block; width: 100%; margin: 0.25rem 0 0.5rem; }

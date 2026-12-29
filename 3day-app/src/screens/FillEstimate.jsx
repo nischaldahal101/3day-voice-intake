@@ -67,7 +67,7 @@ function OldNew({ old, next }) {
 
 // warning = amber (check first, never blocks); blocked = red (Apply is refused).
 export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose, onApply, onUndo, onRefresh,
-  needsCustomer = false, intro = null, warning = null, blocked = null, applyNote = null }) {
+  needsCustomer = false, intro = null, warning = null, blocked = null, applyNote = null, title = 'Fill estimate' }) {
   const f = isObj(d.fill) ? d.fill : {}
   const plan = isObj(f.plan) ? f.plan : null
   const matched = plan && Array.isArray(plan.matched) ? plan.matched.filter(isObj) : []
@@ -94,7 +94,7 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
   // changes as phone rows; Apply full width right under them. Safety texts are shortened, never removed:
   // Needs attention / restore messages, kept text, the job-name warning, apply_blocked, Fix it by hand.
   return (
-    <Section className="fill-card" title="Fill estimate" summary={estimateLine(f.estimate)}
+    <Section className="fill-card" title={title} summary={estimateLine(f.estimate)}
       badge={(
         <span className={`pill fp-list fp-list-${cssToken(f.state) || 'not_filled'}`}>
           {fillStateLabel(f.state)}

@@ -1,5 +1,6 @@
 // Vendor documents display helpers (stage P1b). Pure: no network, no React state.
 // Every helper re-guards server JSON (any field can be missing or odd).
+import { shortDate } from './format.js'
 
 export const DASH = '—'
 
@@ -118,25 +119,119 @@ export function materialListSummary(preview) {
   return `${n} \u00b7 ${total}${missing ? ` + ${missing} without a price` : ''}`
 }
 
-const SHORT_DATE = { month: 'short', day: 'numeric' }
+// --- Document names, customer rows, checks, totals (vendor documents UI chunk 2) ------------
 
-// UI-3: a document named in a warning: "Onyx Collection order · Dec 20" (vendor + type + upload
-// day; the year only when it isn't this year) from the customer page's document row. Without a
-// read vendor or a date: the file name, `truncate` = true (the screen cuts it with an ellipsis in
-// CSS, never mid-word in the text). `now` is for tests.
-export function shortDocName(doc, filename, now = new Date()) {
+// UI-5: a document in plain words: vendor + type ("Onyx Collection order", "Ferguson quote"; an
+// "other" / unknown type is left out). No vendor yet (being read, stuck or failed): its file name,
+// so the user can tell WHICH PDF (UI-17 / F-225; the status pill says reading / failed); no file
+// name either: "New document" while it is read, else "Vendor document".
+export function docTitle(doc) {
   const d = doc && typeof doc === 'object' ? doc : {}
   const vendor = typeof d.vendor === 'string' && d.vendor.trim() ? d.vendor.trim() : null
-  const at = typeof d.created_at === 'string' ? new Date(d.created_at) : null
-  if (vendor && at && !Number.isNaN(at.getTime())) {
-    const opts = at.getFullYear() === now.getFullYear() ? SHORT_DATE : { ...SHORT_DATE, year: 'numeric' }
-    const type = typeof d.document_type === 'string' && DOC_TYPE_LABEL[d.document_type]
-      ? ` ${DOC_TYPE_LABEL[d.document_type].toLowerCase()}` : ''
-    return { text: `${vendor}${type} \u00b7 ${at.toLocaleDateString('en-US', opts)}`, truncate: false }
+  if (!vendor) {
+    const file = typeof d.filename === 'string' && d.filename.trim() ? d.filename.trim() : null
+    return file || (BUSY.has(d.status) && !d.stuck ? 'New document' : 'Vendor document')
   }
-  const f = typeof filename === 'string' && filename.trim() ? filename.trim()
-    : (typeof d.filename === 'string' && d.filename.trim() ? d.filename.trim() : 'a document')
-  return { text: f, truncate: f !== 'a document' }
+  const t = typeof d.document_type === 'string' && d.document_type !== 'other' && DOC_TYPE_LABEL[d.document_type]
+  return t ? `${vendor} ${t.toLowerCase()}` : vendor
+}
+
+// UI-5 + F-220: the names of ONE customer's documents, unique where the data allows. Each id ->
+// { title, when, file, name }: title = docTitle; when = shortDate ("Dec 20" / "Today 9:04 AM");
+// two documents with the same title on the same day get the time ("Dec 20, 9:04 AM"); still the
+// same (same minute, or no date) -> `file` = their file names. `name` = "<title> · <when>"
+// (+ " (<file>)") for warnings and the swipe Delete label.
+export function docNames(docs, now = new Date()) {
+  const list = (Array.isArray(docs) ? docs : []).filter((d) => d && typeof d === 'object' && typeof d.id === 'string')
+  const out = new Map()
+  for (const d of list) {
+    out.set(d.id, { title: docTitle(d), when: shortDate(d.created_at, now), file: null })
+  }
+  const clashes = (keyOf) => {
+    const seen = new Map()
+    for (const d of list) {
+      const k = keyOf(out.get(d.id))
+      seen.set(k, (seen.get(k) || 0) + 1)
+    }
+    return list.filter((d) => seen.get(keyOf(out.get(d.id))) > 1)
+  }
+  for (const d of clashes((v) => `${v.title}|${v.when}`)) {
+    const t = shortDate(d.created_at, now, true)
+    if (t) out.get(d.id).when = t
+  }
+  for (const d of clashes((v) => `${v.title}|${v.when}`)) {
+    const f = typeof d.filename === 'string' && d.filename.trim() ? d.filename.trim() : null
+    // The title already IS the file name (no vendor yet): don't repeat it.
+    out.get(d.id).file = f && f !== out.get(d.id).title ? f : null
+  }
+  for (const v of out.values()) {
+    v.name = [v.title, v.when].filter(Boolean).join(' \u00b7 ') + (v.file ? ` (${v.file})` : '')
+  }
+  return out
+}
+
+// F-225 / UI-17: a document row's status pill on the customer page (null = none: a done document).
+// Stuck = a leftover of a dead worker (it CAN be deleted): "Stuck", red, never "Reading…".
+export function docRowStatus(doc) {
+  const d = doc && typeof doc === 'object' ? doc : {}
+  if (d.status === 'done') return null
+  if (BUSY.has(d.status) && d.stuck) return { text: 'Stuck', className: 'pill job-status status-failed' }
+  const token = typeof d.status === 'string' ? d.status.replace(/[^a-z_]/g, '') : ''
+  return { text: DOC_STATUS_LABEL[d.status] || token || '?', className: `pill job-status status-${token || 'unknown'}` }
+}
+
+// F-225: the hint above the customer page's document rows; it never promises a swipe on a row that
+// can't be swiped. `isAdmin === false` -> null (the page shows the admin-only note instead).
+export const DOC_SWIPE_HINT = 'To delete one, swipe it left or open it.'
+export const DOC_READING_HINT = 'A document being read can\u2019t be deleted yet.'
+export function docsDeleteHint(docs, isAdmin) {
+  const list = (Array.isArray(docs) ? docs : []).filter((d) => d && typeof d === 'object')
+  if (isAdmin === false || !list.length) return null
+  const can = list.filter(canDeleteDocument).length
+  if (can === list.length) return DOC_SWIPE_HINT
+  return can ? `${DOC_SWIPE_HINT} ${DOC_READING_HINT}` : DOC_READING_HINT
+}
+
+// UI-9: the customers list row's second line: "3 documents · Dec 20".
+export function customerRowSummary(it, now = new Date()) {
+  const r = it && typeof it === 'object' ? it : {}
+  const n = count(r.document_count)
+  return [n === null ? null : `${n} document${n === 1 ? '' : 's'}`, shortDate(r.last_upload_at, now)]
+    .filter(Boolean).join(' \u00b7 ')
+}
+
+// UI-9: at most ONE pill per customers-list row, the most urgent: Needs attention > warnings >
+// reading > the FieldPulse list status. { text, className }.
+export function customerRowPill(it) {
+  const r = it && typeof it === 'object' ? it : {}
+  const fp = typeof r.fieldpulse_status === 'string' ? r.fieldpulse_status.replace(/[^a-z_]/g, '') : ''
+  const warns = count(r.warn_count) || 0
+  const busy = count(r.processing_count) || 0
+  if (fp === 'attention') return { text: LIST_STATUS_LABEL.attention, className: 'pill fp-list fp-list-attention' }
+  if (warns > 0) return { text: `${warns} warning${warns === 1 ? '' : 's'}`, className: 'pill doc-warn-badge' }
+  if (busy > 0) return { text: busy === 1 ? 'Reading\u2026' : `${busy} reading\u2026`, className: 'pill job-status status-processing' }
+  return { text: listStatusLabel(fp), className: `pill fp-list fp-list-${Object.hasOwn(LIST_STATUS_LABEL, fp) ? fp : 'not_sent'}` }
+}
+
+// UI-7: a document's checks: warnings (then notes) shown one by one; passed checks become ONE
+// "N checks passed" line. { shown: [{level, text}], passed: [text] }.
+export function checkGroups(checks) {
+  const list = (Array.isArray(checks) ? checks : []).filter((c) => c && typeof c === 'object' && !Array.isArray(c))
+  const text = (c) => (typeof c.message === 'string' && c.message.trim()) || (typeof c.code === 'string' && c.code.trim()) || DASH
+  return {
+    shown: [...list.filter((c) => c.level === 'warn'), ...list.filter((c) => c.level !== 'warn' && c.level !== 'ok')]
+      .map((c) => ({ level: c.level === 'warn' ? 'warn' : 'info', text: text(c) })),
+    passed: list.filter((c) => c.level === 'ok').map(text),
+  }
+}
+
+// UI-6: printed totals as the last rows of the lines, like a receipt: only the values on the PDF
+// (no "Tax —"), Total last and bold. [{ label, value, strong }].
+export function totalsRows(totals) {
+  const t = totals && typeof totals === 'object' ? totals : {}
+  return [['Subtotal', t.subtotal], ['Tax', t.tax], ['Freight', t.freight], ['Total', t.total]]
+    .filter(([, v]) => typeof v === 'number' && Number.isFinite(v))
+    .map(([label, v]) => ({ label, value: money(v), strong: label === 'Total' }))
 }
 
 // FieldPulse status of a customer's combined vendor list (documents_panel.list_status).

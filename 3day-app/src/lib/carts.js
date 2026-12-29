@@ -400,3 +400,27 @@ export function fillWaitStep(wait, data, error = null) {
   }
   return { done: false, polls, errors: 0, note: null }
 }
+
+// Cart page "Items" (vendor documents UI chunk 2): one phone row per cart line, like the material
+// list. title = brand (else the model); amount = line total (qty x price), else the unit price, else
+// null (the screen shows "No price"); meta = model · Qty 2 · $199.00 each · finish · Looks like: X
+// (empty values left out); `flag` = TYPE_UNKNOWN once the types were decided and this line has none.
+export function cartItemRow(it, typesInfo) {
+  const r = it && typeof it === 'object' && !Array.isArray(it) ? it : {}
+  const t = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null)
+  const brand = t(r.brand)
+  const model = t(r.model)
+  const q = qtyOf(r.quantity)
+  const unit = toCents(r.unit_price)
+  const type = itemTypeView(r, typesInfo)
+  return {
+    // UI-16: brand + model as the title (four Kohler items must not all read "Kohler").
+    title: [brand, model].filter(Boolean).join(' ') || 'Item',
+    // F-224: no readable quantity -> the unit price says "each", so it isn't read as the line total.
+    amount: q !== null && unit !== null ? fmtCents(q * unit) : (unit !== null ? `${fmtCents(unit)} each` : null),
+    meta: [q !== null ? `Qty ${q}` : null,
+      q !== null && q > 1 && unit !== null ? `${fmtCents(unit)} each` : null,
+      t(r.finish), !type.flag && type.text !== DASH ? `Looks like: ${type.text}` : null].filter(Boolean),
+    flag: type.flag ? type.text : null,
+  }
+}

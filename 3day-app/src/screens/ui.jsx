@@ -101,6 +101,25 @@ export function ItemRow({ title, amount = null, meta = [], flags = [], trailing 
   )
 }
 
+// UI-6 (chunk 2): Settings-style rows, label left + value right, one line each (they wrap at 320 px).
+// Rows without a value (null / '' / the old "—") are left out, like Wallet's pass details.
+// <InfoRows rows={[{ label: 'Vendor', value: 'Onyx' }, { label: 'Total', value: '$5.00', strong: true }]} />
+export function InfoRows({ rows, className = '' }) {
+  const list = (Array.isArray(rows) ? rows : []).filter((r) => r && r.value !== null && r.value !== undefined &&
+    r.value !== false && !(typeof r.value === 'string' && (!r.value.trim() || r.value.trim() === '\u2014')))
+  if (!list.length) return null
+  return (
+    <dl className={className ? `info-rows ${className}` : 'info-rows'}>
+      {list.map((r, i) => (
+        <div key={i} className={r.strong ? 'info-row is-strong' : 'info-row'}>
+          <dt>{r.label}</dt>
+          <dd>{r.value}</dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
 // UI-2: a round 44 px action link with a caption under it, like Contacts' call / mail / map.
 // `label` is what VoiceOver reads (e.g. "Call (555) 010-2030"); the caption is short visible text.
 export function RoundLink({ icon, label, caption, href, external = false }) {

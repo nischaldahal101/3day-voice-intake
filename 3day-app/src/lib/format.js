@@ -1,4 +1,5 @@
 // Display formatting shared by screens. No network, no state.
+import { BRANCH_TZ } from './admin.js'
 
 const DATE_FORMAT = { month: 'short', day: 'numeric', year: 'numeric' }
 
@@ -41,4 +42,40 @@ export function cleanMeta(parts) {
 export function mapsHref(address) {
   const a = typeof address === 'string' ? address.trim() : ''
   return a ? `https://maps.apple.com/?q=${encodeURIComponent(a)}` : null
+}
+
+// Vendor documents UI-5 (chunk 2): a short date for lists, like Mail, in the branch timezone:
+// today = "Today 9:04 AM"; this year = "Dec 20"; another year = "Dec 20, 2025". `withTime` adds the
+// time to a day ("Dec 20, 9:04 AM"; used to tell two documents of the same day apart, F-220).
+// null for a missing / bad value. `now` is for tests.
+const DAY_KEY = { timeZone: BRANCH_TZ, year: 'numeric', month: '2-digit', day: '2-digit' }
+const TIME = { timeZone: BRANCH_TZ, hour: 'numeric', minute: '2-digit' }
+export function shortDate(iso, now = new Date(), withTime = false) {
+  if (typeof iso !== 'string' || !iso) return null
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return null
+  const n = now instanceof Date && !Number.isNaN(now.getTime()) ? now : new Date()
+  const key = (x) => x.toLocaleDateString('en-CA', DAY_KEY)
+  const time = d.toLocaleTimeString('en-US', TIME)
+  if (key(d) === key(n)) return `Today ${time}`
+  const sameYear = key(d).slice(0, 4) === key(n).slice(0, 4)
+  const day = d.toLocaleDateString('en-US', sameYear
+    ? { timeZone: BRANCH_TZ, month: 'short', day: 'numeric' }
+    : { timeZone: BRANCH_TZ, month: 'short', day: 'numeric', year: 'numeric' })
+  return withTime ? `${day}, ${time}` : day
+}
+
+// UI-19: a printed calendar date "2026-12-01" -> "Dec 1, 2026" (a plain day: no timezone shift, so it
+// never moves a day). Anything else (a partial date, "12/01/2026", text) is returned as printed;
+// null / empty -> null.
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+export function calendarDate(s) {
+  if (typeof s !== 'string' || !s.trim()) return null
+  const v = s.trim()
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v)
+  if (!m) return v
+  const y = Number(m[1]); const mo = Number(m[2]); const d = Number(m[3])
+  const days = new Date(Date.UTC(y, mo, 0)).getUTCDate()
+  if (mo < 1 || mo > 12 || d < 1 || d > days) return v
+  return `${MONTHS[mo - 1]} ${d}, ${y}`
 }
