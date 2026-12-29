@@ -60,8 +60,8 @@ test('grouping, titles, links, labels', () => {
   assert.equal(count('3'), null)
   assert.equal(expiryText('2026-12-10'), '12/10/2026')
   assert.equal(expiryText(null), '—')
-  assert.match(deleteCartPrompt('Testproject'), /Project: Testproject/)
-  assert.match(deleteCartPrompt(null), /Project: unknown/)
+  assert.match(deleteCartPrompt('Testproject'), /^Delete the cart "Testproject"\?/)
+  assert.match(deleteCartPrompt(null), /"unknown"/)
 })
 
 test('E3: badge, match text, pending', () => {

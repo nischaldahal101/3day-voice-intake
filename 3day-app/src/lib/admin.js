@@ -86,12 +86,10 @@ export function str(v) {
 
 // The ONE confirm text for deleting a consultation (AdminDetail's Delete and the list's swipe).
 export function deleteConsultationPrompt(customerName, createdAt) {
-  return 'Delete this consultation?\n\n' +
-    `Customer: ${str(customerName) || 'No customer linked'}\n` +
-    `Date: ${fmtDateTime(createdAt) || 'unknown'}\n\n` +
-    'This permanently removes it from this app: transcript, extracted details, FieldPulse ' +
-    'step records and the audio recording. It cannot be undone.\n\n' +
-    'FieldPulse is NOT changed. Anything already sent to FieldPulse (comment, task) stays there.'
+  const who = str(customerName) || 'No customer'
+  const when = fmtDateTime(createdAt)
+  return `Delete ${who}${when ? ` (${when})` : ''}?\n\n` +
+    "This can't be undone. Anything already in FieldPulse stays there."
 }
 
 // Same rule as AdminDetail's Delete button: not while queued/processing, and not for a known

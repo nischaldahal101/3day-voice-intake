@@ -140,9 +140,7 @@ export function expiryText(v) {
 
 export function deleteCartPrompt(projectName) {
   const p = typeof projectName === 'string' && projectName.trim() ? projectName : 'unknown'
-  return 'Delete this Ferguson cart?\n\n' +
-    `Project: ${p}\n\n` +
-    'This removes the cart and the email it came from, from this app. It cannot be undone.'
+  return `Delete the cart "${p}"?\n\nThis can't be undone.`
 }
 
 // E4 (retired 2026-11-22): an old cart's last "new draft estimate + material list" record,

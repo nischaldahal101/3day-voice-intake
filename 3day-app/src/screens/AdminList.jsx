@@ -4,9 +4,8 @@ import {
   FP_FILTERS, FP_LABEL, SOURCE_LABEL, canDeleteConsultation, deleteConsultationPrompt, fmtDateTime, str,
 } from '../lib/admin.js'
 import { RefreshCw, RotateCw } from 'lucide-react'
-import { BackButton, Btn, SwipeRow } from './ui.jsx'
-
-const PAGE = 50
+import { BackButton, Btn, DateSections, ListEnd, SwipeRow } from './ui.jsx'
+import { useInfiniteList } from '../lib/useInfiniteList.js'
 
 function fpLabel(item, labels) {
   return (labels && str(labels[item.fieldpulse_status])) ||
@@ -17,22 +16,20 @@ function cssToken(s) {
   return String(s || '').replace(/[^a-z_]/g, '')
 }
 
-// Every consultation, newest first (the one "Consultations" list). Search by customer
-// name, filter by FieldPulse status; 50 per page. Swipe a row left to delete it (same rule,
-// confirm and API call as AdminDetail's Delete; onDeleted = App's forgetDeletedJob).
+// Every consultation, newest first (the one "Consultations" list). Search by customer name,
+// filter by FieldPulse status; continuous scrolling (lib/useInfiniteList.js: 50 rows at a time,
+// under sticky day headers). Swipe a row left to delete it (same rule, confirm and API call as
+// AdminDetail's Delete; onDeleted = App's forgetDeletedJob). Coming back from a row restores the
+// search, the filter, the rows loaded and the scroll position (`initial` = what open() handed App).
 export default function AdminList({ onBack, onOpen, initial, isAdmin = null, onDeleted = null }) {
   const [q, setQ] = useState((initial && initial.q) || '')
   const [fp, setFp] = useState((initial && initial.fp) || '')
-  const [offset, setOffset] = useState((initial && initial.offset) || 0)
-  const [data, setData] = useState(null)
-  const [error, setError] = useState(null)
-  const [reload, setReload] = useState(0)
   const debounced = useRef(null)
   const [query, setQuery] = useState(q)
   const [deleteNote, setDeleteNote] = useState(null)
   const mounted = useRef(true)
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
-  useEffect(() => { setDeleteNote(null) }, [query, fp, offset]) // F-212: a new search / page clears the note
+  useEffect(() => { setDeleteNote(null) }, [query, fp]) // F-212: a new search / filter clears the note
 
   // Debounce typing so every keystroke isn't a request.
   useEffect(() => {
@@ -41,24 +38,17 @@ export default function AdminList({ onBack, onOpen, initial, isAdmin = null, onD
     return () => clearTimeout(debounced.current)
   }, [q])
 
-  useEffect(() => {
-    let cancelled = false
-    setError(null)
-    fetchAdminConsultations({ q: query, fp, offset, limit: PAGE })
-      .then((d) => { if (!cancelled) setData(d) })
-      .catch((e) => { if (!cancelled) setError((e && e.message) || String(e)) })
-    return () => { cancelled = true }
-  }, [query, fp, offset, reload])
-
-  const items = data && Array.isArray(data.items)
-    ? data.items.filter((it) => it && typeof it === 'object' && typeof it.id === 'string')
-    : null
-  const total = data && Number.isFinite(data.total) ? data.total : 0
+  const list = useInfiniteList(
+    ({ offset, limit }) => fetchAdminConsultations({ q: query, fp, offset, limit }),
+    [query, fp],
+    { restore: initial && Number.isFinite(initial.count) ? { count: initial.count, scrollY: initial.scrollY } : null },
+  )
+  const { items, meta: data } = list
   const counts = (data && data.counts && typeof data.counts === 'object') ? data.counts : {}
-  const open = (id) => onOpen(id, { q, fp, offset })
+  const open = (id) => onOpen(id, { q, fp, ...list.snapshot() })
 
-  // Swipe Delete: confirm -> DELETE -> drop the row + refetch. 404 = already gone (same as the
-  // detail). 409 / 403 / 429: the server's message above the list; the row closes (SwipeRow).
+  // Swipe Delete: confirm -> DELETE -> drop the row + refresh what is shown. 404 = already gone
+  // (same as the detail). 409 / 403 / 429: the server's message above the list; the row closes.
   const deleteRow = async (it) => {
     if (!window.confirm(deleteConsultationPrompt(it.customer_name, it.created_at))) return
     setDeleteNote(null)
@@ -68,26 +58,16 @@ export default function AdminList({ onBack, onOpen, initial, isAdmin = null, onD
       if (!(e && e.status === 404)) {
         if (mounted.current) {
           setDeleteNote((e && e.message) || String(e))
-          setReload((n) => n + 1) // e.g. 409: show the current status
+          list.reload() // e.g. 409: show the current status
         }
         return
       }
     }
     if (onDeleted) onDeleted(it.id)
     if (!mounted.current) return
-    setData((cur) => (cur && Array.isArray(cur.items)
-      ? { ...cur, items: cur.items.filter((x) => !(x && x.id === it.id)),
-          total: Number.isFinite(cur.total) ? Math.max(0, cur.total - 1) : cur.total }
-      : cur))
-    setReload((n) => n + 1)
+    list.removeItem(it.id)
+    list.reload()
   }
-
-  // The restored page can be past the end (e.g. its last row was just
-  // deleted): step back instead of showing an empty page.
-  const pastEnd = !!items && items.length === 0 && offset > 0
-  useEffect(() => {
-    if (pastEnd) setOffset((o) => Math.max(0, o - PAGE))
-  }, [pastEnd])
 
   return (
     <section className="screen screen-admin">
@@ -105,13 +85,13 @@ export default function AdminList({ onBack, onOpen, initial, isAdmin = null, onD
           type="search"
           placeholder="Search by customer name"
           value={q}
-          onChange={(e) => { setQ(e.target.value); setOffset(0) }}
+          onChange={(e) => setQ(e.target.value)}
           aria-label="Search by customer name"
         />
         <select
           className="admin-select"
           value={fp}
-          onChange={(e) => { setFp(e.target.value); setOffset(0) }}
+          onChange={(e) => setFp(e.target.value)}
           aria-label="Filter by FieldPulse status"
         >
           {FP_FILTERS.map(([v, label]) => (
@@ -120,25 +100,26 @@ export default function AdminList({ onBack, onOpen, initial, isAdmin = null, onD
             </option>
           ))}
         </select>
-        <Btn icon={RefreshCw} className="btn btn-tertiary admin-refresh" onClick={() => setReload((n) => n + 1)}>
+        <Btn icon={RefreshCw} className="btn btn-tertiary admin-refresh" onClick={list.reload}>
           Refresh
         </Btn>
       </div>
 
       <div className="admin-body">
         {deleteNote && <p className="admin-note is-error" role="alert">Couldn&rsquo;t delete: {deleteNote}</p>}
-        {error && (
+        {list.error && !items && (
           <div className="state error">
             <p><strong>Couldn&rsquo;t load consultations.</strong></p>
-            <p className="state-detail">{error}</p>
-            <Btn icon={RotateCw} className="btn btn-secondary" onClick={() => setReload((n) => n + 1)}>Retry</Btn>
+            <p className="state-detail">{list.error}</p>
+            <Btn icon={RotateCw} className="btn btn-secondary" onClick={list.reload}>Retry</Btn>
           </div>
         )}
-        {!error && !items && <div className="state loading">Loading…</div>}
-        {!error && items && items.length === 0 && (
+        {list.error && items && <p className="admin-note is-error">Refresh failed: {list.error}</p>}
+        {!list.error && !items && <div className="state loading">Loading…</div>}
+        {items && items.length === 0 && (
           <div className="state empty"><p className="empty-msg">No consultations match.</p></div>
         )}
-        {!error && items && items.length > 0 && (
+        {items && items.length > 0 && (
           <>
             <div className="admin-table" role="table" aria-label="Consultations">
               <div className="admin-tr admin-th" role="row">
@@ -149,7 +130,7 @@ export default function AdminList({ onBack, onOpen, initial, isAdmin = null, onD
                 <span role="columnheader">FieldPulse</span>
                 <span role="columnheader">Close</span>
               </div>
-              {items.map((it) => (
+              <DateSections items={items} dateOf={(it) => it.created_at} renderRow={(it) => (
                 <SwipeRow key={it.id} canDelete={canDeleteConsultation(it.status, isAdmin)}
                   deleteLabel={`Delete consultation: ${str(it.customer_name) || 'No customer'}, ${fmtDateTime(it.created_at) || 'unknown date'}`}
                   onDelete={() => deleteRow(it)}>
@@ -190,27 +171,9 @@ export default function AdminList({ onBack, onOpen, initial, isAdmin = null, onD
                   </span>
                 </button>
                 </SwipeRow>
-              ))}
+              )} />
             </div>
-            <div className="admin-pager">
-              <button
-                className="btn btn-tertiary"
-                disabled={offset === 0}
-                onClick={() => setOffset(Math.max(0, offset - PAGE))}
-              >
-                ← Newer
-              </button>
-              <span className="admin-pager-text">
-                {offset + 1}–{Math.min(offset + items.length, total)} of {total}
-              </span>
-              <button
-                className="btn btn-tertiary"
-                disabled={offset + items.length >= total}
-                onClick={() => setOffset(offset + PAGE)}
-              >
-                Older →
-              </button>
-            </div>
+            <ListEnd list={list} one="consultation" many="consultations" />
             {data.truncated && (
               <p className="admin-note">
                 Showing the newest {data.scan_limit} consultations. Older ones are still in the

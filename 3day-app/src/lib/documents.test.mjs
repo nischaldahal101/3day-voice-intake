@@ -48,13 +48,9 @@ test('F-85: canDeleteDocument matches the server rule (not while being read, unl
 
 test('F-85: deleteDocumentPrompt is the shared confirm text', () => {
   const t = deleteDocumentPrompt('quote.pdf', 'Jane Doe')
-  assert.match(t, /^Delete this vendor document\?/)
-  assert.match(t, /File: quote\.pdf\n/)
-  assert.match(t, /Customer: Jane Doe\n/)
-  assert.match(t, /It cannot be undone\.$/)
+  assert.equal(t, "Delete quote.pdf (Jane Doe)?\n\nThis can't be undone.")
   const blank = deleteDocumentPrompt(null, '  ')
-  assert.match(blank, /File: unknown\n/)
-  assert.match(blank, /Customer: none\n/)
+  assert.equal(blank, "Delete unknown?\n\nThis can't be undone.")
 })
 
 test('O1: onyxOrderView (kits as one row, parts included, add-ons, price notes)', async () => {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowLeft, Trash2 } from 'lucide-react'
 import { ACTION_WIDTH, dragOffset, settleOpen, swipeLock } from '../lib/swipe.js'
+import { groupByDate } from '../lib/infiniteList.js'
 
 // C1 (2026-12-02): the one place screens get icons from. Icons are Lucide (lucide-react, ISC),
 // imported by name so the build keeps only the ones used. Every icon is decorative: aria-hidden,
@@ -237,5 +238,54 @@ export function SwipeRow({ onDelete, deleteLabel = 'Delete', canDelete = true, c
         {children}
       </div>
     </div>
+  )
+}
+
+// ---- Continuous lists (lib/useInfiniteList.js) ------------------------------------------------
+// <DateSections items={list.items} dateOf={(it) => it.created_at} renderRow={(it) => <SwipeRow key=…/>} />
+// iPhone Contacts style: rows under sticky day headers ("Today", "Yesterday", "December 2026", ...,
+// local time). Each section is its own rowgroup, so its header sticks only while its rows scroll by
+// and the next header pushes it away. Rendered inside the screen's .admin-table (the wide-screen
+// column header row stays above, the headers span the full table width).
+export function DateSections({ items, dateOf, renderRow }) {
+  return groupByDate(items, dateOf).map((sec) => (
+    <div className="list-section" role="rowgroup" aria-label={sec.label} key={sec.key}>
+      <div className="list-section-head" aria-hidden="true">{sec.label}</div>
+      {sec.items.map(renderRow)}
+    </div>
+  ))
+}
+
+// The end of a continuous list: the invisible sentinel (in view 600 px early = next page), then one
+// small muted line: "Loading…", "Couldn't load more. Try again", a "Load more" button while rows are
+// left (also the fallback without IntersectionObserver), else "N consultations".
+export function ListEnd({ list, one, many }) {
+  if (!list.items || (list.items.length === 0 && !list.hasMore)) return null // the screen's empty state
+  const n = list.total
+  let body
+  if (list.moreError) {
+    body = (
+      <p className="list-end is-error" role="alert">
+        Couldn&rsquo;t load more.{' '}
+        <button type="button" className="btn btn-tertiary list-end-btn" onClick={list.loadMore}>Try again</button>
+      </p>
+    )
+  } else if (list.loading) {
+    body = <p className="list-end" role="status">Loading…</p>
+  } else if (list.hasMore) {
+    body = (
+      <p className="list-end">
+        {list.items.length} of {n}{' '}
+        <button type="button" className="btn btn-tertiary list-end-btn" onClick={list.loadMore}>Load more</button>
+      </p>
+    )
+  } else {
+    body = <p className="list-end">{n} {n === 1 ? one : many}</p>
+  }
+  return (
+    <>
+      {list.hasMore && !list.moreError && <div ref={list.sentinelRef} className="list-sentinel" aria-hidden="true" />}
+      {body}
+    </>
   )
 }

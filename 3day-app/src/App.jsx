@@ -96,7 +96,7 @@ export default function App() {
   const [errorState, setErrorState] = useState(null)
   const [lastPayload, setLastPayload] = useState(null)
   const [adminJobId, setAdminJobId] = useState(null)
-  const [adminListState, setAdminListState] = useState(null) // search/filter/page to restore
+  const [adminListState, setAdminListState] = useState(null) // {q, fp, count, scrollY} to restore
   const [docId, setDocId] = useState(null)             // open vendor document
   const [docCustomer, setDocCustomer] = useState(null) // customer picked for a document upload
   const [docCustomerId, setDocCustomerId] = useState(null) // open customer page (#documents/c/<id>)
@@ -251,6 +251,13 @@ export default function App() {
     setScreen('admin')
     setAdminHash('#admin')
   }, [])
+
+  // From Home: keep the search + filter, but start at the top (rows / scroll are restored only when
+  // coming back from a consultation).
+  const openAdminFromHome = useCallback(() => {
+    setAdminListState((s) => (s ? { q: s.q, fp: s.fp } : s))
+    openAdmin()
+  }, [openAdmin])
 
   const openAdminDetail = useCallback((jobId, listState) => {
     if (listState) setAdminListState(listState)
@@ -465,7 +472,7 @@ export default function App() {
       {screen === 'home' && (
         <Home
           onStart={() => setScreen('pick')}
-          onConsultations={openAdmin}
+          onConsultations={openAdminFromHome}
           onDocuments={openDocuments}
           onCarts={openCarts}
         />

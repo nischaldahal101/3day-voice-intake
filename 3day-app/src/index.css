@@ -89,6 +89,11 @@ a { color: var(--link); }
   background: var(--bg);
   position: relative;
   overflow-x: hidden;
+  /* clip, not hidden: `hidden` made .app a scroll container, so every position: sticky inside it
+     (the .topbar, the sticky bars under it, the list day headers) scrolled away with the page and the
+     content showed behind the iPhone status bar. `clip` cuts the same overflow without that. Browsers
+     without clip (Safari < 16) keep `hidden` (no sticky, as before). */
+  overflow-x: clip;
 }
 
 /* =========================================================================
@@ -1350,6 +1355,7 @@ a { color: var(--link); }
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
     overflow: hidden;
+    overflow: clip; /* clip keeps the rounded corners without breaking the sticky day headers */
   }
   .admin-tr {
     display: grid;
@@ -2035,13 +2041,38 @@ summary { min-height: 2.75rem; padding-block: 0.625rem; cursor: pointer; box-siz
 .swipe-row .swipe-row-content :is(button, a, [tabindex]):focus-visible { outline-offset: -3px; }
 .doc-row > .swipe-row { border-radius: calc(var(--radius-md) - 1px); }
 /* The row's own shadow would be clipped by the wrapper; the row keeps its border. */
-.admin-table > .swipe-row .admin-row { box-shadow: none; }
+.admin-table .swipe-row .admin-row { box-shadow: none; }
 @media (min-width: 760px) {
-  .admin-table > .swipe-row { border-radius: 0; }
+  .admin-table .swipe-row { border-radius: 0; }
   /* F-215: wide-screen table rows are ~45 px tall: smaller circle, label hidden (the button keeps its aria-label). */
-  .admin-table > .swipe-row .swipe-action-circle { width: 2.25rem; height: 2.25rem; }
-  .admin-table > .swipe-row .swipe-action-text { display: none; }
+  .admin-table .swipe-row .swipe-action-circle { width: 2.25rem; height: 2.25rem; }
+  .admin-table .swipe-row .swipe-action-text { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .swipe-row-content, .swipe-action-circle { transition: none; }
+}
+
+/* Continuous lists (Consultations, Carts; screens/ui.jsx DateSections + ListEnd): iPhone Contacts style
+   day headers that stick under the header while their section scrolls by, on the page background so
+   rows never show through; one muted line at the end. */
+.list-section { display: flex; flex-direction: column; gap: 10px; }
+.list-section-head {
+  position: sticky; top: calc(68px + var(--safe-top)); /* the .topbar height */
+  z-index: 3; background: var(--bg);
+  margin: 0 -2px; padding: 0.5rem 2px 0.25rem;
+  font-size: 0.8125rem; font-weight: var(--fw-semibold); color: var(--text-muted);
+}
+.list-sentinel { height: 1px; }
+.list-end {
+  margin: 1rem 0; text-align: center; font-size: 0.875rem; color: var(--text-muted);
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0.25rem 0.5rem;
+}
+.list-end.is-error { color: var(--danger); }
+.list-end .list-end-btn { min-height: 2.75rem; }
+@media (min-width: 760px) {
+  .list-section { gap: 0; }
+  .list-section-head {
+    margin: 0; padding: 0.375rem 14px; border-bottom: 1px solid var(--border);
+    font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.06em;
+  }
 }

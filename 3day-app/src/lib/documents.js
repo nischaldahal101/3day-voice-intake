@@ -37,10 +37,7 @@ export function canDeleteDocument(doc) {
 export function deleteDocumentPrompt(filename, customerName) {
   const f = typeof filename === 'string' && filename.trim() ? filename : 'unknown'
   const c = typeof customerName === 'string' && customerName.trim() ? customerName : 'none'
-  return 'Delete this vendor document?\n\n' +
-    `File: ${f}\n` +
-    `Customer: ${c}\n\n` +
-    'This removes the PDF and what was read from it from this app. It cannot be undone.'
+  return `Delete ${f}${c === 'none' ? '' : ` (${c})`}?\n\nThis can't be undone.`
 }
 
 export function docTypeLabel(t) {

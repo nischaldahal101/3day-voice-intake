@@ -3,10 +3,10 @@ import { deleteCart, fetchCartAddress, fetchCarts } from '../lib/api.js'
 import { fmtDateTime, str } from '../lib/admin.js'
 import { cartBadge, cartMoney, count, deleteCartPrompt, fillStateLabel } from '../lib/carts.js'
 import { RefreshCw, RotateCw } from 'lucide-react'
-import { BackButton, Btn, SwipeRow } from './ui.jsx'
+import { BackButton, Btn, DateSections, ListEnd, SwipeRow } from './ui.jsx'
+import { useInfiniteList } from '../lib/useInfiniteList.js'
 
 const REFRESH_MS = 10000
-const PAGE = 50
 
 function cssToken(s) {
   return String(s || '').replace(/[^a-z_]/g, '')
@@ -64,41 +64,21 @@ function AddressCard() {
   )
 }
 
-// Ferguson carts (stage E2): the signed-in user's own carts, newest first. Refreshes
-// itself every 10 s while open (new carts arrive by email at any time). Swipe a row left to
-// delete it (CartDetail's confirm text; the list has no delete-blocked info, so the server's 409
-// "a fill is running / unconfirmed" message is shown above the list).
+// Ferguson carts (stage E2): the signed-in user's own carts, newest first, continuous scrolling
+// under sticky day headers (lib/useInfiniteList.js). Refreshes what is shown every 10 s while open
+// (new carts arrive by email at any time; loaded rows and the scroll position stay). Swipe a row
+// left to delete it (CartDetail's confirm text; the list has no delete-blocked info, so the
+// server's 409 "a fill is running / unconfirmed" message is shown above the list).
 export default function CartList({ onBack, onOpen }) {
   const [deleteNote, setDeleteNote] = useState(null)
   const mounted = useRef(true)
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
-  useEffect(() => { setDeleteNote(null) }, [offset]) // F-212: a new search / page clears the note
-  const [data, setData] = useState(null)
-  const [error, setError] = useState(null)
-  const [offset, setOffset] = useState(0)
-  const [reload, setReload] = useState(0)
-  const [loads, setLoads] = useState(0)
+  // F-212: the note stays until the next delete (the list has no search / filter to clear it on).
+  const list = useInfiniteList(({ offset, limit }) => fetchCarts({ offset, limit }), [],
+    { autoRefreshMs: REFRESH_MS })
+  const { items, error } = list
 
-  useEffect(() => {
-    let cancelled = false
-    fetchCarts({ offset, limit: PAGE })
-      .then((d) => { if (!cancelled) { setData(d); setError(null) } })
-      .catch((e) => { if (!cancelled) setError((e && e.message) || String(e)) })
-      .finally(() => { if (!cancelled) setLoads((n) => n + 1) })
-    return () => { cancelled = true }
-  }, [offset, reload])
-
-  useEffect(() => {
-    const t = setTimeout(() => setReload((n) => n + 1), REFRESH_MS)
-    return () => clearTimeout(t)
-  }, [loads])
-
-  const items = data && Array.isArray(data.items)
-    ? data.items.filter((it) => it && typeof it === 'object' && typeof it.id === 'string')
-    : null
-  const total = data && typeof data.total === 'number' ? data.total : 0
-
-  // Swipe Delete: confirm -> DELETE /carts/<id> -> drop the row + refetch. 404 = already gone.
+  // Swipe Delete: confirm -> DELETE /carts/<id> -> drop the row + refresh. 404 = already gone.
   const deleteRow = async (it) => {
     if (!window.confirm(deleteCartPrompt(str(it.project_name)))) return
     setDeleteNote(null)
@@ -108,17 +88,14 @@ export default function CartList({ onBack, onOpen }) {
       if (!(e && e.status === 404)) {
         if (mounted.current) {
           setDeleteNote((e && e.message) || String(e))
-          setReload((n) => n + 1)
+          list.reload()
         }
         return
       }
     }
     if (!mounted.current) return
-    setData((cur) => (cur && Array.isArray(cur.items)
-      ? { ...cur, items: cur.items.filter((x) => !(x && x.id === it.id)),
-          total: typeof cur.total === 'number' ? Math.max(0, cur.total - 1) : cur.total }
-      : cur))
-    setReload((n) => n + 1)
+    list.removeItem(it.id)
+    list.reload()
   }
 
   return (
@@ -135,7 +112,7 @@ export default function CartList({ onBack, onOpen }) {
         <AddressCard />
 
         <div className="admin-tools cart-tools">
-          <Btn icon={RefreshCw} className="btn btn-tertiary admin-refresh" onClick={() => setReload((n) => n + 1)}>
+          <Btn icon={RefreshCw} className="btn btn-tertiary admin-refresh" onClick={list.reload}>
             Refresh
           </Btn>
         </div>
@@ -145,12 +122,12 @@ export default function CartList({ onBack, onOpen }) {
           <div className="state error">
             <p><strong>Couldn&rsquo;t load carts.</strong></p>
             <p className="state-detail">{error}</p>
-            <Btn icon={RotateCw} className="btn btn-secondary" onClick={() => setReload((n) => n + 1)}>Retry</Btn>
+            <Btn icon={RotateCw} className="btn btn-secondary" onClick={list.reload}>Retry</Btn>
           </div>
         )}
         {error && items && <p className="admin-note is-error">Refresh failed: {error}</p>}
         {!error && !items && <div className="state loading">Loading…</div>}
-        {items && items.length === 0 && offset === 0 && (
+        {items && items.length === 0 && (
           <div className="state empty">
             <p className="empty-msg">No carts yet. Email a Ferguson Home project cart to your address above.</p>
           </div>
@@ -164,7 +141,7 @@ export default function CartList({ onBack, onOpen }) {
               <span role="columnheader">Subtotal</span>
               <span role="columnheader">Status</span>
             </div>
-            {items.map((it) => {
+            <DateSections items={items} dateOf={(it) => it.received_at} renderRow={(it) => {
               const n = count(it.item_count)
               const warns = count(it.warning_count) || 0
               return (
@@ -209,18 +186,10 @@ export default function CartList({ onBack, onOpen }) {
                 </button>
                 </SwipeRow>
               )
-            })}
+            }} />
           </div>
         )}
-        {total > PAGE && (
-          <div className="admin-pager">
-            <button className="btn btn-tertiary" disabled={offset === 0}
-              onClick={() => setOffset(Math.max(0, offset - PAGE))}>Newer</button>
-            <span className="admin-pager-text">{offset + 1}–{Math.min(offset + PAGE, total)} of {total}</span>
-            <button className="btn btn-tertiary" disabled={offset + PAGE >= total}
-              onClick={() => setOffset(offset + PAGE)}>Older</button>
-          </div>
-        )}
+        <ListEnd list={list} one="cart" many="carts" />
       </div>
     </section>
   )
