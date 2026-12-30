@@ -7,7 +7,7 @@ import {
   FILL_STATE_LABEL, fillStateLabel, fillBusy, flagTexts, costChangeText, estimateLabel, productLabel, lineLabel,
   applyPrompt, undoPrompt, fixByHandText,
   FILL_WAIT_MAX_ERRORS, FILL_WAIT_MAX_POLLS, autoFillExpected, autoFillWait, fillWait, fillWaitStep,
-  shouldWaitForFill, waitKey, typeGuessText, lineOptions,
+  shouldWaitForFill, waitKey, typeGuessText, lineOptions, compareRows, addedBelow, fillPlanWritten,
 } from './carts.js'
 
 test('hashes', () => {
@@ -242,4 +242,178 @@ test('O2: a fill_eligible Onyx document waits for its first preview like a linke
   assert.equal(autoFillExpected({ status: 'done', fill: {} }), false)
   assert.equal(autoFillExpected({ status: 'done', fill_eligible: true,
     fill: { raw_state: 'preview', updated_at: 't1' } }), false)
+})
+
+test('compareRows: blank template filled (Onyx)', () => {
+  const rows = compareRows('Base Size- L x W\nBase Height- Low, Mid, High\nBase Color-\nDrain- LH, RH, center',
+    'Base Size- 60" x 36"\nBase Height- Mid\nBase Color- White\nDrain- center\nWall Color- Biscuit')
+  assert.deepEqual(rows, [
+    { label: 'Base Size', now: 'L x W', after: '60" x 36"', changed: true },
+    { label: 'Base Height', now: 'Low, Mid, High', after: 'Mid', changed: true },
+    { label: 'Base Color', now: '', after: 'White', changed: true },
+    { label: 'Drain', now: 'LH, RH, center', after: 'center', changed: true },
+    { label: 'Wall Color', now: null, after: 'Biscuit', changed: true },
+  ])
+})
+
+test('compareRows: reordered / old-only labels; a label written differently falls back (F-229)', () => {
+  assert.deepEqual(compareRows('Brand- Moen\nNotes- call first\r\n', 'Brand- Moen\nModel- 7594\nColor- Not listed'), [
+    { label: 'Brand', now: 'Moen', after: 'Moen', changed: false },
+    { label: 'Model', now: null, after: '7594', changed: true },
+    { label: 'Color', now: null, after: 'Not listed', changed: true },
+    { label: 'Notes', now: 'call first', after: null, changed: true },
+  ])
+  // Separator, label case, spacing after the separator, line order: not visible in a table -> two blocks.
+  assert.equal(compareRows('Color: Chrome', 'Color- Chrome'), null)
+  assert.equal(compareRows('BRAND- Moen', 'Brand- Moen'), null)
+  assert.equal(compareRows('Brand-  Moen', 'Brand- Moen'), null)
+  assert.equal(compareRows('Brand- Moen\nModel- 1', 'Model- 1\nBrand- Moen'), null)
+  // Blank or indented lines inside the text: two blocks. CRLF and end-of-line spaces are ignored.
+  assert.equal(compareRows('Brand- Moen\n\nModel- 1', 'Brand- Moen\nModel- 1'), null)
+  assert.equal(compareRows('  Brand- Moen', 'Brand- Moen'), null)
+  assert.deepEqual(compareRows('Brand- Moen  \r\nModel- 1\r\n', 'Brand- Moen\nModel- 2'), [
+    { label: 'Brand', now: 'Moen', after: 'Moen', changed: false },
+    { label: 'Model', now: '1', after: '2', changed: true },
+  ])
+  // Spaces inside a value are a difference (cells keep them).
+  assert.equal(compareRows('Brand- Moen  Inc', 'Brand- Moen Inc')[0].changed, true)
+})
+
+test('compareRows: "Drain- center" vs "Drain-", values with dashes, separators that are not labels', () => {
+  assert.deepEqual(compareRows('Drain-', 'Drain- center'), [{ label: 'Drain', now: '', after: 'center', changed: true }])
+  assert.deepEqual(compareRows('Drain- center', 'Drain- center'), [{ label: 'Drain', now: 'center', after: 'center', changed: false }])
+  assert.deepEqual(compareRows('Drain- Center', 'Drain- center')[0].changed, true)
+  assert.deepEqual(compareRows('', 'Model- K-1234-4-CP')[0], { label: 'Model', now: null, after: 'K-1234-4-CP', changed: true })
+  // A value that becomes blank is a change ('' shown as "Blank").
+  assert.deepEqual(compareRows('Base Size- L x W', 'Base Size-'), [{ label: 'Base Size', now: 'L x W', after: '', changed: true }])
+  // Blank on both sides and unchanged: left out (UI-28).
+  assert.deepEqual(compareRows('Base Color-\nDrain- LH', 'Base Color-\nDrain- center'),
+    [{ label: 'Drain', now: 'LH', after: 'center', changed: true }])
+  // "Self-closing" / "3-day" are text, not labels; a long sentence before ":" is not a label.
+  assert.equal(compareRows('Self-closing hinge', '3-day install'), null)
+  assert.equal(compareRows('', 'Customer wants the drain moved left: ok'), null)
+})
+
+test('compareRows: free text falls back to null; mixed lines keep the unlabelled ones as their own rows', () => {
+  assert.equal(compareRows('Moen faucet, chrome', 'Kohler faucet, nickel'), null)
+  assert.equal(compareRows(null, undefined), null)
+  assert.equal(compareRows('', ''), null)
+  assert.deepEqual(compareRows('Brand- A\nInstall by Tuesday', 'Brand- Moen\nInstall by Tuesday\nNew line here'), [
+    { label: 'Brand', now: 'A', after: 'Moen', changed: true },
+    { label: null, now: 'Install by Tuesday', after: 'Install by Tuesday', changed: false },
+    { label: null, now: null, after: 'New line here', changed: true },
+  ])
+  assert.deepEqual(compareRows('Old note\nBrand- A', 'Brand- B'), [
+    { label: 'Brand', now: 'A', after: 'B', changed: true },
+    { label: null, now: 'Old note', after: null, changed: true },
+  ])
+})
+
+test('compareRows: a repeated label is matched by its nth use', () => {
+  assert.deepEqual(compareRows('Note- a\nNote- b', 'Note- a\nNote- c\nNote- d'), [
+    { label: 'Note', now: 'a', after: 'a', changed: false },
+    { label: 'Note', now: 'b', after: 'c', changed: true },
+    { label: 'Note', now: null, after: 'd', changed: true },
+  ])
+})
+
+// F-227: the server's real blocks (onyx_order / estimate_fill._new_description, generated 2026-12-29).
+const ONYX_KIT = 'Base Size- 60" x 36"\nBase Height-\nBase Color- White\nDrain-\nWall Style-\nWall Height-\nWall Color-'
+const ONYX_ACC = 'Onyx accessories:\n- 1 x Corner Seat (White Gloss)'
+
+test('F-227 / UI-33: accessories heading written on an empty line is ONE changed row with its items', () => {
+  assert.deepEqual(compareRows('', ONYX_ACC), [
+    { label: 'Onyx accessories', now: null, after: '- 1 x Corner Seat (White Gloss)', changed: true },
+  ])
+})
+
+test('UI-33: a heading keeps all its item lines; a real empty field stays blank', () => {
+  const two = 'Onyx accessories:\n- 1 x Corner Seat (White Gloss)\n- 2 x Niche (White)'
+  assert.deepEqual(compareRows(ONYX_ACC, two), [
+    { label: 'Onyx accessories', now: '- 1 x Corner Seat (White Gloss)',
+      after: '- 1 x Corner Seat (White Gloss)\n- 2 x Niche (White)', changed: true },
+  ])
+  assert.deepEqual(compareRows(two, two), [
+    { label: 'Onyx accessories', now: two.split('\n').slice(1).join('\n'), after: two.split('\n').slice(1).join('\n'), changed: false },
+  ])
+  // "Drain-" followed by a labelled line is an empty field, not a heading.
+  assert.deepEqual(compareRows('Drain- LH', 'Drain-\nWall Style- Subway'), [
+    { label: 'Drain', now: 'LH', after: '', changed: true },
+    { label: 'Wall Style', now: null, after: 'Subway', changed: true },
+  ])
+  // Heading vs the same value on the label's own line: can't show it as a row -> the two blocks.
+  assert.equal(compareRows('Onyx accessories: - 1 x Seat', 'Onyx accessories:\n- 1 x Seat'), null)
+  // Heading vs another value on the label's line: a changed row.
+  assert.equal(compareRows('Onyx accessories: none', ONYX_ACC)[0].changed, true)
+})
+
+test('F-227: blank Onyx labels added to an empty line are changed rows ("Not there" -> "Blank")', () => {
+  const rows = compareRows('', ONYX_KIT)
+  assert.equal(rows.length, 7)
+  assert.ok(rows.every((r) => r.changed && r.now === null))
+  assert.deepEqual(rows.filter((r) => r.after === '').map((r) => r.label),
+    ['Base Height', 'Drain', 'Wall Style', 'Wall Height', 'Wall Color'])
+})
+
+test('F-227: old "Walls Style-/Walls Color-/Walls Height-" lines replaced show as removed', () => {
+  const rows = compareRows('Walls Style-\nWalls Color-\nWalls Height-', ONYX_KIT)
+  assert.equal(rows.length, 10)
+  assert.ok(rows.every((r) => r.changed))
+  assert.deepEqual(rows.slice(7), [
+    { label: 'Walls Style', now: '', after: null, changed: true },
+    { label: 'Walls Color', now: '', after: null, changed: true },
+    { label: 'Walls Height', now: '', after: null, changed: true },
+  ])
+})
+
+test('F-228: several labels on one line falls back to the two blocks', () => {
+  const old = 'Base Size- L x W Base Height- Low, Mid, High Base Color- Drain- LH, RH, center'
+  assert.equal(compareRows(old, ONYX_KIT), null)
+  assert.equal(compareRows('Brand- Moen', 'Brand- Moen Model- 1'), null)
+})
+
+test('compareRows: every difference shows (randomised: a table row changed, or null)', () => {
+  // Rebuild each side from the rows; a text the table claims is unchanged must equal the other side.
+  const parts = ['Brand- Moen', 'Brand-', 'Model- 7594', 'Color: Chrome', 'Color- Chrome', 'note', '', '  x',
+    'Drain- LH Base Size- 1', 'Onyx accessories:', '- 1 x Seat', 'BRAND- Moen', '- 2 x Niche',
+    'Onyx accessories: - 1 x Seat', 'Onyx accessories- - 1 x Seat', 'Drain-']
+  let seed = 7
+  // 32-bit LCG with exact integer math (round 3: the old float version repeated after a few dozen values).
+  const rnd = (n) => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return Math.floor((seed / 4294967296) * n) }
+  const pickText = () => Array.from({ length: rnd(5) }, () => parts[rnd(parts.length)]).join(rnd(2) ? '\n' : '\r\n')
+  const canon = (t) => t.replace(/\r\n?/g, '\n').split('\n').map((l) => l.trimEnd()).join('\n').trim()
+  for (let i = 0; i < 20000; i++) {
+    const a = pickText(); const b = pickText()
+    const rows = compareRows(a, b)
+    if (!rows) continue
+    if (!rows.some((r) => r.changed)) assert.equal(canon(a), canon(b), JSON.stringify([a, b]))
+    // Nothing hidden: every line with a value (each heading item too) is shown in its column.
+    for (const [text, side] of [[a, 'now'], [b, 'after']]) {
+      for (const L of canon(text).split('\n')) {
+        if (!L || /[-:]$/.test(L)) continue // a bare label: a Blank cell, or dropped when blank on both sides (UI-28)
+        assert.ok(rows.some((r) => r[side] !== null && r[side] !== '' && (r[side].split('\n').includes(L)
+          || (r.label !== null && L.includes(r.label) && L.endsWith(r[side])))), JSON.stringify([a, b, L]))
+      }
+    }
+  }
+})
+
+test('F-230 / UI-32: Before / After only when the plan was really written, never while Apply is offered', () => {
+  for (const raw of ['preview', 'dry_run', 'failed', 'refused', 'attention', 'off', 'restored', 'needs_estimate', '', undefined]) {
+    assert.equal(fillPlanWritten({ raw_state: raw, can_apply: false }), false, String(raw))
+    assert.equal(fillPlanWritten({ raw_state: raw, can_apply: true }), false, String(raw))
+  }
+  assert.equal(fillPlanWritten({ raw_state: 'applied', can_apply: false }), true)
+  assert.equal(fillPlanWritten({ raw_state: 'applying', can_apply: false }), false)
+  assert.equal(fillPlanWritten({ raw_state: 'applied', can_apply: true }), false)
+  assert.equal(fillPlanWritten({ raw_state: 'applying', can_apply: true }), false)
+  assert.equal(fillPlanWritten(null), false)
+  assert.equal(fillPlanWritten(undefined), false)
+})
+
+test('addedBelow: kept text split into his text and our block (UI-27)', () => {
+  assert.equal(addedBelow('His note\r\n', 'His note\n\nBrand- Moen'), 'Brand- Moen')
+  assert.equal(addedBelow('His note', 'Other\n\nBrand- Moen'), null)
+  assert.equal(addedBelow('', 'Brand- Moen'), null)
+  assert.equal(addedBelow('His note', 'His note\n\n'), null)
 })

@@ -280,6 +280,112 @@ export function lineOptions(plan, entry) {
   return { suggested, others: all.filter((c) => !seen.has(c.key)) }
 }
 
+// Fill card before/after table (2026-12-29, UI only; round 2: F-227..F-229). One line of a template text ->
+// {label, mark, gap, value} or null: "Base Size- 60\" x 36\"", "Drain-", "Onyx accessories:". The separator
+// (- : – —) must be followed by a space or the end of the line, so "Self-closing" / "3-day" are plain text;
+// a label is a few words of letters (max 4 words, 30 chars). mark = the label + separator exactly as
+// written, gap = the spaces before the value; value '' = the label with nothing after it ("Blank").
+const LABEL_LINE = /^(([A-Za-z][A-Za-z '&/().]{0,29}?)\s*[-:\u2013\u2014])(?:(\s+)(.*))?$/
+// A second "Label- " inside a value (several labels on one line, F-228).
+const INNER_LABEL = /(?:^|\s)[A-Za-z][A-Za-z '&/().]{0,29}?\s*[-:\u2013\u2014](?:\s|$)/
+function labelLine(line) {
+  const m = LABEL_LINE.exec(line)
+  if (!m) return null
+  const label = m[2].trim()
+  if (!label || label.split(/\s+/).length > 4) return null
+  const value = m[4] || ''
+  // mark = label + separator as written; gap = the spaces before the value ('' when there is none).
+  return { label, mark: m[1], gap: value ? m[3] : '', value }
+}
+
+// Lines of a text for the table, or null when the table can't show the text exactly: a blank line inside
+// it, an indented line, or a value holding another label. Line ends: CRLF = LF, end-of-line spaces and
+// leading / trailing empty lines ignored (the server ignores them too).
+function tableLines(text) {
+  const lines = (typeof text === 'string' ? text : '').replace(/\r\n?/g, '\n').split('\n').map((l) => l.trimEnd())
+  while (lines.length && !lines[0]) lines.shift()
+  while (lines.length && !lines[lines.length - 1]) lines.pop()
+  const seen = new Map()
+  const out = []
+  for (const line of lines) {
+    if (!line || /^\s/.test(line)) return null
+    const p = labelLine(line)
+    if (p && INNER_LABEL.test(p.value)) return null
+    const prev = out[out.length - 1]
+    // UI-33: a label with nothing after it, followed by lines without a label, is a heading with its items
+    // ("Onyx accessories:" + "- 1 x Corner Seat ..."): ONE row whose value is those lines (line breaks kept).
+    if (!p && prev && prev.label !== null && (prev.heading || prev.value === '')) {
+      prev.value = prev.heading ? prev.value + '\n' + line : line
+      prev.heading = true
+      continue
+    }
+    const base = p ? 'l:' + p.label.toLowerCase().replace(/\s+/g, ' ') : 't:' + line
+    const n = (seen.get(base) || 0) + 1
+    seen.set(base, n)
+    out.push({ key: `${base}#${n}`, label: p ? p.label : null, mark: p ? p.mark : '', gap: p ? p.gap : '',
+      value: p ? p.value : line, heading: false })
+  }
+  return out
+}
+
+// Before / after rows for one planned line: [{label, now, after, changed}] in the new text's order, then the
+// lines only in the old text. now / after: the value ('' = blank, e.g. "Drain-") or null = the line isn't
+// there on that side; a line on one side only is always changed (F-227). label null = a line without a
+// label (now / after = the whole line). Rows blank on both sides and unchanged are left out (UI-28).
+// A heading ("Onyx accessories:" + item lines without a label) is one row; its value = the item lines (UI-33).
+// null = show the two texts as they are instead: free text (no "Label- value" line at all), or a difference
+// the table can't show (F-228 several labels on one line; F-229 the same label written differently, e.g.
+// "Color:" vs "Color-" or "BRAND" vs "Brand", lines in another order, blank / indented lines). Rule:
+// every difference between the two texts is either a visible row or the plain two-block view.
+export function compareRows(oldText, newText) {
+  const olds = tableLines(oldText)
+  const news = tableLines(newText)
+  if (!olds || !news) return null
+  if (![...olds, ...news].some((r) => r.label !== null)) return null
+  const oldBy = new Map(olds.map((r) => [r.key, r]))
+  const newBy = new Map(news.map((r) => [r.key, r]))
+  const shared = news.filter((n) => oldBy.has(n.key))
+  // Same label written differently (separator, case, spaces; the gap only when both sides have a value on
+  // the label's line). A heading on one side and the same value on the label's line on the other
+  // ("Seat:\n- 1 x A" vs "Seat: - 1 x A") would look unchanged: two blocks (UI-33).
+  if (shared.some((n) => {
+    const o = oldBy.get(n.key)
+    if (o.mark !== n.mark) return true
+    if (o.heading !== n.heading) return o.value === n.value
+    return !o.heading && o.value && n.value && o.gap !== n.gap
+  })) return null
+  const sharedOld = olds.filter((o) => newBy.has(o.key))
+  if (shared.some((n, i) => sharedOld[i].key !== n.key)) return null
+  const row = (label, now, after) => ({ label, now, after, changed: now === null || after === null || now !== after })
+  const rows = news.map((n) => {
+    const o = oldBy.get(n.key)
+    return row(n.label, o ? o.value : null, n.value)
+  })
+  for (const o of olds) if (!newBy.has(o.key)) rows.push(row(o.label, o.value, null))
+  return rows.filter((r) => r.changed || r.now !== '')
+}
+
+// F-230 / UI-32: the card's planned change is what IS on the estimate (columns "Before" / "After") only when
+// the plan was really written: raw_state 'applied' (verified; not 'applying', which is also an Undo in flight, F-232). Never while Apply
+// is offered (failed / refused keep can_apply: nothing was written). Every other state (preview, dry_run,
+// failed, refused, attention, off, restored, ...) = "Now" / "After Apply".
+export function fillPlanWritten(f) {
+  if (!f || typeof f !== 'object' || f.can_apply) return false
+  return f.raw_state === 'applied'  // F-232: 'applying' is also an Undo in flight
+}
+
+// UI-27: kept text = the old text, a blank line, then the block we add (estimate_fill._new_description:
+// old.rstrip() + "\n\n" + block). -> the added part, or null when the new text isn't built that way
+// (then the card shows the whole final text).
+export function addedBelow(oldText, newText) {
+  const norm = (t) => (typeof t === 'string' ? t : '').replace(/\r\n?/g, '\n')
+  const kept = norm(oldText).trimEnd()
+  const next = norm(newText)
+  if (!kept || !next.startsWith(kept + '\n\n')) return null
+  const added = next.slice(kept.length + 2)
+  return added.trim() ? added : null
+}
+
 // "Cabinet line" key -> "Faucet - Bathroom (Mechanicals / Subcontracts)".
 export function lineLabel(c) {
   if (!c || typeof c !== 'object') return DASH

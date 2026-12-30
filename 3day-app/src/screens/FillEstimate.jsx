@@ -5,8 +5,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { fmtDateTime, isObj, str } from '../lib/admin.js'
 import {
-  DASH, applyPrompt, autoFillWait, costChangeText, estimateLabel, estimateLine, fillMessageText, fillModeNote, fillNoticeText,
-  fillStateLabel, fillWait, fillWaitStep, fixByHandText, flagTexts, lineLabel, lineOptions, productLabel,
+  DASH, applyPrompt, autoFillWait, cartMoney, costChangeText, estimateLabel, estimateLine, fillMessageText, fillModeNote, fillNoticeText,
+  addedBelow, compareRows, fillPlanWritten, fillStateLabel, fillWait, fillWaitStep, fixByHandText, flagTexts, lineLabel, lineOptions, productLabel,
   typeGuessText, undoPrompt, waitKey,
 } from '../lib/carts.js'
 import { CheckCircle2, RefreshCw, RotateCw, Undo2 } from 'lucide-react'
@@ -55,13 +55,100 @@ function MyPrice({ children }) {
   )
 }
 
-// O3 UI: stacked old / new (old muted + struck through) instead of an inline "→".
-function OldNew({ old, next }) {
+// Fill card before/after (2026-12-29, replaces the stacked struck-through old / new): ONE small table per
+// planned change. Columns "Now" / "After Apply"; "Before" / "After" only once the plan was really written
+// (UI-25 / F-230, `applied` = carts.fillPlanWritten). First row = my price, then one row per template
+// line (carts.compareRows). Changed rows: the After cell semibold on a light tint; unchanged rows muted.
+// A value is shown as written; '' = "Blank" (the label with nothing after it), null = "Not there" (the line
+// isn't on that side; F-227; "Removed" in the After column, UI-34); words, never a bare dash (UI-26/UI-29).
+// rows = [{label, now, after, changed}]; label null = a line without a label (empty label cell).
+function CompareTable({ product, rows, applied }) {
+  const [now, after] = applied ? ['Before', 'After'] : ['Now', 'After Apply']
+  // UI-34: a line that goes away says "Removed" in the After column; "Not there" in the Now column.
+  const cell = (v, gone) => (v === null || v === undefined
+    ? <span className="fill-cmp-empty">{gone}</span>
+    : v === '' ? <span className="fill-cmp-empty">Blank</span> : v)
+  if (!rows.length) return null
   return (
-    <span className="fill-oldnew">
-      <span className="fill-old">{old}</span>
-      <span className="fill-new">{next}</span>
-    </span>
+    <table className="fill-cmp">
+      <caption className="visually-hidden">{now} and {after.toLowerCase()} for {product}</caption>
+      <thead>
+        <tr>
+          <th scope="col"><span className="visually-hidden">Field</span></th>
+          <th scope="col">{now}</th>
+          <th scope="col">{after}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((r, i) => (
+          <tr key={i} className={r.changed ? 'is-changed' : 'is-same'}>
+            {r.label !== null
+              ? <th scope="row">{r.label}</th>
+              : <td className="fill-cmp-nolabel" />}
+            <td>{cell(r.now, 'Not there')}</td>
+            <td className="fill-cmp-after">{cell(r.after, 'Removed')}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  )
+}
+
+// One planned change: the table, or (kept_text / no text change / text the table can't show exactly) the
+// price row + plain text blocks. Every difference between the old and new text is either a table row or
+// visible in the two blocks (compareRows null).
+function PlannedChange({ m, applied }) {
+  const product = productLabel(m.product)
+  const [nowCap, afterCap] = applied ? ['Before', 'After'] : ['Now', 'After Apply']
+  // F-218: "my price" = unit cost, never the customer price. No new cost (no_price flag) = unchanged.
+  // null / '' = no price ("Blank"); an unreadable value is shown as sent. Both sides empty: no row (UI-28;
+  // the "No price, so your cost is unchanged" flag still says it).
+  const money = (v) => (v === null || v === undefined || v === '' ? ''
+    : cartMoney(v) === DASH ? String(v) : cartMoney(v))
+  const priceNow = money(m.old_unit_cost)
+  const priceAfter = money(m.cost_changes ? m.new_unit_cost : m.old_unit_cost)
+  const priceRows = !m.cost_changes && priceNow === '' ? []
+    : [{ label: 'My price', now: priceNow, after: priceAfter, changed: !!m.cost_changes }]
+  const table = (rows) => <CompareTable product={product} rows={rows} applied={applied} />
+  const kept = Array.isArray(m.flags) && m.flags.includes('kept_text')
+  // UI-12 / UI-27: kept_text = his text stays and ours is added below it: two plain blocks, never a diff.
+  if (m.description_changes && kept) {
+    const added = addedBelow(str(m.old_description), str(m.new_description))
+    return (
+      <>
+        {table(priceRows)}
+        {added !== null ? (
+          <div className="fill-text fill-blocks">
+            <div><span className="fill-text-cap">Your text (kept)</span><Desc text={m.old_description} /></div>
+            <div><span className="fill-text-cap">Added below</span><Desc text={added} /></div>
+          </div>
+        ) : (
+          <div className="fill-text">
+            <span className="fill-text-cap">{applied ? 'Line text' : 'Line text after Apply'}</span>
+            <Desc text={m.new_description} />
+          </div>
+        )}
+      </>
+    )
+  }
+  if (!m.description_changes) {
+    return (
+      <>
+        {table(priceRows)}
+        <p className="fill-text fill-nochange">Text: no change</p>
+      </>
+    )
+  }
+  const rows = compareRows(str(m.old_description), str(m.new_description))
+  if (rows) return table([...priceRows, ...rows])
+  return (
+    <>
+      {table(priceRows)}
+      <div className="fill-text fill-blocks">
+        <div><span className="fill-text-cap">{nowCap}</span><Desc text={m.old_description} /></div>
+        <div><span className="fill-text-cap">{afterCap}</span><Desc text={m.new_description} /></div>
+      </div>
+    </>
   )
 }
 
@@ -80,6 +167,8 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
   const [pick, setPick] = useState('')
   const applied = isObj(f.applied) ? f.applied : null
   const attention = f.state === 'attention'
+  // UI-25 / F-230 / UI-32: Before / After only when this plan was really written (carts.fillPlanWritten).
+  const sent = fillPlanWritten(f)
   // UI-15: "Preview ready" is cut from the message (the pill says it); problems / errors as sent.
   const text = str(f.problem) || str(f.error) || fillMessageText(str(f.message))
   const refOf = (m) => (isObj(m.product) ? str(m.product.ref) : '')
@@ -150,10 +239,6 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
             const flags = flagTexts(m.flags)
             return (
               <ItemRow key={m.key} title={productLabel(m.product)}
-                amount={<MyPrice>{m.cost_changes
-                  ? <OldNew old={costChangeText(m.old_unit_cost, m.old_unit_cost, false)}
-                      next={costChangeText(m.new_unit_cost, m.new_unit_cost, false)} />
-                  : costChangeText(m.old_unit_cost, m.new_unit_cost, false)}</MyPrice>}
                 meta={[<TypeGuess key="t" p={m.product} />, movable ? null : `Line: ${lineLabel(m)}`,
                   !m.changes && !flags.length ? 'No change' : null]}
                 flags={flags}>
@@ -177,14 +262,8 @@ export function FillCard({ d, busy, note, choices, setChoice, onCheck, onChoose,
                     )}
                   </div>
                 )}
-                <div className="fill-text">
-                  {/* UI-12: kept_text = his text stays (it is inside the new text): only the result, never struck. */}
-                  {m.description_changes && (Array.isArray(m.flags) && m.flags.includes('kept_text'))
-                    ? <Desc text={m.new_description} />
-                    : m.description_changes
-                      ? <OldNew old={<Desc text={m.old_description} />} next={<Desc text={m.new_description} />} />
-                      : <><Desc text={m.old_description} /> <span className="admin-note">(no change)</span></>}
-                </div>
+                {/* UI-24: a moved / skipped row has no preview of its own: the note above says what happens. */}
+                {!pick && <PlannedChange m={m} applied={sent} />}
               </ItemRow>
             )
           })}
