@@ -229,6 +229,7 @@ class TestOrchestratorRoutes(RoutesBase):
             ("DELETE", "/admin/consultations/<job_id>"): D, ("DELETE", "/documents/<doc_id>"): D,
             ("DELETE", "/carts/<cart_id>"): D,
             ("POST", "/inbound/cart"): ratelimit.INBOUND,
+            ("POST", "/admin/consultations/<job_id>/title"): ratelimit.RENAME,  # rename a Quick record
         })
 
     def test_admin_check_still_applies_under_the_limit(self):
@@ -379,6 +380,141 @@ class TestIpFallback(LimiterCase):
                          [200, 200, 429])
         self.assertEqual(c.post("/x", environ_base={"REMOTE_ADDR": "192.0.2.2"}).status_code, 200)
 
+
+
+# --- AI summary budget (Quick record, 2026-12-30) -----------------------------------------
+
+class TestWindows(LimiterCase):
+    """Optional windows on @limit and the in-view check(): own counters per window."""
+
+    def app(self):
+        self.redis = FakeRedis()
+        self.use(self.redis)
+        app = Flask("t")
+
+        @app.post("/x")
+        @ratelimit.limit(5)
+        @ratelimit.limit(2, window=ratelimit.DAY_SECONDS)
+        def x():
+            return {"ok": True}
+
+        @app.post("/c")
+        def c():
+            g.clerk_user_id = request.headers.get("X-Test-User")
+            return ratelimit.check("thing", 2, window=60) or {"ok": True}
+        return app.test_client()
+
+    def test_stacked_decorators_keep_separate_keys(self):
+        c = self.app()
+        self.assertEqual([c.post("/x").status_code for _ in range(3)], [200, 200, 429])
+        self.assertEqual(len(self.redis.data), 2)                     # hour key + day key
+        self.assertTrue(any(":w86400:" in k for k in self.redis.data))
+        self.clock[0] += 3600                                         # new hour, same day
+        self.assertEqual(c.post("/x").status_code, 429)               # the daily limit holds
+
+    def test_check_counts_only_when_called_and_resets_with_its_window(self):
+        c = self.app()
+        h = {"X-Test-User": USER_A}
+        self.assertEqual([c.post("/c", headers=h).status_code for _ in range(3)], [200, 200, 429])
+        r = c.post("/c", headers=h)
+        self.assertLessEqual(int(r.headers["Retry-After"]), 60)
+        self.assertEqual(c.post("/c", headers={"X-Test-User": USER_B}).status_code, 200)
+        self.clock[0] += 60
+        self.assertEqual(c.post("/c", headers=h).status_code, 200)
+        self.assertNotIn(USER_A, " ".join(self.redis.data))
+
+
+class TestAiSummaryBudget(RoutesBase):
+    def setUp(self):
+        super().setUp()
+        self.created = []
+        st = ExitStack()
+        st.enter_context(mock.patch.object(self.orch, "check_upload", return_value=(None, 10)))
+        st.enter_context(mock.patch.object(self.orch, "create_job", side_effect=self.fake_create))
+        st.enter_context(mock.patch.object(self.orch, "enqueue_consultation", lambda jid: None))
+        self.addCleanup(st.close)
+
+    def fake_create(self, **kw):
+        self.created.append(kw.get("mode"))
+        return {"id": f"job_{len(self.created)}", "status": "queued"}
+
+    def submit(self, user, quick=True):
+        body = {"audio_key": "consultations/0123abcd-0000-4000-8000-000000000000.m4a"}
+        if quick:
+            body["mode"] = "transcript_only"
+        else:
+            body["customer_id"] = "42"
+        return self.client.post("/consultation/submit", headers={"X-Test-User": user}, json=body)
+
+    def ai_keys(self):
+        return [k for k in self.redis.data if "chk:ai_summary" in k]
+
+    def test_hourly_then_daily_counters_are_separate(self):
+        H, D = ratelimit.AI_SUMMARY_HOURLY, ratelimit.AI_SUMMARY_DAILY
+        self.assertEqual((H, D), (20, 60))
+        d0 = 1_800_000_000 - (1_800_000_000 % 86400) + 10          # 10 s into a day
+        sent = 0
+        for hour in range(4):
+            self.clock[0] = d0 + hour * 3600
+            for _ in range(H):
+                r = self.submit(USER_A)
+                if sent < D:
+                    self.assertEqual(r.status_code, 202, (hour, sent))
+                    sent += 1
+                else:
+                    self.assertEqual(r.status_code, 429)
+            if hour < 3:
+                r = self.submit(USER_A)                        # the 21st in this hour
+                self.assertEqual(r.status_code, 429)
+                self.assertEqual(r.get_json()["error"], "rate_limited")
+        self.assertEqual(self.created.count("transcript_only"), D)
+        self.clock[0] = d0 + 4 * 3600                                 # fresh hour, same day
+        r = self.submit(USER_A)
+        self.assertEqual(r.status_code, 429)
+        self.assertGreater(int(r.headers["Retry-After"]), 3600)      # the DAY window answers
+        self.assertEqual(self.submit(USER_B).status_code, 202)        # another caller
+        self.assertEqual(len({k.split(":")[5] for k in self.ai_keys() if ":w86400:" in k}), 2)
+
+    def test_hourly_refusal_does_not_use_the_daily_budget(self):
+        for _ in range(ratelimit.AI_SUMMARY_HOURLY + 10):
+            self.submit(USER_A)
+        day = [v for k, v in self.redis.data.items() if "chk:ai_summary:w86400:" in k]
+        self.assertEqual(day, [ratelimit.AI_SUMMARY_HOURLY])
+
+    def test_normal_submits_are_not_counted(self):
+        n = ratelimit.UPLOAD - 1               # the UPLOAD limit still applies to every submit
+        self.assertGreater(n, ratelimit.AI_SUMMARY_HOURLY)
+        for _ in range(n):
+            self.assertEqual(self.submit(USER_A, quick=False).status_code, 202)
+        self.assertEqual(self.ai_keys(), [])
+        self.assertEqual(self.submit(USER_A).status_code, 202)        # the AI budget is untouched
+
+    def test_bad_quick_requests_are_refused_before_the_budget(self):
+        r = self.client.post("/consultation/submit", headers={"X-Test-User": USER_A},
+                             json={"mode": "transcript_only", "transcript": "x" * 50})
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.ai_keys(), [])
+
+    def test_reprocess_of_a_quick_record_uses_the_budget(self):
+        import admin_panel
+        calls = []
+        with mock.patch.object(admin_panel, "reprocess_makes_summary", lambda jid: jid == "job_q"), \
+                mock.patch.object(admin_panel, "request_reprocess",
+                                  side_effect=lambda jid: calls.append(jid) or (202, {"ok": 1})):
+            for _ in range(ratelimit.AI_SUMMARY_HOURLY):
+                self.submit(USER_A)
+            r = self.client.post("/admin/consultations/job_q/reprocess", headers={"X-Test-User": USER_A})
+            self.assertEqual(r.status_code, 429)                      # shared with submit
+            self.assertEqual(calls, [])
+            r = self.client.post("/admin/consultations/job_n/reprocess", headers={"X-Test-User": USER_A})
+            self.assertEqual(r.status_code, 202)                      # a normal job: not counted
+            self.assertEqual(calls, ["job_n"])
+
+    def test_fail_open(self):
+        self.use(BrokenRedis())
+        with self.assertLogs("voice_intake.orchestrator.ratelimit", level="WARNING"):
+            for _ in range(ratelimit.AI_SUMMARY_DAILY + 5):
+                self.assertEqual(self.submit(USER_A).status_code, 202)
 
 
 if __name__ == "__main__":

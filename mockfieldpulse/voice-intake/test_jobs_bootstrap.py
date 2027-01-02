@@ -207,6 +207,8 @@ class SchemaObjectsTests(unittest.TestCase):
         self.assertEqual(sorted(columns), [("cart_fieldpulse_slots", "writer_cart_id"),  # R4
                                            ("cart_fieldpulse_slots", "writer_received_at"),
                                            ("consultation_jobs", "customer"),
+                                           ("consultation_jobs", "mode"),         # Quick record
+                                           ("consultation_jobs", "title"),        # Quick record name
                                            ("consultation_jobs", "transcript"),
                                            ("ferguson_carts", "customer"),          # E3
                                            ("ferguson_carts", "customer_match"),

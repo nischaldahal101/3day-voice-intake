@@ -10,6 +10,14 @@ Interface:
     @limit(UPLOAD)                    put it directly UNDER the @app.<method>(...) line
     @limit(INBOUND, by="ip")          always the client IP (the inbound webhook; its secret check
                                       runs BEFORE this decorator, F-120)
+    @limit(N, window=DAY_SECONDS)     optional window (default one hour); two decorators with
+                                      different windows on one route keep separate counters
+    check(name, n, window)            the same counter for a route that limits only SOME requests
+                                      (call it from the view): a 429 response, or None = go on
+    check_ai_summary()                the AI summary budget (Quick record: a transcript_only submit,
+                                      Process again / Make summary again of a quick record):
+                                      AI_SUMMARY_HOURLY per hour AND AI_SUMMARY_DAILY per day per
+                                      caller, ONE budget shared by those routes
 
 Caller key: the signed-in Clerk user id (g.clerk_user_id, set by the orchestrator's Clerk
 gate, which runs before any view) when there is one, else the client IP. Both are hashed
@@ -34,10 +42,17 @@ logger = logging.getLogger("voice_intake.orchestrator.ratelimit")
 
 # --- Limits: requests per caller per route per hour (the only place they live) -----
 WINDOW_SECONDS = 3600
+DAY_SECONDS = 86400
 UPLOAD = 60        # /consultation/upload-url, /consultation/submit, /documents/upload-url, /documents/submit
 FIELDPULSE = 60    # Send/Retry (consultation, vendor list, cart), cart match + link customer
 DELETE = 120       # consultation / vendor document / cart delete
 INBOUND = 300      # /inbound/cart, per IP (Cloudflare's Email Worker IPs, so generous)
+RENAME = 120       # rename a Quick record
+# AI cost budget (2026-12-30, Nischal: no one may burn the Claude tokens): every request that
+# will cost a plain-summary Claude call, per caller, across the routes that can start one.
+AI_SUMMARY_HOURLY = 20
+AI_SUMMARY_DAILY = 60
+_AI_SUMMARY_BUCKET = "ai_summary"
 
 RATE_LIMITED = "rate_limited"
 
@@ -98,23 +113,39 @@ def _caller():
     return "ip:" + (request.remote_addr or "unknown")
 
 
-def _key(bucket, caller, window):
+def _key(bucket, caller, index, window_seconds=WINDOW_SECONDS):
     digest = hashlib.sha256(caller.encode("utf-8")).hexdigest()[:24]
-    return f"{_PREFIX}{bucket}:{digest}:{window}"
+    if window_seconds == WINDOW_SECONDS:      # the hourly keys keep their original shape
+        return f"{_PREFIX}{bucket}:{digest}:{index}"
+    return f"{_PREFIX}{bucket}:w{int(window_seconds)}:{digest}:{index}"
 
 
-def _window():
+def _window(window_seconds=WINDOW_SECONDS):
     now = _now()
-    window = int(now // WINDOW_SECONDS)
-    retry_after = max(1, int((window + 1) * WINDOW_SECONDS - now))
-    return window, retry_after
+    index = int(now // window_seconds)
+    retry_after = max(1, int((index + 1) * window_seconds - now))
+    return index, retry_after
 
 
-def _incr(key):
+def _incr(key, window_seconds=WINDOW_SECONDS):
     pipe = _redis().pipeline(transaction=True)
     pipe.incr(key)
-    pipe.expire(key, WINDOW_SECONDS + 60)
+    pipe.expire(key, int(window_seconds) + 60)
     return int(pipe.execute()[0])
+
+
+def _count(bucket, caller, n, window_seconds):
+    """Use up one unit of (bucket, caller, window). Returns retry_after seconds when that
+    was over `n`, else None. Fails OPEN (Redis down / slow / skipped -> None)."""
+    if _now() < _skip_until:
+        return None
+    index, retry_after = _window(window_seconds)
+    try:
+        over = _incr(_key(bucket, caller, index, window_seconds), window_seconds) > n
+    except Exception as exc:  # noqa: BLE001 — never fail a request because of the limiter
+        _unavailable(exc)
+        return None
+    return retry_after if over else None
 
 
 def _too_many(retry_after):
@@ -123,27 +154,37 @@ def _too_many(retry_after):
     return resp
 
 
-def limit(per_hour, by="user"):
+def limit(per_window, by="user", window=WINDOW_SECONDS):
     """Route decorator. by="user": Clerk user id, else IP; by="ip": always the IP.
-    Every request that reaches it uses up one unit (over the limit -> 429)."""
+    `window` = seconds (default one hour). Every request that reaches it uses up one unit
+    (over the limit -> 429)."""
     def deco(view):
         bucket = view.__name__
 
         @functools.wraps(view)
         def wrapper(*args, **kwargs):
-            if _now() < _skip_until:
-                return view(*args, **kwargs)
             caller = _caller() if by == "user" else "ip:" + (request.remote_addr or "unknown")
-            window, retry_after = _window()
-            key = _key(bucket, caller, window)
-            try:
-                over = _incr(key) > per_hour
-            except Exception as exc:  # noqa: BLE001 — never fail a request because of the limiter
-                _unavailable(exc)
-                over = False
-            if over:
+            retry_after = _count(bucket, caller, per_window, window)
+            if retry_after is not None:
                 return _too_many(retry_after)
             return view(*args, **kwargs)
-        wrapper.rate_limit = per_hour
+        wrapper.rate_limit = per_window
         return wrapper
     return deco
+
+
+def check(name, per_window, window=WINDOW_SECONDS):
+    """For a route that limits only SOME of its requests: call it from the view when the
+    request will cost something. Uses up one unit of (name, caller, window); returns the
+    429 response when over, else None. Same caller key, hashing and fail-open rules as
+    @limit; `name` gets its own counters (never shared with a route decorator's)."""
+    retry_after = _count("chk:" + name, _caller(), per_window, window)
+    return None if retry_after is None else _too_many(retry_after)
+
+
+def check_ai_summary():
+    """The AI summary budget: AI_SUMMARY_HOURLY per hour, then AI_SUMMARY_DAILY per day.
+    An hourly refusal stops there (the daily counter is not touched); a request the daily
+    budget refuses has used one hourly unit. Returns a 429 response or None."""
+    return (check(_AI_SUMMARY_BUCKET, AI_SUMMARY_HOURLY, WINDOW_SECONDS)
+            or check(_AI_SUMMARY_BUCKET, AI_SUMMARY_DAILY, DAY_SECONDS))

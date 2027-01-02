@@ -1,3 +1,9 @@
+import { useState } from 'react'
+import { Copy } from 'lucide-react'
+import { copyText } from '../lib/admin.js'
+import { quickSummaryView, quickTitle } from '../lib/quickRecord.js'
+import { Btn, PlainSummary } from './ui.jsx'
+
 function fmtMoney(v) {
   if (v == null) return null
   const n = Number(v)
@@ -122,7 +128,91 @@ function SyncPanel({ sync }) {
   )
 }
 
+const CHECK = (
+  <div className="confirm-badge" aria-hidden>
+    <svg viewBox="0 0 24 24" width="28" height="28">
+      <path d="M5 12.5l4.5 4.5L19 7" fill="none" stroke="currentColor" strokeWidth="2.5"
+        strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  </div>
+)
+
+// Quick record (transcript only): the transcript itself is the result, shown open as page text (no
+// nested scroll box, UI-45), Copy above it, Done sticky at the bottom. The copy result is announced
+// (role=status); a failed copy says so under the button, not in it (UI-44). Nothing was sent.
+// One Copy button with its announced result (role=status) and a failure line under it (UI-44).
+function CopyBlock({ text, label }) {
+  const [copied, setCopied] = useState(null) // 'ok' | 'failed' | null
+  const copy = async () => {
+    const ok = await copyText(text)
+    setCopied(ok ? 'ok' : 'failed')
+    setTimeout(() => setCopied(null), 2500)
+  }
+  return (
+    <>
+      <div className="confirm-quick-head">
+        <Btn icon={Copy} className="btn btn-secondary confirm-copy" onClick={copy}>
+          {copied === 'ok' ? 'Copied' : label}
+        </Btn>
+        <span className="visually-hidden" role="status">
+          {copied === 'ok' ? 'Copied' : copied === 'failed' ? "Couldn't copy" : ''}
+        </span>
+      </div>
+      {copied === 'failed' && (
+        <p className="confirm-quick-error">Couldn&rsquo;t copy. Select the text by hand.</p>
+      )}
+    </>
+  )
+}
+
+// 2026-12-30: a plain summary (result.summary) sits above the transcript with its own Copy; when it
+// couldn't be made the section says so (the transcript is still the result). Jobs from before the
+// summary existed show no Summary section.
+function TranscriptOnlyConfirmation({ result, onDone }) {
+  const transcript = typeof result.transcript === 'string' ? result.transcript : ''
+  const summary = quickSummaryView(result)
+  return (
+    <section className="screen screen-confirmation screen-quick-done">
+      <div className="confirm-card">
+        {CHECK}
+        {/* The record's name (AI suggestion / rename) in normal case; none = the "Quick record" eyebrow. */}
+        <p className={`confirm-eyebrow${str(result.title) ? ' confirm-eyebrow-title' : ''}`}>{quickTitle(result)}</p>
+        <h2 className="confirm-title">Transcript ready</h2>
+        <p className="confirm-quick-note">Not sent to FieldPulse</p>
+        {summary && (
+          <section className="confirm-quick-section" aria-labelledby="quick-summary-title">
+            <h3 id="quick-summary-title" className="confirm-quick-title">Summary</h3>
+            {summary.kind === 'ok' && <CopyBlock text={summary.text} label="Copy summary" />}
+            <div className="confirm-quick-body confirm-quick-summary">
+              <PlainSummary view={summary} extra="An admin can try again in Consultations." />
+            </div>
+          </section>
+        )}
+        {transcript ? (
+          <section className="confirm-quick-section"
+            aria-labelledby={summary ? 'quick-transcript-title' : undefined}>
+            {summary && <h3 id="quick-transcript-title" className="confirm-quick-title">Transcript</h3>}
+            <CopyBlock text={transcript} label="Copy transcript" />
+            <div className="confirm-quick-body">
+              <p className="confirm-transcript-text">{transcript}</p>
+            </div>
+          </section>
+        ) : (
+          <p className="confirm-meta">No transcript came back.</p>
+        )}
+      </div>
+      <div className="footer-actions footer-actions-stick">
+        <button className="btn btn-primary btn-lg" onClick={onDone}>
+          Done
+        </button>
+      </div>
+    </section>
+  )
+}
+
 export default function Confirmation({ customer, result, onDone }) {
+  if (result && result.transcript_only) return <TranscriptOnlyConfirmation result={result} onDone={onDone} />
+
   const name =
     (customer && customer.display_name) ||
     (customer &&

@@ -109,3 +109,42 @@ test('groupByDate: consecutive runs, order kept, unique keys', () => {
   assert.equal(new Set(secs.map((s) => s.key)).size, secs.length)
   assert.deepEqual(groupByDate([], (it) => it.at, NOW), [])
 })
+
+test('patchItem (list.updateItem): one row changed in place, order kept, id never changes', async () => {
+  const { patchItem } = await import('./infiniteList.js')
+  const rows = [{ id: 'a', title: null, status: 'done' }, { id: 'b', title: 'Old' }, { id: 'c' }]
+  const out = patchItem(rows, 'b', { title: 'New', id: 'zzz' })
+  assert.deepEqual(out.map((r) => r.id), ['a', 'b', 'c'])
+  assert.deepEqual(out[1], { id: 'b', title: 'New' })
+  assert.equal(out[0], rows[0])           // other rows untouched (same objects)
+  assert.equal(rows[1].title, 'Old')      // input not mutated
+  assert.equal(patchItem(rows, 'nope', { title: 'x' }), rows)
+  assert.equal(patchItem(rows, 'a', null), rows)
+  assert.equal(patchItem(null, 'a', { title: 'x' }), null)
+  assert.deepEqual(patchItem(rows, 'a', { title: 'T' })[0], { id: 'a', title: 'T', status: 'done' })
+})
+
+test('replayEdits (F-238): a response older than a rename / delete gets the edit again', async () => {
+  const { replayEdits, mergeRefresh } = await import('./infiniteList.js')
+  // Refresh started at seq 0; the rename (seq 1) and a delete (seq 2) happened while it was out.
+  const stale = [{ id: 'a', title: 'OLD' }, { id: 'b', title: 'B' }, { id: 'c' }]
+  const edits = [{ seq: 1, id: 'a', patch: { title: 'NEW' } }, { seq: 2, id: 'c', remove: true }]
+  const merged = mergeRefresh([{ id: 'a', title: 'NEW' }, { id: 'b', title: 'B' }], stale, { limit: 50, total: 3 })
+  const r = replayEdits(merged, edits, 0)
+  assert.deepEqual(r.items, [{ id: 'a', title: 'NEW' }, { id: 'b', title: 'B' }])
+  assert.equal(r.removed, 1)
+  // A request that started after both edits (since = 2) is newer: its rows are taken as they are.
+  const fresh = [{ id: 'a', title: 'SERVER' }, { id: 'b' }]
+  const r2 = replayEdits(fresh, edits, 2)
+  assert.equal(r2.items, fresh)
+  assert.equal(r2.removed, 0)
+  // Only edits newer than `since`, in order: a later rename wins over an earlier one.
+  const two = [{ seq: 1, id: 'a', patch: { title: 'X' } }, { seq: 3, id: 'a', patch: { title: 'Y' } }]
+  assert.equal(replayEdits([{ id: 'a', title: 'OLD' }], two, 0).items[0].title, 'Y')
+  assert.equal(replayEdits([{ id: 'a', title: 'OLD' }], two, 1).items[0].title, 'Y')
+  assert.equal(replayEdits([{ id: 'a', title: 'OLD' }], two, 3).items[0].title, 'OLD')
+  // A removed row already gone / unknown ids / bad input: nothing breaks.
+  assert.equal(replayEdits([{ id: 'b' }], [{ seq: 1, id: 'zz', remove: true }], 0).removed, 0)
+  assert.equal(replayEdits(null, edits, 0).items, null)
+  assert.deepEqual(replayEdits([{ id: 'a' }], null, 0).items, [{ id: 'a' }])
+})

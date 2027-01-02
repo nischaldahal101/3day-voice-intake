@@ -24,6 +24,39 @@ export function appendPage(current, page) {
   return out
 }
 
+// Change one shown row in place (e.g. its new name right after a rename), keeping order and every
+// other row as it is. Unknown id / no rows / a patch that is not an object = the same array back
+// (so callers can skip a re-render). The id itself never changes.
+export function patchItem(items, id, patch) {
+  if (!Array.isArray(items) || !patch || typeof patch !== 'object') return items
+  const i = items.findIndex((it) => it && it.id === id)
+  if (i < 0) return items
+  const out = items.slice()
+  out[i] = { ...items[i], ...patch, id: items[i].id }
+  return out
+}
+
+// Local edits (F-238): `edits` = [{seq, id, patch} | {seq, id, remove: true}] made on the shown rows
+// (list.updateItem / removeItem). A response to a request that STARTED before an edit was made can't
+// know about it, so the edits newer than that request (seq > since) are applied again on its rows, in
+// order. Returns {items, removed} (removed = rows actually dropped, for the total). Pure.
+export function replayEdits(items, edits, since) {
+  let out = items
+  let removed = 0
+  if (!Array.isArray(out) || !Array.isArray(edits)) return { items: out, removed }
+  for (const e of edits) {
+    if (!e || !(e.seq > since)) continue
+    if (e.remove) {
+      const kept = out.filter((it) => !(it && it.id === e.id))
+      removed += out.length - kept.length
+      out = kept
+    } else {
+      out = patchItem(out, e.id, e.patch)
+    }
+  }
+  return { items: out, removed }
+}
+
 // How many rows a refresh asks for: what is shown, at least one page, at most the server cap.
 export function refreshLimit(loaded) {
   const n = Number.isFinite(loaded) ? loaded : 0

@@ -16,11 +16,14 @@ export function formatCustomerDate(createdAt) {
 
 // S3: what the app shows for a 429 {"error":"rate_limited","retry_after":<s>} answer.
 // Never signs out; the user just waits. `retryAfter` = seconds (number or string) or nothing.
+// Up to an hour: minutes, rounded up. Longer (the AI summary's daily budget answers up to a day,
+// AI-1): hours, rounded up, at most 24.
 export function rateLimitMessage(retryAfter) {
   const s = Number(retryAfter)
   if (!Number.isFinite(s) || s <= 60) return 'Too many requests. Wait a minute and try again.'
-  const min = Math.min(60, Math.ceil(s / 60))
-  return `Too many requests. Wait ${min} minutes and try again.`
+  if (s <= 3600) return `Too many requests. Wait ${Math.ceil(s / 60)} minutes and try again.`
+  const h = Math.min(24, Math.ceil(s / 3600))
+  return `Too many requests. Wait ${h} hours and try again.`
 }
 
 // Vendor documents UI-1 (2026-12-29): the parts of a phone row's muted second line

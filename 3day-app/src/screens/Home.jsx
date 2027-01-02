@@ -1,8 +1,8 @@
 import { UserButton } from '@clerk/clerk-react'
-import { ChevronRight, Mic } from 'lucide-react'
+import { AudioLines, ChevronRight, Mic } from 'lucide-react'
 import { Btn } from './ui.jsx'
 
-export default function Home({ onStart, onConsultations, onDocuments, onCarts }) {
+export default function Home({ onStart, onQuickRecord, onConsultations, onDocuments, onCarts }) {
   return (
     <section className="screen screen-home">
       {/* Clerk's UserButton — shows the signed-in user's avatar and opens a
@@ -38,6 +38,16 @@ export default function Home({ onStart, onConsultations, onDocuments, onCarts })
         <Btn icon={Mic} className="btn btn-primary btn-lg" onClick={onStart}>
           New Consultation
         </Btn>
+        {onQuickRecord && (
+          // Quick record: transcript + plain summary, no customer (nothing sent to FieldPulse).
+          <Btn icon={AudioLines} iconEnd={ChevronRight} className="btn btn-secondary btn-nav btn-quick"
+            onClick={onQuickRecord}>
+            <span className="btn-quick-text">
+              <span className="btn-quick-title">Quick record</span>
+              <span className="btn-quick-sub">Transcript + summary</span>
+            </span>
+          </Btn>
+        )}
         {onConsultations && (
           <Btn iconEnd={ChevronRight} className="btn btn-secondary btn-nav" onClick={onConsultations}>
             Consultations

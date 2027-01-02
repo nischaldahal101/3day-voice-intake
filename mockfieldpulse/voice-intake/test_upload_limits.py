@@ -204,6 +204,54 @@ class TestSubmit(Base):
         self.assertEqual(heads, [])
 
 
+class TestQuickRecordSubmit(Base):
+    def post(self, **body):
+        return self.client.post("/consultation/submit", json=body)
+
+    def test_transcript_only_audio_without_customer_is_queued_with_the_mode(self):
+        r = self.post(audio_key=KEY, mode="transcript_only", customer_id=None, customer=None,
+                      source="3day-app-record")
+        self.assertEqual(r.status_code, 202, r.get_json())
+        self.assertEqual((self.created[-1]["mode"], self.created[-1]["customer_id"],
+                          self.created[-1]["customer"], self.created[-1]["audio_key"]),
+                         ("transcript_only", None, None, KEY))
+        self.assertEqual(self.queued, ["job-1"])
+
+    def test_other_or_absent_mode_is_a_normal_consultation(self):
+        for mode in (None, "", "TRANSCRIPT_ONLY", "summary", 1, ["transcript_only"]):
+            with self.subTest(mode=mode):
+                body = {"audio_key": KEY, "customer_id": 42}
+                if mode is not None:
+                    body["mode"] = mode
+                r = self.post(**body)
+                self.assertEqual(r.status_code, 202, r.get_json())
+                self.assertIsNone(self.created[-1]["mode"])
+
+    def test_transcript_only_with_paste_or_customer_is_400_and_nothing_checked(self):
+        heads = []
+        with mock.patch.object(self.storage, "object_head", heads.append):
+            for body in ({"transcript": "REP: hello there, this is a pasted text.",
+                          "mode": "transcript_only"},
+                         {"audio_key": KEY, "customer_id": 42, "mode": "transcript_only"},
+                         {"audio_key": KEY, "customer_id": "cust_abc", "mode": "transcript_only",
+                          "customer": {"id": "cust_abc", "display_name": "Ann"}}):
+                with self.subTest(body=body):
+                    r = self.post(**body)
+                    self.assertEqual(r.status_code, 400, r.get_json())
+                    self.assertIn("Transcript only", r.get_json()["error"])
+        self.assertEqual((heads, self.created, self.queued, self.deleted), ([], [], [], []))
+
+    def test_job_status_says_transcript_only(self):
+        row = {"id": "job_q", "status": "done", "mode": "transcript_only",
+               "created_at": "2026-12-29T10:00:00+00:00", "updated_at": "2026-12-29T10:01:00+00:00",
+               "result": {"transcript": "quick words", "transcript_only": True}}
+        with mock.patch.object(self.orch, "get_job", return_value=row):
+            d = self.client.get("/job-status/job_q").get_json()
+        self.assertEqual((d["transcript_only"], d["result"]["transcript"]), (True, "quick words"))
+        with mock.patch.object(self.orch, "get_job", return_value={**row, "mode": None}):
+            self.assertFalse(self.client.get("/job-status/job_q").get_json()["transcript_only"])
+
+
 class TestCheckUpload(unittest.TestCase):
     def setUp(self):
         self.s = _real_storage()

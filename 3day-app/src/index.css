@@ -1019,6 +1019,20 @@ a { color: var(--link); }
   gap: 16px;
   justify-content: flex-start;
 }
+/* UI-47: the confirmation screen has no header; when a long transcript scrolls, keep it out from under the
+   iPhone status bar / Dynamic Island with a background-coloured strip the height of the top safe area (0 on the web). */
+.screen-confirmation::before {
+  content: "";
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--safe-top);
+  background: var(--bg);
+  z-index: 20;
+  pointer-events: none;
+}
+
 .confirm-card {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -1892,7 +1906,7 @@ summary { min-height: 2.75rem; padding-block: 0.625rem; cursor: pointer; box-siz
 }
 .record-zone .btn { min-height: 44px; }
 .unsent {
-  margin: 0 0 1rem;
+  margin: 1rem 0 0; /* UI-38: below the record / upload zone */
   padding: 0.875rem 1rem;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -1989,6 +2003,43 @@ summary { min-height: 2.75rem; padding-block: 0.625rem; cursor: pointer; box-siz
 }
 @media (prefers-reduced-motion: reduce) {
   .swipe-row-content, .swipe-action-circle { transition: none; }
+}
+/* UI-67: the leading (swipe RIGHT) action, quick records only: round indigo circle + white pencil on
+   the left, label in primary-strong (7.0:1 on white). Same 88 px, same wide-screen sizes as Delete. */
+.swipe-action.swipe-action-leading { left: 0; right: auto; color: var(--primary-strong); }
+.swipe-action-leading .swipe-action-circle {
+  background: var(--primary); color: var(--on-primary); box-shadow: 0 4px 12px rgba(79, 70, 229, 0.32);
+}
+
+/* UI-67: "Rename Quick Record" dialog (AdminList RenameDialog): a native modal near the top of the
+   screen so it stays above the iOS keyboard; the backdrop dims the list (a tap on it does nothing). */
+.rename-dialog {
+  position: fixed; inset: calc(var(--safe-top) + 72px) 0 auto 0; margin: 0 auto;
+  width: min(100% - 32px, 22rem); max-width: none; max-height: calc(100% - var(--safe-top) - 88px);
+  /* UI-71: never taller than the screen (dvh) nor than the part above the keyboard (--rename-room,
+     set from visualViewport while open): it scrolls inside so Save / Cancel stay reachable. */
+  max-height: min(calc(100dvh - var(--safe-top) - 88px), var(--rename-room, 100dvh));
+  overflow: auto; overscroll-behavior: contain; box-sizing: border-box; padding: 18px 16px 16px;
+  border: 0; border-radius: var(--radius-lg); background: var(--surface); color: var(--text);
+  box-shadow: var(--shadow-lg);
+}
+.rename-dialog::backdrop { background: rgba(15, 23, 42, 0.38); }
+.rename-dialog form { display: flex; flex-direction: column; gap: 8px; margin: 0; }
+.rename-dialog-title {
+  margin: 0 0 4px; text-align: center; font-size: 1.0625rem; font-weight: var(--fw-semibold); color: var(--text);
+}
+.rename-dialog-label { font-size: 0.8125rem; font-weight: var(--fw-semibold); color: var(--text-muted); }
+.rename-dialog-actions { display: flex; gap: 8px; margin-top: 6px; }
+.rename-dialog-actions .btn { flex: 1 1 0; min-height: 44px; min-width: 0; width: auto; }
+.rename-dialog-actions .btn[aria-disabled="true"] { opacity: 0.6; cursor: default; }
+/* UI-69: focus put back on a row / heading by the app: no lasting ring (cleared on its next key / blur). */
+[data-quiet-focus]:focus, [data-quiet-focus]:focus-visible { outline: none; }
+.topbar [data-quiet-focus]:focus-visible, .swipe-row .swipe-row-content [data-quiet-focus]:focus-visible { outline: none; }
+/* The renamed row lights up briefly (mockup frame 5); reduced motion = a plain tint, no fade. */
+@keyframes row-renamed { 0%, 55% { background-color: var(--primary-tint); } 100% { background-color: var(--surface); } }
+.admin-row.is-renamed { animation: row-renamed 1.6s ease-out; }
+@media (prefers-reduced-motion: reduce) {
+  .admin-row.is-renamed { animation: none; background-color: var(--primary-tint); }
 }
 
 /* Continuous lists (Consultations, Carts; screens/ui.jsx DateSections + ListEnd): iPhone Contacts style
@@ -2177,3 +2228,128 @@ select, select.admin-select {
 select:disabled, select.admin-select:disabled { background-color: var(--surface-2); color: var(--text-muted); cursor: not-allowed; }
 select:focus { border-color: var(--primary); }
 .fill-card .fill-choose select { display: block; width: 100%; margin: 0.25rem 0 0.5rem; }
+
+/* =========================================================================
+   Quick record (transcript only, no customer; 2026-12-29)
+   ========================================================================= */
+/* Home: second action under New Consultation, title + one muted line. */
+.btn-quick { text-align: left; }
+.btn-quick-text { display: flex; flex-direction: column; gap: 2px; flex: 1 1 auto; min-width: 0; }
+.btn-quick-title { font-weight: var(--fw-semibold); }
+.btn-quick-sub { font-size: 0.8125rem; font-weight: var(--fw-regular); color: var(--text-muted); }
+/* Capture: one plain line where the customer card normally is. */
+.quick-intro {
+  margin: 12px 20px;
+  padding: 12px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-size: 0.9375rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+/* Quick record "No customer" pill (Consultations list row): indigo tint, AA text. */
+@media (min-width: 1100px) {   /* desktop capture grid: the side card's place, like .profile-card */
+  .app:has(> .screen-capture) > .screen-capture > .quick-intro {
+    grid-column: 3; grid-row: 1 / -1; align-self: start; position: sticky; top: 24px;
+    margin: 24px 0 0; max-width: 300px;
+  }
+}
+.pill-quick { background: var(--primary-tint); color: var(--primary-strong); border-color: var(--primary-soft); }
+.admin-card-title .pill-quick { margin-left: 8px; vertical-align: middle; }
+/* Confirmation: the transcript open in a scroll box + Copy. */
+.confirm-quick-note { margin: 8px 0 0; font-size: 0.875rem; color: var(--text-secondary); }
+.confirm-quick-head {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); text-align: left;
+}
+.confirm-copy { min-height: 44px; }
+.confirm-quick-head .confirm-copy { width: 100%; justify-content: center; }
+.confirm-quick-body {   /* UI-45: page text, not a nested scroll box */
+  text-align: left; margin-top: 10px; padding: 14px 16px;
+  background: var(--primary-tint); border: 1px solid var(--primary-soft); border-radius: var(--radius-md);
+}
+.confirm-quick-body .confirm-transcript-text {
+  margin: 0; font-size: 0.9375rem; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+
+/* Quick record round 2 (UI-37/38/41/44/45/46, F-235) */
+.unsent-name { display: block; font-weight: var(--fw-semibold); }
+.unsent-meta { display: block; color: var(--text-muted); font-size: 0.875rem; }
+.unsent-other-row { margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px solid var(--border); }
+.unsent-other { margin: 0; font-size: 0.875rem; line-height: 1.45; color: var(--text-muted); }
+.unsent-other-link { min-height: 44px; padding: 10px 0; margin-top: 4px; }
+.other-kind {
+  margin: 12px 0 0; padding: 12px 14px; text-align: left;
+  background: var(--warn-bg); border: 1px solid var(--border); border-radius: var(--radius-md);
+}
+.other-kind-text { margin: 0 0 8px; font-size: 0.9375rem; line-height: 1.45; color: var(--warn-text); }
+.other-kind-link { min-height: 44px; width: 100%; }
+.admin-quick-sub { display: block; margin-top: 2px; }
+.admin-sub.admin-quick-date { font-size: 0.875rem; } /* UI-58: same rem size as the other rows' date */
+.admin-row.is-quick .admin-td-date { display: none; }
+.admin-td-empty { display: none; }
+@media (min-width: 760px) {
+  .admin-row.is-quick .admin-td-date { display: block; }
+  .admin-quick-date { display: none; }
+  .admin-td-empty { display: block; }
+}
+.admin-transcript-btn { min-height: 44px; }
+.confirm-quick-error { margin: 6px 0 0; font-size: 0.875rem; color: var(--bad-text); text-align: left; }
+.capture-body-end { padding-bottom: calc(24px + var(--safe-bottom)); } /* no footer bar (quick, nothing ready) */
+
+/* Quick record plain summary (2026-12-30): Summary section above the transcript. */
+.confirm-quick-section {
+  margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); text-align: left;
+}
+.confirm-quick-section .confirm-quick-head { margin-top: 8px; padding-top: 0; border-top: 0; }
+.confirm-quick-title { margin: 0; font-size: 1.0625rem; font-weight: var(--fw-semibold); color: var(--text); }
+.plain-summary { font-size: 0.9375rem; line-height: 1.55; color: var(--text); overflow-wrap: anywhere; }
+.plain-summary-p { margin: 0 0 8px; }
+.plain-summary-p:last-child { margin-bottom: 0; }
+.plain-summary-list { margin: 4px 0 0; padding-left: 1.25rem; }
+.plain-summary-list li + li { margin-top: 4px; }
+.plain-summary-failed { margin: 0; font-size: 0.9375rem; line-height: 1.45; color: var(--text-secondary); }
+/* Long recordings (2026-12-30): "Key points" / "Decisions" / "Next steps" headings inside the summary. */
+.plain-summary-section + .plain-summary-section { margin-top: 14px; }
+.plain-summary-h { margin: 0 0 4px; font-size: 1rem; font-weight: var(--fw-semibold); color: var(--text); }
+/* Quick record name (2026-12-30): the Confirmation eyebrow in normal case when the record has a name. */
+.confirm-eyebrow.confirm-eyebrow-title {
+  text-transform: none; letter-spacing: 0; font-size: 0.9375rem; overflow-wrap: anywhere;
+  /* UI-64: 2 lines at most */
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
+}
+/* UI-59: a Quick record's name in the sticky detail header = 2 lines at most (the Name row has it all). */
+.topbar-title.topbar-title-clamp {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
+  overflow-wrap: anywhere;
+}
+/* UI-64: a Quick record's name in the Consultations list = 2 lines at most. */
+.admin-quick-name {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
+  overflow-wrap: anywhere;
+}
+/* Rename a Quick record (AdminDetail, UI-60): the Name row holds the name + a 44 px pencil; editing
+   turns the name itself into the field, the error under it (UI-63), then Save / Cancel. */
+.quick-name-view { display: flex; align-items: center; gap: 8px; }
+.quick-name-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.quick-rename-open {
+  flex: 0 0 auto; color: var(--primary-strong); background: var(--primary-tint);
+  border-color: var(--primary-soft); border-radius: 999px;
+}
+.quick-rename-open:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.quick-rename-form { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+.quick-rename-input {
+  width: 100%; min-height: 44px; padding: 0 12px; font-size: 1rem; /* 16 px: no iOS zoom */
+  color: var(--text); background: var(--surface);
+  border: 1px solid var(--border-strong); border-radius: var(--radius-md);
+}
+.quick-rename-input::placeholder { color: var(--text-muted); opacity: 1; } /* UI-70: AA, not Safari's pale grey */
+.quick-rename-input:focus { outline: 3px solid var(--focus); outline-offset: 1px; border-color: var(--primary); }
+.quick-rename-input[aria-invalid="true"] { border-color: var(--bad); }
+.quick-rename-input[readonly] { color: var(--text-secondary); }
+.quick-rename-error { margin: 0; }
+.quick-rename-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.quick-rename-actions .btn[aria-disabled="true"] { opacity: 0.6; cursor: default; }
+.quick-rename-actions .btn { min-height: 44px; min-width: 88px; }
+.admin-quick-summary-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }

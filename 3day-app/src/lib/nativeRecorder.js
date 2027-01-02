@@ -10,6 +10,7 @@
 //
 // Test: node --test src/lib/nativeRecorder.test.mjs (fake plugin, no Capacitor).
 import { Capacitor, registerPlugin } from '@capacitor/core'
+import { readRecordingContext, recordingContext, submitMode } from './quickRecord.js'
 
 export const PLUGIN_NAME = 'VoiceRecorder'
 export const CONTENT_TYPE = 'audio/mp4'           // AAC .m4a, on orchestrator.AUDIO_CONTENT_TYPES
@@ -75,16 +76,23 @@ export function createNativeRecorder(env) {
     try { return !!(env.isNative() && env.hasPlugin()) } catch (_) { return false }
   }
 
-  const start = (customer) => p().start({ customer: customer || null })   // -> {id}
+  // Quick record: `mode` transcript_only stores quickRecord's context instead of the customer, and
+  // pending() / status() read it back as {customer: null, mode} (other recordings: unchanged shape).
+  const start = (customer, mode) => p().start({ customer: recordingContext(customer, mode) })   // -> {id}
   const stop = () => p().stop()                                           // -> {id, durationSec, size}
   const pause = () => p().pause()        // C2: user pause; status "paused", never auto-resumed
   const resume = () => p().resume()      // from "interrupted" or "paused"
   // -> {state idle|recording|paused|interrupted|stopping, id, elapsedSec, customer?, autoStoppedId?}
   // autoStoppedId: the last recording stopped OUTSIDE the app's Stop button (4 h limit, Live Activity Stop).
-  const status = () => p().status()
+  const withMode = (rec) => {
+    if (!rec || typeof rec !== 'object') return rec
+    const ctx = readRecordingContext(rec.customer)
+    return ctx.mode ? { ...rec, ...ctx } : rec
+  }
+  const status = async () => withMode(await p().status())
   const pending = async () => {
     const res = await p().pending()
-    return (res && Array.isArray(res.recordings)) ? res.recordings : []
+    return (res && Array.isArray(res.recordings)) ? res.recordings.map(withMode) : []
   }
   const discard = (id) => p().discard({ id })
   const markSubmitted = (id, jobId) => p().markSubmitted({ id, jobId: jobId ? String(jobId) : '' })
@@ -133,7 +141,10 @@ export function createNativeRecorder(env) {
   // refused / deleted the object (submit 400 / 404 / 413: storage.check_upload deletes rejects).
   const uploadedKeys = new Map()
 
-  async function sendRecording({ id, size, customer, source, api, onProgress, onUploaded }) {
+  // `mode` transcript_only (Quick record): submitted with that mode and never with a customer.
+  async function sendRecording({ id, size, customer: forCustomer, mode, source, api, onProgress, onUploaded }) {
+    const quick = submitMode(mode)
+    const customer = quick ? null : forCustomer
     let audioKey = uploadedKeys.get(id) || null
     if (!audioKey) {
       await uploadRecording(id, async () => {
@@ -152,7 +163,7 @@ export function createNativeRecorder(env) {
     let submitted
     try {
       submitted = await api.submitConsultationJob({
-        audioKey, customer, source: source || '3day-app-record',
+        audioKey, customer, source: source || '3day-app-record', ...(quick ? { mode: quick } : {}),
       })
     } catch (err) {
       if (err && [400, 404, 413].includes(err.status)) uploadedKeys.delete(id)

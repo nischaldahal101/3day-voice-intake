@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useUser } from '@clerk/clerk-react'
 import {
-  ADMIN_ONLY_NOTE, deleteAdminConsultation, fetchAdminAudioUrl, fetchAdminConsultation, reprocessConsultation,
-  requestAdminSend,
+  ADMIN_ONLY_NOTE, deleteAdminConsultation, fetchAdminAudioUrl, fetchAdminConsultation, renameConsultation,
+  reprocessConsultation, requestAdminSend,
 } from '../lib/api.js'
 import {
   CONSULTATION_BUSY, FP_LABEL, JOB_STATUS_LABEL, MODE_LABEL, SOURCE_LABEL, STEP_NAME, WRITE_STATUS_LABEL,
   copyText, deleteConsultationPrompt, display, fieldPulsePlain, fmtDateTime, fmtEpoch, groupExtraction, isObj,
   keyResults, pretty, str,
 } from '../lib/admin.js'
-import { RotateCw, Send, Trash2 } from 'lucide-react'
-import { BackButton, Btn } from './ui.jsx'
+import { Copy, Pencil, Play, RotateCw, Send, Trash2 } from 'lucide-react'
+import { TITLE_MAX, checkTitle, quickSummaryView, quickTitle, renameErrorText } from '../lib/quickRecord.js'
+import { BackButton, Btn, Icon, PlainSummary } from './ui.jsx'
 
 const POLL_MS = 3000
 const POLL_TRIES = 40 // ~2 minutes
@@ -19,20 +20,25 @@ function cssToken(s) {
   return String(s || '').replace(/[^a-z_]/g, '')
 }
 
-function CopyButton({ text, label = 'Copy' }) {
+// `icon` (optional): a Lucide icon via Btn. The result ("Copied") is also announced (role=status).
+function CopyButton({ text, label = 'Copy', icon = null, className = 'btn btn-tertiary admin-copy' }) {
   const [state, setState] = useState(null)
   if (!str(text)) return null
   return (
-    <button
-      className="btn btn-tertiary admin-copy"
-      onClick={async () => {
-        const ok = await copyText(text)
-        setState(ok ? 'Copied' : 'Copy failed: select the text by hand')
-        setTimeout(() => setState(null), 2500)
-      }}
-    >
-      {state || label}
-    </button>
+    <>
+      <Btn
+        icon={icon}
+        className={className}
+        onClick={async () => {
+          const ok = await copyText(text)
+          setState(ok ? 'Copied' : 'Copy failed: select the text by hand')
+          setTimeout(() => setState(null), 2500)
+        }}
+      >
+        {state || label}
+      </Btn>
+      <span className="visually-hidden" role="status">{state || ''}</span>
+    </>
   )
 }
 
@@ -61,8 +67,11 @@ const NOT_MENTIONED = <em className="muted">Not mentioned</em>
 
 // F-206: "Process again" for a failed consultation (admin only on the server). After
 // the 202 the detail reloads; the job is queued, so the 5 s in-progress refresh runs.
+// UI-53: the note is announced (ok = role=status, error = role=alert). A note for the quick "Make
+// summary again" button (target 'summary') shows in QuickSummaryCard instead.
 function ReprocessControls({ d, onReprocess, reprocessing, reprocessNote, isAdmin }) {
-  if (d.status !== 'failed' && !reprocessNote) return null
+  const note = reprocessNote && reprocessNote.target !== 'summary' ? reprocessNote : null
+  if (d.status !== 'failed' && !note) return null
   const notAdmin = isAdmin === false
   const fromTranscript = d.reprocess_from === 'transcript'
   return (
@@ -79,9 +88,13 @@ function ReprocessControls({ d, onReprocess, reprocessing, reprocessNote, isAdmi
           {notAdmin && <p className="admin-note">{ADMIN_ONLY_NOTE}</p>}
           {!notAdmin && d.can_reprocess && (
             <p className="admin-note">
-              {fromTranscript
-                ? 'Uses the saved transcript (no new transcription).'
-                : 'Transcribes the recording again.'}
+              {d.transcript_only
+                ? (fromTranscript
+                  ? 'Keeps the saved transcript and makes the summary again (no new transcription).'
+                  : 'Transcribes the recording again and makes a summary.')
+                : fromTranscript
+                  ? 'Uses the saved transcript (no new transcription).'
+                  : 'Transcribes the recording again.'}
             </p>
           )}
           {!notAdmin && !d.can_reprocess && (
@@ -89,14 +102,181 @@ function ReprocessControls({ d, onReprocess, reprocessing, reprocessNote, isAdmi
           )}
         </>
       )}
-      {reprocessNote && (
-        <p className={`admin-note ${reprocessNote.kind === 'error' ? 'is-error' : ''}`}>{reprocessNote.text}</p>
-      )}
+      <div role="status" aria-live="polite">
+        {note && note.kind !== 'error' && <p className="admin-note">{note.text}</p>}
+      </div>
+      {note && note.kind === 'error' && <p className="admin-note is-error" role="alert">{note.text}</p>}
     </div>
   )
 }
 
-function Summary({ d, onReprocess, reprocessing, reprocessNote, isAdmin }) {
+// The "Name" row of a Quick record + Rename (2026-12-30; any signed-in user). UI-60 (Voice Memos
+// style): a 44 px pencil button beside the name; pressing it turns the name itself into the field
+// (one "Name", Date / Status stay below), the old name selected. Enter / Save saves, Escape / Cancel
+// cancels; focus goes to the field, then back to the pencil. UI-61: while saving the field is
+// read-only (not disabled), and after a failed save focus goes back to the field. UI-63: the error
+// sits between the field and the buttons (role=alert, aria-invalid / describedby) and clears when the
+// user types. A saved name is announced (role=status). `onRename(title)` = the screen's api call
+// (throws on failure); null (fixture renders) = the name only, no button.
+function QuickNameRow({ d, onRename }) {
+  const [editing, setEditing] = useState(false)
+  const [value, setValue] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState(null)
+  const [saved, setSaved] = useState('')
+  const openRef = useRef(null)
+  const inputRef = useRef(null)
+  const refocus = useRef(false)
+  useEffect(() => {
+    if (editing && inputRef.current) { inputRef.current.focus(); inputRef.current.select() }
+    if (!editing && refocus.current && openRef.current) { refocus.current = false; openRef.current.focus() }
+  }, [editing])
+  const start = () => { setValue(str(d.title) || ''); setError(null); setSaved(''); setEditing(true) }
+  const cancel = () => { if (saving) return; refocus.current = true; setEditing(false); setError(null) }
+  const save = async () => {
+    if (saving) return
+    const checked = checkTitle(value)
+    if (checked.error) { setError(checked.error); if (inputRef.current) inputRef.current.focus(); return }
+    setSaving(true)
+    setError(null)
+    let failed = null
+    try {
+      const out = await onRename(checked.title)
+      refocus.current = true
+      setEditing(false)
+      setSaved(`Renamed to ${str(out && out.title) || checked.title}.`)
+    } catch (e) {
+      failed = renameErrorText(e)
+    } finally {
+      setSaving(false)
+    }
+    if (failed) {
+      setError(failed)
+      if (inputRef.current) inputRef.current.focus()
+    }
+  }
+  const onKeyDown = (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); save() }
+    else if (e.key === 'Escape') { e.preventDefault(); cancel() }
+  }
+  const name = quickTitle(d)
+  return (
+    <div className="admin-field quick-name-row">
+      <dt>{editing ? <label htmlFor="quick-rename-input">Name</label> : 'Name'}</dt>
+      <dd>
+        {!editing ? (
+          <div className="quick-name-view">
+            <span className="quick-name-text">{name}</span>
+            {onRename && (
+              <button type="button" ref={openRef} aria-label="Rename" className="icon-btn quick-rename-open"
+                onClick={start}>
+                <Icon icon={Pencil} />
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="quick-rename-form">
+            <input id="quick-rename-input" ref={inputRef} className="quick-rename-input" type="text"
+              value={value} maxLength={TITLE_MAX + 20} autoComplete="off" enterKeyHint="done"
+              aria-invalid={error ? 'true' : undefined}
+              aria-describedby={error ? 'quick-rename-error' : undefined}
+              readOnly={saving} aria-busy={saving ? 'true' : undefined}
+              onChange={(e) => { setValue(e.target.value); if (error) setError(null) }}
+              onKeyDown={onKeyDown} />
+            {error && <p id="quick-rename-error" className="admin-note is-error quick-rename-error" role="alert">{error}</p>}
+            <div className="quick-rename-actions">
+              <button type="button" className="btn btn-primary" onClick={save} aria-disabled={saving ? 'true' : undefined}>
+                {saving ? 'Saving…' : 'Save'}
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={cancel} aria-disabled={saving ? 'true' : undefined}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+        <span className="visually-hidden" role="status">{saved}</span>
+      </dd>
+    </div>
+  )
+}
+
+// Quick record (transcript only): no customer and nothing to send, so the top card is short.
+function QuickSummary({ d, onReprocess, reprocessing, reprocessNote, isAdmin, onRename }) {
+  return (
+    <div className="admin-card admin-summary">
+      <dl className="admin-fields">
+        <QuickNameRow d={d} onRename={onRename} />
+        <Field label="Date">{fmtDateTime(d.created_at) || '—'}</Field>
+        <Field label="Status">
+          <span className={`pill job-status status-${cssToken(d.status)}`}>
+            {JOB_STATUS_LABEL[d.status] || str(d.status) || '?'}
+          </span>
+        </Field>
+      </dl>
+      <p className="admin-fp-line fp-line-not_sent">
+        <strong>FieldPulse: Not sent</strong>
+      </p>
+      {str(d.error) && (
+        <div className="admin-alert">
+          <strong>Error:</strong> {d.error}
+        </div>
+      )}
+      <ReprocessControls d={d} onReprocess={onReprocess} reprocessing={reprocessing}
+        reprocessNote={reprocessNote} isAdmin={isAdmin} />
+    </div>
+  )
+}
+
+// Quick record plain summary (2026-12-30), shown above the open transcript. A failed summary on a
+// done job can be made again by an admin (same "Process again" route, server rule can_reprocess).
+// UI-52/53: while that retry is queued / processing the card says "Making the summary…" (the old
+// failure is still in the row until the worker finishes); its start note / error shows here, announced.
+export const MAKING_SUMMARY_TEXT = 'Making the summary\u2026 This page refreshes until it finishes.'
+export const SUMMARY_START_ERROR = 'Couldn\u2019t start the summary. Try again.'
+function QuickSummaryCard({ d, onReprocess, reprocessing, reprocessNote, isAdmin }) {
+  const view = quickSummaryView(d)
+  if (!view) return null
+  const note = reprocessNote && reprocessNote.target === 'summary' ? reprocessNote : null
+  // QS-4: right after a 202 (an ok note) the row may still read "done" (e.g. the reload failed):
+  // say it is being made anyway; the note goes once a reload shows the job finished.
+  const making = view.kind === 'failed' && (BUSY.has(d.status) || (note && note.kind === 'ok'))
+  const retry = view.kind === 'failed' && d.status === 'done'
+  const notAdmin = isAdmin === false
+  return (
+    <div className="admin-card">
+      <h3 className="admin-card-title">Summary</h3>
+      {view.kind === 'ok' && (
+        <div className="admin-quick-summary-actions">
+          <CopyButton text={view.text} label="Copy summary" icon={Copy}
+            className="btn btn-secondary admin-transcript-btn" />
+        </div>
+      )}
+      {!making && <PlainSummary view={view} />}
+      {retry && !making && (
+        <div className="admin-send">
+          <Btn icon={RotateCw} className="btn btn-secondary"
+            disabled={!d.can_reprocess || reprocessing || notAdmin || !onReprocess}
+            onClick={onReprocess}>
+            {reprocessing ? 'Starting…' : 'Make summary again'}
+          </Btn>
+          {notAdmin && <p className="admin-note">{ADMIN_ONLY_NOTE}</p>}
+        </div>
+      )}
+      {view.kind === 'failed' && (
+        <div role="status" aria-live="polite">
+          {making && <p className="plain-summary-failed">{MAKING_SUMMARY_TEXT}</p>}
+        </div>
+      )}
+      {note && note.kind === 'error' && <p className="admin-note is-error" role="alert">{note.text}</p>}
+    </div>
+  )
+}
+
+function Summary({ d, onReprocess, reprocessing, reprocessNote, isAdmin, onRename }) {
+  if (d.transcript_only) {
+    return <QuickSummary d={d} onReprocess={onReprocess} reprocessing={reprocessing}
+      reprocessNote={reprocessNote} isAdmin={isAdmin} onRename={onRename} />
+  }
   const c = isObj(d.customer) ? d.customer : {}
   const phone = str(c.phone)
   const email = str(c.email)
@@ -449,7 +629,7 @@ function ExtractionSection({ extraction, taskReason }) {
 
 // ---- 4. Transcript ----------------------------------------------------------------
 
-function TranscriptSection({ d }) {
+function TranscriptSection({ d, open = false }) {
   const [audio, setAudio] = useState(null) // {url} | {error} | 'loading'
   const text = str(d.transcript)
   const getAudio = async () => {
@@ -461,15 +641,19 @@ function TranscriptSection({ d }) {
     }
   }
   return (
-    <details className="admin-card admin-fold">
+    <details className="admin-card admin-fold" open={open || undefined}>
       <summary className="admin-card-title">
         Transcript and recording
         {text && <span className="admin-sub">{text.length.toLocaleString()} characters</span>}
       </summary>
       <div className="admin-transcript-actions">
-        <CopyButton text={text} label="Copy transcript" />
+        {/* UI-46: same size, both with an icon. */}
+        <CopyButton text={text} label="Copy transcript" icon={Copy}
+          className="btn btn-secondary admin-transcript-btn" />
         {d.has_audio && audio !== 'loading' && !(audio && audio.url) && (
-          <button className="btn btn-tertiary" onClick={getAudio}>Play / download audio</button>
+          <Btn icon={Play} className="btn btn-secondary admin-transcript-btn" onClick={getAudio}>
+            Play / download audio
+          </Btn>
         )}
         {audio === 'loading' && <span className="admin-note">Getting a link…</span>}
       </div>
@@ -523,35 +707,48 @@ function DeleteSection({ d, onDelete, deleting, deleteNote, sending, isAdmin }) 
 // "Details for troubleshooting" (folded): every FieldPulse step with the exact
 // request/response, Send/Retry, all extracted fields with AI flags, raw row, Delete.
 
+// Quick record (d.transcript_only): no KeyResults, no FieldPulse / extracted-details cards (nothing
+// was extracted or sent); the transcript + recording open; troubleshooting keeps Record, raw, Delete.
 export function AdminDetailBody({
   d, onSend, sending, sendNote, onDelete, deleting, deleteNote, isAdmin = null,
-  onReprocess = null, reprocessing = false, reprocessNote = null,
+  onReprocess = null, reprocessing = false, reprocessNote = null, onRename = null,
 }) {
+  const quick = !!d.transcript_only
   return (
     <div className="admin-detail">
-      <div className="admin-col">
+      <div className={quick ? 'admin-col admin-col-full' : 'admin-col'}>
         <Summary d={d} onReprocess={onReprocess} reprocessing={reprocessing}
-          reprocessNote={reprocessNote} isAdmin={isAdmin} />
+          reprocessNote={reprocessNote} isAdmin={isAdmin} onRename={onRename} />
       </div>
-      <div className="admin-col">
-        <KeyResults extraction={d.extraction} />
-      </div>
+      {!quick && (
+        <div className="admin-col">
+          <KeyResults extraction={d.extraction} />
+        </div>
+      )}
       <div className="admin-col admin-col-full">
-        <TranscriptSection d={d} />
+        {quick && (
+          <QuickSummaryCard d={d} onReprocess={onReprocess} reprocessing={reprocessing}
+            reprocessNote={reprocessNote} isAdmin={isAdmin} />
+        )}
+        <TranscriptSection d={d} open={quick} />
         <details className="admin-trouble">
           <summary>Details for troubleshooting</summary>
           <div className="admin-detail">
             <div className="admin-col">
               <RecordInfo d={d} />
-              <FieldPulseSection d={d} onSend={onSend} sending={sending} sendNote={sendNote}
-                isAdmin={isAdmin} />
+              {!quick && (
+                <FieldPulseSection d={d} onSend={onSend} sending={sending} sendNote={sendNote}
+                  isAdmin={isAdmin} />
+              )}
             </div>
-            <div className="admin-col">
-              <ExtractionSection
-                extraction={d.extraction}
-                taskReason={isObj(d.fieldpulse_sync) ? d.fieldpulse_sync.task_skipped_reason : null}
-              />
-            </div>
+            {!quick && (
+              <div className="admin-col">
+                <ExtractionSection
+                  extraction={d.extraction}
+                  taskReason={isObj(d.fieldpulse_sync) ? d.fieldpulse_sync.task_skipped_reason : null}
+                />
+              </div>
+            )}
             <div className="admin-col admin-col-full">
               <div className="admin-card">
                 <h3 className="admin-card-title">Raw record</h3>
@@ -608,12 +805,16 @@ export default function AdminDetail({ jobId, onBack, onDeleted, isAdmin = null }
   // opening an in-progress job from the old Recent list used to do).
   // A transient failure bumps `retryTick` so the next attempt is scheduled
   // (otherwise nothing in the deps changes and refreshing would stop).
-  const busy = !!d && BUSY.has(d.status)
+  // QS-4: a Process again whose post-202 reload failed (ok note not `armed` yet) keeps refreshing too.
+  const unconfirmed = !!reprocessNote && reprocessNote.kind === 'ok' && !reprocessNote.armed && !reprocessing
+  const busy = !!d && (BUSY.has(d.status) || unconfirmed)
   const [retryTick, setRetryTick] = useState(0)
   useEffect(() => {
     if (!busy || sending || deleting) return undefined
     const t = setTimeout(() => {
-      load().catch((e) => {
+      load().then(() => {
+        if (mounted.current) setReprocessNote((n) => (n && n.kind === 'ok' && !n.armed ? { ...n, armed: true } : n))
+      }).catch((e) => {
         if (!mounted.current) return
         if (e && e.status === 404) setError((e && e.message) || String(e))
         else setRetryTick((n) => n + 1)
@@ -670,15 +871,32 @@ export default function AdminDetail({ jobId, onBack, onDeleted, isAdmin = null }
     }
   }
 
+  // QS-3 / UI-52: an ok "Queued" note goes once the job is no longer queued / processing (the page
+  // then shows the result); only once a reload AFTER the 202 succeeded (`armed`), so a failed reload
+  // (stale row still showing done / failed) never wipes the note.
+  useEffect(() => {
+    if (reprocessNote && reprocessNote.kind === 'ok' && reprocessNote.armed && d && !BUSY.has(d.status)) {
+      setReprocessNote(null)
+    }
+  }, [reprocessNote, d])
+
   const onReprocess = async () => {
     if (!d || isAdmin === false || reprocessing) return
-    const ok = window.confirm(
-      'Process this consultation again?\n\n' +
-      (d.reprocess_from === 'transcript'
-        ? 'The saved transcript is summarised by the AI again (no new transcription).'
-        : 'The recording is transcribed and summarised again.') +
-      '\n\nFieldPulse then follows the normal rules: in dry run nothing is sent, and steps ' +
-      'that already succeeded are never sent twice.',
+    // UI-54 / QS-1: a done Quick record with a failed summary only remakes the summary.
+    const target = d.transcript_only && d.status === 'done' ? 'summary' : 'job'
+    const ok = window.confirm(target === 'summary'
+      ? 'Make the summary again?\n\nThe transcript stays the same. Nothing is sent to FieldPulse.'
+      : (d.transcript_only ? 'Process this quick record again?\n\n' : 'Process this consultation again?\n\n') +
+      (d.transcript_only
+        ? (d.reprocess_from === 'transcript'
+          ? 'The saved transcript is kept and a new plain summary is made (no new transcription).'
+          : 'The recording is transcribed again and a plain summary is made.') +
+          '\n\nTranscript only: nothing is sent to FieldPulse.'
+        : (d.reprocess_from === 'transcript'
+          ? 'The saved transcript is summarised by the AI again (no new transcription).'
+          : 'The recording is transcribed and summarised again.') +
+          '\n\nFieldPulse then follows the normal rules: in dry run nothing is sent, and steps ' +
+          'that already succeeded are never sent twice.'),
     )
     if (!ok) return
     setReprocessing(true)
@@ -686,18 +904,33 @@ export default function AdminDetail({ jobId, onBack, onDeleted, isAdmin = null }
     try {
       await reprocessConsultation(jobId)
       if (!mounted.current) return
-      setReprocessNote({ kind: 'ok', text: 'Queued. This page refreshes until it finishes.' })
+      setReprocessNote({ kind: 'ok', target, text: 'Queued. This page refreshes until it finishes.' })
     } catch (e) {
       if (!mounted.current) return
-      setReprocessNote({ kind: 'error', text: (e && e.message) || String(e) })
+      // QS-5: a rate limit / admin-only answer keeps its own words (it says what to do).
+      const own = e && (e.status === 429 || e.status === 403) && e.message
+      setReprocessNote({ kind: 'error', target,
+        text: target === 'summary' && !own ? SUMMARY_START_ERROR : ((e && e.message) || String(e)) })
     }
-    try { await load() } catch (_) { /* keep the current view; the refresh retries */ }
-    if (mounted.current) setReprocessing(false)
+    let loaded = false
+    try { await load(); loaded = true } catch (_) { /* keep the current view; the refresh retries */ }
+    if (!mounted.current) return
+    if (loaded) setReprocessNote((n) => (n && n.kind === 'ok' ? { ...n, armed: true } : n))
+    setReprocessing(false)
+  }
+
+  // Rename a Quick record: the server's cleaned name goes straight into the page (no reload needed).
+  const onRename = async (title) => {
+    const out = await renameConsultation(jobId, title)
+    if (mounted.current && out && typeof out.title === 'string') {
+      setD((cur) => (cur ? { ...cur, title: out.title } : cur))
+    }
+    return out
   }
 
   const onDelete = async () => {
     if (!d || isAdmin === false) return
-    const ok = window.confirm(deleteConsultationPrompt(d.customer_name, d.created_at))
+    const ok = window.confirm(deleteConsultationPrompt(d.transcript_only ? quickTitle(d) : d.customer_name, d.created_at))
     if (!ok) return
     setDeleting(true)
     setDeleteNote(null)
@@ -718,8 +951,11 @@ export default function AdminDetail({ jobId, onBack, onDeleted, isAdmin = null }
       <header className="topbar">
         <BackButton onClick={onBack} />
         <div className="topbar-text">
-          <span className="topbar-eyebrow">Consultation</span>
-          <h2 className="topbar-title">{(d && str(d.customer_name)) || 'Consultation'}</h2>
+          <span className="topbar-eyebrow">{d && d.transcript_only ? 'No customer' : 'Consultation'}</span>
+          {/* UI-59: a Quick record's name is clamped to 2 lines here (the full name is in the Name row). */}
+          <h2 className={`topbar-title${d && d.transcript_only ? ' topbar-title-clamp' : ''}`}>
+            {d && d.transcript_only ? quickTitle(d) : ((d && str(d.customer_name)) || 'Consultation')}
+          </h2>
         </div>
       </header>
       <div className="admin-body">
@@ -738,7 +974,7 @@ export default function AdminDetail({ jobId, onBack, onDeleted, isAdmin = null }
           <AdminDetailBody d={d} onSend={onSend} sending={sending} sendNote={sendNote}
             onDelete={onDeleted ? onDelete : null} deleting={deleting} deleteNote={deleteNote}
             isAdmin={isAdmin} onReprocess={onReprocess} reprocessing={reprocessing}
-            reprocessNote={reprocessNote} />
+            reprocessNote={reprocessNote} onRename={onRename} />
         )}
       </div>
     </section>

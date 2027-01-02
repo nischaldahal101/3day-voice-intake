@@ -12,9 +12,18 @@ const PHASES = {
   processing: { title: 'Transcribing & analyzing…', sub: 'Recordings are transcribed first (pasted text skips this), then Claude pulls the structured details out.' },
 }
 
-export default function Processing({ customer, phase, uploadPct, jobId, onLeave }) {
+// Quick record (transcript only): no consultation analysis, only a plain summary, so its own words.
+const QUICK_PHASES = {
+  ...PHASES,
+  submitting: { title: 'Starting the transcript…', sub: 'Telling the backend to start.' },
+  queued:     { title: 'Queued for transcribing', sub: 'Waiting for a worker to pick it up (usually a second or two).' },
+  processing: { title: 'Transcribing…', sub: 'Turning the recording into text, then a short plain summary.' },
+}
+
+export default function Processing({ customer, phase, uploadPct, jobId, onLeave, transcriptOnly = false }) {
   const name = (customer && customer.display_name) || 'this customer'
-  const p = PHASES[phase] || PHASES.processing
+  const phases = transcriptOnly ? QUICK_PHASES : PHASES
+  const p = phases[phase] || phases.processing
   const pctInt = Math.round((uploadPct || 0) * 100)
 
   return (
@@ -39,7 +48,7 @@ export default function Processing({ customer, phase, uploadPct, jobId, onLeave 
 
         <p className="processing-sub">
           {p.sub}
-          {customer ? (
+          {customer && !transcriptOnly ? (
             <>
               {' '}Consultation for <strong>{name}</strong>.
             </>
@@ -52,7 +61,7 @@ export default function Processing({ customer, phase, uploadPct, jobId, onLeave 
         <div className="processing-safe">
           <p className="processing-safe-title">You can close the app.</p>
           <p className="processing-safe-sub">
-            The consultation keeps processing on our servers. When you come
+            {transcriptOnly ? 'The transcript' : 'The consultation'} keeps processing on our servers. When you come
             back, this screen will pick up right where it left off.
           </p>
         </div>

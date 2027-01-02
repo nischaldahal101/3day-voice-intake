@@ -13,6 +13,8 @@ orchestrator.py stay one-liners:
     audio_url(job_id)
     delete_consultation(job_id, user_id)
     request_reprocess(job_id)          ("Process again" for a FAILED consultation)
+    reprocess_makes_summary(job_id)    (will that Process again cost an AI summary call?)
+    rename_consultation(job_id, title) (rename a Quick record)
 
 Hidden in here: the FieldPulse status of a consultation (one label per row,
 computed from the write rows + the stored sync summary, legacy mock jobs
@@ -28,6 +30,7 @@ from __future__ import annotations
 import logging
 import re
 import sys
+import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -68,6 +71,8 @@ FP_LABELS = {
 # `sent` = the request went out but no answer came back (may or may not exist).
 ATTENTION = ("failed", "partial", "held", "sent")
 _FILTERS = set(FP_LABELS) | {"attention", ""}
+SUMMARY_SHOWN_CHARS = 10000   # = extractor.SUMMARY_MAX_CHARS (long recordings: sections)
+TITLE_MAX = 80                # a Quick record's name, as typed by a user
 
 
 # --- Small shaping helpers ----------------------------------------------------
@@ -83,6 +88,46 @@ def _text(v, limit=200):
         return None
     v = v.strip()
     return v[:limit] if v else None
+
+
+def _quick_title(row):
+    """A Quick record's name (consultation_jobs.title), or None (shown as "Quick record")."""
+    if row.get("mode") != jobs.TRANSCRIPT_ONLY:
+        return None
+    return _text(row.get("title"), TITLE_MAX)
+
+
+_SPACES = re.compile(r"\s+")
+
+
+def clean_title(value):
+    """A typed name for a Quick record: every control / format character removed (tabs and
+    line breaks become spaces), spaces collapsed, trimmed. Returns the text or None when
+    nothing visible is left (AI-3: a lone emoji joiner / filler letter is blank). Length =
+    code points, the same count as the app's quickRecord.checkTitle. The length rule
+    (1..TITLE_MAX) is the caller's."""
+    if not isinstance(value, str):
+        return None
+    out = []
+    for ch in value:
+        cat = unicodedata.category(ch)
+        if ch in "\t\n\r\v\f" or cat in ("Zl", "Zp"):
+            out.append(" ")
+        elif cat[0] == "C" and ch != "\u200d":     # keep the emoji joiner only
+            continue
+        else:
+            out.append(ch)
+    text = _SPACES.sub(" ", "".join(out)).strip()
+    return text if any(_visible(ch) for ch in text) else None
+
+
+# AI-3: letters that draw nothing (Hangul / halfwidth fillers, blank Braille, Mongolian vowel
+# separator). A name made only of these, spaces, format characters or combining marks is blank.
+_BLANK_LETTERS = frozenset("\u115f\u1160\u3164\uffa0\u2800\u180e")
+
+
+def _visible(ch):
+    return unicodedata.category(ch)[0] not in "ZCM" and ch not in _BLANK_LETTERS
 
 
 def _customer_name(customer, client_name=None, customer_id=None):
@@ -191,6 +236,8 @@ def _list_item(r):
         "customer_name": _customer_name(customer, r.get("client_name"), r.get("customer_id")),
         "source": source_kind(r.get("source"), r.get("has_audio"), r.get("has_paste"),
                               r.get("input")),
+        "transcript_only": r.get("mode") == jobs.TRANSCRIPT_ONLY,
+        "title": _quick_title(r),
         "project_type": _text(r.get("project_type"), 40),
         "close_score": _close_score(r.get("close_score")),
         "fieldpulse_status": fp,
@@ -202,7 +249,7 @@ def _list_item(r):
         "_search": " ".join(x for x in (
             _text(customer.get("display_name")), _text(customer.get("first_name")),
             _text(customer.get("last_name")), _text(r.get("client_name")),
-            _text(r.get("customer_id")), r["id"]) if x).lower(),
+            _text(r.get("customer_id")), _quick_title(r), r["id"]) if x).lower(),
     }
 
 
@@ -281,6 +328,13 @@ def consultation_detail(job_id):
         "customer": customer or None,
         "customer_name": _customer_name(customer, client.get("name"), job.get("customer_id")),
         "has_audio": bool(job.get("audio_key")),
+        # Quick record: transcript only (no extraction, never sent to FieldPulse).
+        "transcript_only": job.get("mode") == jobs.TRANSCRIPT_ONLY,
+        # Quick record plain summary (text) or why it couldn't be made ({message, at}).
+        "title": _quick_title(job),
+        "summary": _text(result.get("summary"), SUMMARY_SHOWN_CHARS) if job.get("mode") == jobs.TRANSCRIPT_ONLY else None,
+        "summary_failure": (_dict(result.get("summary_failure")) or None
+                            if job.get("mode") == jobs.TRANSCRIPT_ONLY else None),
         "fieldpulse_status": fp,
         "fieldpulse_label": FP_LABELS[fp],
         "needs_attention": _needs_attention(job.get("status"), fp),
@@ -360,8 +414,19 @@ def reprocess_source(job):
     return "recording" if job.get("audio_key") else None
 
 
+def _summary_retry(job):
+    """A DONE Quick record whose plain summary failed: "Process again" may make the
+    summary again from the saved transcript (no new transcription)."""
+    result = _dict(job.get("result"))
+    return (job.get("status") == "done" and job.get("mode") == jobs.TRANSCRIPT_ONLY
+            and bool(_dict(result.get("summary_failure")))
+            and isinstance(result.get("transcript"), str) and bool(result["transcript"].strip()))
+
+
 def _reprocess_refusal(job):
     """Why this job can't be processed again, or None. Runs under the row lock."""
+    if _summary_retry(job):
+        return None
     if job.get("status") != "failed":
         return "Only a consultation that failed can be processed again."
     if reprocess_source(job) is None:
@@ -371,7 +436,8 @@ def _reprocess_refusal(job):
 
 
 def request_reprocess(job_id):
-    """"Process again" for a FAILED consultation: back to 'queued' (error cleared,
+    """"Process again" for a FAILED consultation (or a DONE Quick record whose
+    summary failed: the summary is made again): back to 'queued' (error cleared,
     the saved transcript kept) under the row lock, then the normal consultation job
     is queued. The worker reuses a saved transcript (extraction only) or else runs
     the whole job from the recording; FieldPulse sync then runs as for any job (its
@@ -389,8 +455,12 @@ def request_reprocess(job_id):
         logger.error("[%s] could not queue process again: %s", job_id, type(exc).__name__)
         report(exc, "Could not queue process again", job_id=job_id)
         try:
-            jobs.restore_failed_job(job_id, out["job"].get("error") or
-                                    "Processing failed. Try Process again.")
+            if out["job"].get("status") == "done":
+                # A Quick record's summary retry: back to done, result untouched.
+                jobs.restore_failed_job(job_id, None, status="done")
+            else:
+                jobs.restore_failed_job(job_id, out["job"].get("error") or
+                                        "Processing failed. Try Process again.")
         except Exception as exc2:  # noqa: BLE001
             logger.error("[%s] could not put the job back to failed: %s",
                          job_id, type(exc2).__name__)
@@ -399,6 +469,33 @@ def request_reprocess(job_id):
                               "Try again shortly."}
     logger.info("[%s] process again queued (from %s)", job_id, source)
     return 202, {"id": job_id, "status": "queued", "from": source}
+
+
+def reprocess_makes_summary(job_id):
+    """True when Process again for this job would cost a plain-summary AI call (a Quick
+    record that may be processed again now), so the route applies the AI budget first.
+    A plain read, no lock: request_reprocess decides for real under the row lock."""
+    job = jobs.get_job(job_id)
+    return bool(job) and job.get("mode") == jobs.TRANSCRIPT_ONLY and _reprocess_refusal(job) is None
+
+
+def rename_consultation(job_id, raw_title):
+    """Rename a Quick record (any signed-in user). 400 bad title, 404 unknown job,
+    409 not a Quick record; 200 {id, title}. The title is never logged."""
+    if raw_title is not None and not isinstance(raw_title, str):
+        return 400, {"error": "'title' must be text."}
+    title = clean_title(raw_title)
+    if title is None:
+        return 400, {"error": "Type a name."}
+    if len(title) > TITLE_MAX:
+        return 400, {"error": f"Keep the name to {TITLE_MAX} characters or fewer."}
+    out = jobs.rename_quick_job(job_id, title)
+    if out is None:
+        return 404, {"error": f"Consultation not found: {job_id}"}
+    if out is False:
+        return 409, {"error": "Only a quick record can be renamed."}
+    logger.info("[%s] quick record renamed (%d chars)", job_id, len(title))
+    return 200, {"id": job_id, "title": title}
 
 
 def audio_url(job_id):

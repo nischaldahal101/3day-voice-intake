@@ -73,6 +73,7 @@ const API_ROUTES = [
   '/health', '/me', '/app/customers', '/consultation/upload-url', '/consultation/submit', '/jobs/recent',
   '/job-status/:id', '/admin/consultations', '/admin/consultations/:id',
   '/admin/consultations/:id/send', '/admin/consultations/:id/audio-url', '/admin/consultations/:id/reprocess',
+  '/admin/consultations/:id/title',
   // Vendor documents (stage P1b); the fixed words before '/documents/:id'.
   // Stage P2 (per customer) BEFORE '/documents/:id', which would also match 'customers'.
   '/documents/customers', '/documents/customers/:id', '/documents/customers/:id/send',
@@ -249,7 +250,7 @@ const SAFE_PREFIXES = [
   /^(?:Couldn't load customers|upload-url|submit|job-status|Couldn't load consultations|Couldn't load the consultation|Send to FieldPulse|Couldn't get the audio link|Delete|Couldn't load documents|Couldn't load the document|Upload document|Submit document|Delete document|Couldn't load vendor document customers|Couldn't load the customer's documents|Send vendor list|Couldn't load your cart address|Couldn't load carts|Couldn't load the cart|Delete cart|Link customer|Match cart|Send cart|Check estimate|Choose estimate|Apply estimate|Undo estimate|Remove item|Put back item) failed \(HTTP \d{3}\)/,
   /^R2 upload failed \(HTTP \d{1,3}\)/,
   // S3: api.js assertOk on 429 (format.rateLimitMessage); fixed text, a number at most.
-  /^Too many requests\. Wait (?:a minute|\d{1,2} minutes) and try again\.$/,
+  /^Too many requests\. Wait (?:a minute|\d{1,2} (?:minutes|hours)) and try again\.$/,
   /^Minified React error #\d+/,
   /^Objects are not valid as a React child/,
   /^Missing VITE_CLERK_PUBLISHABLE_KEY/,

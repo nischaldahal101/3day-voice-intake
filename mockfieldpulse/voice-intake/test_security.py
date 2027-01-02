@@ -238,6 +238,8 @@ class TestAdminRoutes(Base):
             ("POST", "/documents/customers/<customer_id>/fill"),
             ("POST", "/documents/customers/<customer_id>/fill/estimate"),
             ("POST", "/documents/customers/<customer_id>/items/<action>"),
+            # Rename a Quick record (2026-12-30) = any signed-in user.
+            ("POST", "/admin/consultations/<job_id>/title"),
         })
 
 

@@ -1,5 +1,6 @@
 import { rateLimitMessage } from './format.js'
 import { audioUploadType } from './audioType.js'
+import { submitMode } from './quickRecord.js'
 
 // F-119: the ONE Content-Type an audio upload is signed + PUT with (empty / generic file
 // types resolved from the extension). Use it for requestUploadUrl AND putToR2.
@@ -269,8 +270,11 @@ export function putToR2(uploadUrl, blob, contentType, onProgress) {
 // `customer` is the picker's selected customer object (or null). Send exactly
 // one input: `audioKey` (audio already PUT to R2) or `transcript` (pasted
 // text; the worker skips transcription). Both go through the same job queue.
-export async function submitConsultationJob({ audioKey, transcript, customer, source }) {
-  const identity = customerIdentity(customer)
+// `mode` 'transcript_only' = Quick record (audio, no customer: transcript + one plain summary,
+// nothing sent to FieldPulse); sent only then, so a normal submit body is unchanged.
+export async function submitConsultationJob({ audioKey, transcript, customer, source, mode }) {
+  const quick = submitMode(mode)
+  const identity = quick ? null : customerIdentity(customer)
   const input = audioKey ? { audio_key: audioKey } : { transcript }
   const resp = await fetch(`${API_BASE}/consultation/submit`, {
     method: 'POST',
@@ -280,6 +284,7 @@ export async function submitConsultationJob({ audioKey, transcript, customer, so
       customer_id: identity ? identity.id : null,
       customer: identity,
       source: source || '3day-app',
+      ...(quick ? { mode: quick } : {}),
     }),
   })
   await assertOk(resp, 'submit')
@@ -353,6 +358,43 @@ export async function reprocessConsultation(jobId) {
   )
   await assertOk(resp, 'Process again')
   return resp.json()
+}
+
+// Rename a Quick record (any signed-in user; quick records only, else 409). `title` is trimmed and
+// cleaned by the server (1-80 characters). Returns {id, title}.
+// UI-68: gives up after RENAME_TIMEOUT_MS (the whole call, token included): the request is aborted
+// and an error without a status is thrown (`timedOut: true`; renameErrorText = "Couldn't rename it.
+// Check your connection and try again."). The server may still have saved the name: refresh after.
+export const RENAME_TIMEOUT_MS = 15000
+export async function renameConsultation(jobId, title, { timeoutMs = RENAME_TIMEOUT_MS } = {}) {
+  const ctl = typeof AbortController === 'function' ? new AbortController() : null
+  const work = (async () => {
+    const resp = await fetch(
+      `${API_BASE}/admin/consultations/${encodeURIComponent(jobId)}/title`,
+      {
+        method: 'POST',
+        headers: await authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ title }),
+        signal: ctl ? ctl.signal : undefined,
+      },
+    )
+    await assertOk(resp, 'Rename')
+    return resp.json()
+  })()
+  let timer = null
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      if (ctl) ctl.abort()
+      const err = new Error('Rename timed out.')
+      err.timedOut = true
+      reject(err)
+    }, timeoutMs)
+  })
+  try {
+    return await Promise.race([work, timeout])
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 // Short-lived (15 min) link to the recording. Returns the URL string.

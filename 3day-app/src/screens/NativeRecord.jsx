@@ -5,6 +5,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { CheckCircle2, Mic, Pause, Play, Square, Trash2, Upload } from 'lucide-react'
 import nativeRecorder, { recorderErrorMessage, stoppedOutside } from '../lib/nativeRecorder.js'
 import { Btn, Icon } from './ui.jsx'
+import {
+  QUICK_LABEL, TRANSCRIPT_ONLY, otherKindNote, otherUnsentNote, recordingTarget, splitUnsent, targetName,
+} from '../lib/quickRecord.js'
 
 export function fmtDuration(sec) {
   const s = Math.max(0, Math.floor(Number(sec) || 0))
@@ -33,6 +36,37 @@ function fmtWhen(iso) {
   return d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
 }
 
+// F-235: a recording of the other kind (quick vs consultation) on this screen: a plain line + a
+// link to its own screen, never a Submit here.
+function OtherKind({ note, onOpenKind }) {
+  if (!note) return null
+  return (
+    <div className="other-kind" role="status">
+      <p className="other-kind-text">{note.text}</p>
+      {onOpenKind && (
+        <button type="button" className="btn btn-secondary other-kind-link"
+          onClick={() => onOpenKind(note.target)}>{note.action}</button>
+      )}
+    </div>
+  )
+}
+
+// The other kind's unsent recordings: one muted line + a link (Quick record screen → New
+// Consultation = pick a customer; a consultation screen → Quick record).
+function OtherUnsent({ note, screenMode, onOpenKind }) {
+  return (
+    <>
+      <p className="unsent-other">{note.text}</p>
+      {onOpenKind && (
+        <button type="button" className="btn btn-tertiary unsent-other-link"
+          onClick={() => onOpenKind({ customer: null, mode: screenMode ? null : TRANSCRIPT_ONLY })}>
+          {note.action}
+        </button>
+      )}
+    </>
+  )
+}
+
 const DISCARD_PROMPT = 'Delete this recording from the phone? It has not been sent. This cannot be undone.'
 
 // A round icon button with a short caption under it (the caption is not part of the button name).
@@ -48,9 +82,11 @@ function RoundControl({ icon, label, caption, tone = 'primary', onClick, disable
   )
 }
 
-// The Record tab. `ready` = {id, size, durationSec, customer} once stopped (lifted to Capture
+// The Record tab. `ready` = {id, size, durationSec, customer, mode} once stopped (lifted to Capture
 // for Submit). The timer is the native elapsed time (JS timers freeze in the background).
-export function NativeRecordZone({ customer, ready, onReadyChange, onStopped }) {
+// `mode` transcript_only = Quick record: the recording is stored as one (lib/quickRecord.js), so
+// its Submit stays transcript only even from another screen or after a restart.
+export function NativeRecordZone({ customer, mode = null, ready, onReadyChange, onStopped, onOpenKind }) {
   const [st, setSt] = useState(null)           // last status() answer
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
@@ -62,7 +98,8 @@ export function NativeRecordZone({ customer, ready, onReadyChange, onStopped }) 
       const list = await nativeRecorder.pending()
       const rec = list.find((r) => r.id === id)
       if (rec) {
-        onReadyChange({ id, size: rec.size, durationSec: rec.durationSec, customer: rec.customer || fallback || null })
+        onReadyChange({ id, size: rec.size, durationSec: rec.durationSec,
+          customer: rec.mode ? null : (rec.customer || fallback || null), mode: rec.mode || null })
         return
       }
     } catch (_) { /* fall through */ }
@@ -97,7 +134,7 @@ export function NativeRecordZone({ customer, ready, onReadyChange, onStopped }) 
     setError(null)
     setBusy(true)
     try {
-      await nativeRecorder.start(customer)
+      await nativeRecorder.start(customer, mode)
       await poll()
     } catch (e) {
       setError(recorderErrorMessage(e))
@@ -109,10 +146,13 @@ export function NativeRecordZone({ customer, ready, onReadyChange, onStopped }) 
   async function stop() {
     setError(null)
     setBusy(true)
-    const recCustomer = (st && st.customer) || customer
+    // The live recording's own target (status() reads a Quick record back as mode, no customer).
+    const recMode = st ? (st.mode || null) : mode
+    const recCustomer = recMode ? null : ((st && st.customer) || customer)
     try {
       const res = await nativeRecorder.stop()
-      onReadyChange({ id: res.id, size: res.size, durationSec: res.durationSec, customer: recCustomer })
+      onReadyChange({ id: res.id, size: res.size, durationSec: res.durationSec, customer: recCustomer,
+        mode: recMode })
       if (onStopped) onStopped()
     } catch (e) {
       setError(recorderErrorMessage(e))
@@ -156,8 +196,10 @@ export function NativeRecordZone({ customer, ready, onReadyChange, onStopped }) 
 
   const state = st ? st.state : null
   const live = state === 'recording' || state === 'interrupted' || state === 'paused'
-  const forName = live ? customerName(st.customer) : null
-  const otherCustomer = forName && forName !== customerName(customer)
+  const forName = live ? targetName(st.customer, st.mode) : null
+  const otherCustomer = forName && forName !== targetName(customer, mode)
+  const liveOther = live ? otherKindNote({ mode: st.mode || null, customer: st.customer || null }, mode) : null
+  const readyOther = state === 'idle' && ready ? otherKindNote(ready, mode) : null
 
   return (
     <div className="record-zone">
@@ -197,6 +239,7 @@ export function NativeRecordZone({ customer, ready, onReadyChange, onStopped }) 
             )}
             <RoundControl icon={Square} label="Stop recording" caption="Stop" tone="stop" onClick={stop} disabled={busy} />
           </div>
+          <OtherKind note={liveOther} onOpenKind={onOpenKind} />
         </>
       )}
 
@@ -207,9 +250,10 @@ export function NativeRecordZone({ customer, ready, onReadyChange, onStopped }) 
           <div className="record-done-badge" aria-hidden><Icon icon={CheckCircle2} /></div>
           <p className="record-done-title">Recording ready</p>
           <p className="record-done-meta">{fmtDuration(ready.durationSec)} · {fmtBytes(ready.size)}</p>
-          {customerName(ready.customer) && customerName(ready.customer) !== customerName(customer) && (
-            <p className="record-done-meta">For {customerName(ready.customer)}</p>
+          {!readyOther && targetName(ready.customer, ready.mode) && targetName(ready.customer, ready.mode) !== targetName(customer, mode) && (
+            <p className="record-done-meta">For {targetName(ready.customer, ready.mode)}</p>
           )}
+          <OtherKind note={readyOther} onOpenKind={onOpenKind} />
           <Btn icon={Trash2} className="btn btn-tertiary" onClick={discardReady} disabled={busy}>
             Delete and re-record
           </Btn>
@@ -223,7 +267,9 @@ export function NativeRecordZone({ customer, ready, onReadyChange, onStopped }) 
 
 // "Unsent recordings" on this phone (everything not yet discarded, i.e. no job confirmed),
 // except the one shown as ready. Submit sends it for the customer it was recorded for.
-export function UnsentRecordings({ excludeId, refreshKey, currentCustomer, onSubmit }) {
+// F-235 / UI-37: only this screen's kind (`mode` transcript_only = Quick record screen) is listed;
+// the other kind is one muted line + a link to its screen (onOpenKind).
+export function UnsentRecordings({ excludeId, refreshKey, currentCustomer, mode = null, onSubmit, onOpenKind }) {
   const [items, setItems] = useState(null)
   const [error, setError] = useState(null)
   const [busyId, setBusyId] = useState(null)
@@ -247,22 +293,33 @@ export function UnsentRecordings({ excludeId, refreshKey, currentCustomer, onSub
     load()
   }
 
-  const shown = (items || []).filter((r) => r.id !== excludeId)
-  if (!shown.length && !error) return null
+  const { mine, others } = splitUnsent((items || []).filter((r) => r.id !== excludeId), mode)
+  const shown = mine
+  const note = otherUnsentNote(others.length, mode)
+  if (!shown.length && !note && !error) return null
+  if (!shown.length && !error) {
+    return (
+      <div className="unsent unsent-other-only">
+        <OtherUnsent note={note} screenMode={mode} onOpenKind={onOpenKind} />
+      </div>
+    )
+  }
 
   return (
     <div className="unsent" aria-label="Unsent recordings">
       <p className="unsent-title"><Icon icon={Mic} /> Unsent recordings on this phone</p>
       <ul className="unsent-list">
         {shown.map((rec) => {
-          const name = customerName(rec.customer) || customerName(currentCustomer) || 'No customer'
+          const name = rec.mode ? QUICK_LABEL
+            : customerName(rec.customer) || customerName(currentCustomer) || 'No customer'
           // state 'recording' = not stitched yet (e.g. STITCH_FAILED): Submit stitches first (F-191).
           const unstitched = rec.state === 'recording'
           const empty = !unstitched && !(rec.size > 0)
           return (
             <li key={rec.id} className="unsent-row">
               <p className="unsent-text">
-                Unsent recording, {fmtWhen(rec.created_at)}, {fmtDuration(rec.durationSec)}, {name}
+                <strong className="unsent-name">{name}</strong>
+                <span className="unsent-meta">{fmtWhen(rec.created_at)} · {fmtDuration(rec.durationSec)}</span>
                 {!empty && rec.lostSegments > 0 && <span className="unsent-note"> Part of it couldn&rsquo;t be recovered.</span>}
                 {empty && <span className="unsent-note"> No audio could be recovered.</span>}
                 {unstitched && <span className="unsent-note"> Not saved as one file yet; Submit tries again.</span>}
@@ -274,14 +331,19 @@ export function UnsentRecordings({ excludeId, refreshKey, currentCustomer, onSub
                   <Btn icon={Upload} className="btn btn-secondary" disabled={busyId === rec.id}
                     onClick={() => onSubmit({
                       nativeRecording: { id: rec.id, size: rec.size },
-                      customer: rec.customer || currentCustomer,
-                    })}>Submit</Btn>
+                      ...recordingTarget(rec, currentCustomer),
+                    })}>{rec.mode ? 'Get transcript' : 'Submit'}</Btn>
                 )}
               </div>
             </li>
           )
         })}
       </ul>
+      {note && (
+        <div className="unsent-other-row">
+          <OtherUnsent note={note} screenMode={mode} onOpenKind={onOpenKind} />
+        </div>
+      )}
       {error && <div className="record-error" role="alert">{error}</div>}
     </div>
   )

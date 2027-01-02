@@ -52,10 +52,11 @@ import queue_setup
 import vendor_documents
 from customer_source import list_catalog_items
 from documents_panel import customer_display_name
-from extractor import ExtractionError, extract_consultation, match_catalog_items
+from extractor import (ExtractionError, extract_consultation, match_catalog_items,
+                       summarize_transcript)
 import fieldpulse_sync
 from fieldpulse_sync import consultation_reference, sync_consultation, sync_vendor_materials
-from jobs import (JobError, get_job, get_vendor_document, save_manual_send,
+from jobs import (TRANSCRIPT_ONLY, JobError, get_job, get_vendor_document, save_manual_send,
                   update_job_status, update_vendor_document)
 from observability import init_sentry, report, traced_job
 from pipeline import transcribe
@@ -77,6 +78,11 @@ if not logger.handlers:
 init_sentry("worker")
 
 
+# result.fieldpulse_sync of a Quick record (transcript only) job: nothing was sent.
+TRANSCRIPT_ONLY_SYNC = {"status": "skipped",
+                        "message": "Transcript only: nothing sent to FieldPulse."}
+
+
 @traced_job
 def process_consultation_job(job_id):
     """Full pipeline for one queued consultation job."""
@@ -94,10 +100,12 @@ def process_consultation_job(job_id):
         _fail(job_id, "job has no audio_key and no transcript")
         raise JobError(f"Job {job_id} has no audio_key and no transcript")
 
+    transcript_only = job.get("mode") == TRANSCRIPT_ONLY
     logger.info(
-        "[%s] input=%s customer_id=%s source=%s",
+        "[%s] input=%s customer_id=%s source=%s mode=%s",
         job_id, "audio" if audio_key else "paste",
         job.get("customer_id") or "—", job.get("source") or "—",
+        "transcript_only" if transcript_only else "normal",
     )
     update_job_status(job_id, "processing")
 
@@ -135,6 +143,25 @@ def process_consultation_job(job_id):
         if not pasted and not saved:
             # F-206: keep the (paid-for) transcript before extraction can fail.
             update_job_status(job_id, "processing", result=base)
+
+        if transcript_only:
+            # Quick record: the transcript + ONE plain-summary Claude call
+            # (extractor.summarize_transcript; never raises, a failure is stored as
+            # result.summary_failure and the job is still done). No extraction, no
+            # catalog match, no FieldPulse (sync_consultation is never called). A
+            # re-queued job ("Process again") with a saved transcript lands here too
+            # and makes the summary again. The reply's suggested name goes to the
+            # consultation_jobs.title column (only while it is empty: a user's
+            # rename wins), never into result and never into a log.
+            made = dict(summarize_transcript(transcript))
+            title = made.pop("title", None)
+            summary = {**base, "transcript_only": True, **made,
+                       "fieldpulse_sync": dict(TRANSCRIPT_ONLY_SYNC)}
+            update_job_status(job_id, "done", result=summary, suggest_title=title)
+            logger.info("[%s] DONE (transcript only, %d chars, summary %s)", job_id,
+                        len(transcript),
+                        f"{len(made['summary'])} chars" if made.get("summary") else "failed")
+            return
 
         # The consultation's own date (job created_at in FIELDPULSE_TIMEZONE),
         # the same day fieldpulse_sync later validates the return date against.

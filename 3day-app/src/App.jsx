@@ -14,6 +14,7 @@ import { parseAdminHash } from './lib/admin.js'
 import { parseDocumentsHash } from './lib/documents.js'
 import { parseCartsHash } from './lib/carts.js'
 import nativeRecorder, { recorderErrorMessage, UPLOAD_FAILED_NOTE } from './lib/nativeRecorder.js'
+import { isTranscriptOnly, quickFailureText, submitMode, TRANSCRIPT_ONLY } from './lib/quickRecord.js'
 import Home from './screens/Home.jsx'
 import CustomerPicker from './screens/CustomerPicker.jsx'
 import Capture from './screens/Capture.jsx'
@@ -82,6 +83,10 @@ function shapeJobResult(data) {
     input: result.input,
     transcription_seconds: result.transcription_seconds,
     transcript: result.transcript,
+    transcript_only: isTranscriptOnly(data), // Quick record: Confirmation shows the transcript only
+    summary: result.summary,                 // Quick record plain summary (text) ...
+    summary_failure: result.summary_failure, // ... or why it couldn't be made ({message, at})
+    title: data.title,                       // Quick record name (null = "Quick record")
     elapsed_seconds: elapsed,
   }
 }
@@ -89,6 +94,12 @@ function shapeJobResult(data) {
 export default function App() {
   const [screen, setScreen] = useState('home')
   const [customer, setCustomer] = useState(null)
+  // Quick record (transcript only, no customer): set from Home's "Quick record", by a submit of a
+  // quick recording, and on resume of a stored quick job. Capture / Processing read it.
+  const [quick, setQuick] = useState(false)
+  // The submitted / resumed job's own mode (Processing's words). Separate from `quick` (the capture
+  // screen), so opening Quick record while a normal job runs doesn't relabel that job (F-234).
+  const [jobMode, setJobMode] = useState(null)
   const [phase, setPhase] = useState(null)      // 'uploading' | 'submitting' | 'queued' | 'processing'
   const [uploadPct, setUploadPct] = useState(0) // 0..1 for the R2 PUT
   const [activeJobId, setActiveJobId] = useState(null)
@@ -152,8 +163,9 @@ export default function App() {
         clearActiveJob()
         if (isBrowseScreen(screenRef.current)) return
         setErrorState({
-          title: 'The consultation failed',
-          message: data.error || 'The pipeline reported an error.',
+          title: isTranscriptOnly(data) ? "The transcript couldn't be made" : 'The consultation failed',
+          message: isTranscriptOnly(data) ? quickFailureText(data.error)
+            : (data.error || 'The pipeline reported an error.'),
         })
         setScreen('error')
         return
@@ -207,6 +219,7 @@ export default function App() {
     const active = getActiveJob()
     if (active && active.job_id) {
       if (active.customer) setCustomer(active.customer)
+      if (active.mode === TRANSCRIPT_ONLY) { setQuick(true); setJobMode(TRANSCRIPT_ONLY) }
       setActiveJobId(active.job_id)
       setPhase('queued')
       if (!route && !docRoute && !cartRoute) setScreen('processing')
@@ -363,6 +376,8 @@ export default function App() {
     stopPolling()
     clearActiveJob()
     setCustomer(null)
+    setQuick(false)
+    setJobMode(null)
     setJobResult(null)
     setErrorState(null)
     setLastPayload(null)
@@ -381,11 +396,19 @@ export default function App() {
   // fresh URL each), submits, and discards the recording ONLY after the job exists.
   // `payload.customer` (unsent recordings) = the customer the recording was made for; it
   // becomes App's customer so Processing / Confirmation / the stored active job show it.
+  // Quick record: `payload.mode` transcript_only (audio only) = no customer at all, whatever the
+  // screen's customer is; the stored active job remembers the mode for a resume.
   const handleSubmitAsync = useCallback(async (payload) => {
     const { audioBlob, transcript, nativeRecording } = payload
-    const forCustomer = payload.customer || customer
-    if (payload.customer) setCustomer(payload.customer)
-    setLastPayload(payload)
+    const mode = submitMode(payload.mode)
+    const forCustomer = mode ? null : (payload.customer || customer)
+    if (mode) setCustomer(null)
+    else if (payload.customer) setCustomer(payload.customer)
+    setQuick(!!mode)
+    setJobMode(mode)
+    // F-234: Retry resends THIS payload with its own customer + mode, whatever screen state
+    // (e.g. Quick record opened meanwhile) is current then.
+    setLastPayload({ ...payload, customer: forCustomer, mode })
     setUploadPct(0)
     setJobResult(null)
     setErrorState(null)
@@ -400,6 +423,7 @@ export default function App() {
           id: nativeRecording.id,
           size: nativeRecording.size,
           customer: forCustomer,
+          mode,
           source: '3day-app-record',
           api: { requestUploadUrl, submitConsultationJob },
           onProgress: (pct) => setUploadPct(pct),
@@ -412,7 +436,7 @@ export default function App() {
         const { upload_url, audio_key } = await requestUploadUrl({
           filename,
           contentType,
-          customerId: customer && customer.id,
+          customerId: forCustomer && forCustomer.id,
           size: audioBlob.size,
         })
         await putToR2(upload_url, audioBlob, contentType, (pct) => setUploadPct(pct))
@@ -425,6 +449,7 @@ export default function App() {
         submitted = await submitConsultationJob({
           ...input,
           customer: forCustomer,
+          mode,
           // Capture tags uploads ('3day-app-upload'); recordings and pastes here.
           source: payload.source || (audioBlob ? '3day-app-record' : '3day-app-paste'),
         })
@@ -432,6 +457,7 @@ export default function App() {
       const active = {
         job_id: submitted.job_id,
         customer: forCustomer,
+        ...(mode ? { mode } : {}),
         submitted_at: new Date().toISOString(),
       }
       setActiveJob(active) // localStorage — survives reload
@@ -445,7 +471,7 @@ export default function App() {
         message = e && e.code ? recorderErrorMessage(e) : `${message} ${UPLOAD_FAILED_NOTE}`
       }
       setErrorState({
-        title: "Couldn't submit the consultation",
+        title: mode ? "Couldn't submit the recording" : "Couldn't submit the consultation",
         message,
       })
       setScreen('error')
@@ -460,6 +486,15 @@ export default function App() {
     }
   }, [handleSubmitAsync])
 
+  // F-235: a recording of the other kind links to its own capture screen: {mode} = Quick record,
+  // {customer} = that customer's consultation, neither = pick a customer first.
+  const openCaptureFor = useCallback((target) => {
+    if (target && submitMode(target.mode)) { setQuick(true); setScreen('capture'); return }
+    setQuick(false)
+    if (target && target.customer) { setCustomer(target.customer); setScreen('capture'); return }
+    setScreen('pick')
+  }, [])
+
   const retry = useCallback(() => {
     if (lastPayload) return handleSubmit(lastPayload)
     setScreen('capture')
@@ -471,7 +506,10 @@ export default function App() {
     <div className={isWideScreen(screen) ? 'app app-wide' : 'app'}>
       {screen === 'home' && (
         <Home
-          onStart={() => setScreen('pick')}
+          onStart={() => { setQuick(false); setScreen('pick') }}
+          // F-234: doesn't touch `customer` (an in-flight consultation's name / Retry may need it);
+          // Capture gets null in quick mode.
+          onQuickRecord={() => { setQuick(true); setScreen('capture') }}
           onConsultations={openAdminFromHome}
           onDocuments={openDocuments}
           onCarts={openCarts}
@@ -488,9 +526,12 @@ export default function App() {
       )}
       {screen === 'capture' && (
         <Capture
-          customer={customer}
-          onBack={() => setScreen('pick')}
+          key={quick ? 'quick' : 'consultation'}
+          customer={quick ? null : customer}
+          quick={quick}
+          onBack={() => setScreen(quick ? 'home' : 'pick')}
           onSubmit={handleSubmit}
+          onOpenKind={openCaptureFor}
         />
       )}
       {screen === 'processing' && (
@@ -499,6 +540,7 @@ export default function App() {
           phase={phase}
           uploadPct={uploadPct}
           jobId={activeJobId}
+          transcriptOnly={!!jobMode}
           onLeave={() => setScreen('home')}
         />
       )}

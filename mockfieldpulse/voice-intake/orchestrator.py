@@ -30,7 +30,7 @@ from consultation_writer import WriterError as ConsultWriterError
 from customer_source import CustomerSourceError, list_customers
 from extractor import ExtractionError, extract_intake
 from fieldpulse_writer import WriterError, write_intake_to_fieldpulse
-from jobs import create_job, get_job, list_recent_jobs
+from jobs import TRANSCRIPT_ONLY, create_job, get_job, list_recent_jobs
 from observability import init_sentry, report
 from pipeline import run_from_transcript as _run_consult_from_transcript
 from queue_setup import enqueue_consultation
@@ -705,7 +705,11 @@ def consultation_submit():
         { "audio_key": "consultations/..."      (recorded/uploaded audio in R2)
           | "transcript": "..."                  (pasted text; worker skips transcription),
           "customer_id"?: "...", "source"?: "...",
-          "customer"?: {id, display_name, first_name, last_name, phone, email} }
+          "customer"?: {id, display_name, first_name, last_name, phone, email},
+          "mode"?: "transcript_only" }   (Quick record: transcribe only, no AI
+                                          extraction, no FieldPulse; audio only and
+                                          no customer, else 400. Any other value or
+                                          absent = a normal consultation.)
 
     Audio: verifies the R2 object exists (the client PUT succeeded), is not empty,
     has an allowed audio Content-Type and is <= 500 MB (S4; otherwise it is deleted
@@ -758,6 +762,17 @@ def consultation_submit():
         return _bad_request(customer_id_error)
     if customer_error:
         return _bad_request(customer_error)
+    mode = TRANSCRIPT_ONLY if body.get("mode") == TRANSCRIPT_ONLY else None
+    if mode and transcript is not None:
+        return _bad_request("Transcript only needs a recording, not pasted text.")
+    if mode and (customer_id or body.get("customer") is not None):
+        return _bad_request("Transcript only is for a recording without a customer.")
+    if mode:
+        # AI cost budget: a Quick record costs one plain-summary Claude call (normal
+        # consultations keep only the UPLOAD limit above).
+        limited = ratelimit.check_ai_summary()
+        if limited is not None:
+            return limited
 
     if audio_key:
         try:
@@ -783,13 +798,13 @@ def consultation_submit():
 
     job = create_job(
         audio_key=audio_key or None, transcript=transcript,
-        customer_id=customer_id, source=source, customer=customer,
+        customer_id=customer_id, source=source, customer=customer, mode=mode,
     )
     enqueue_consultation(job["id"])
     logger.info(
-        "Enqueued consultation job %s (input=%s customer_id=%s source=%s)",
+        "Enqueued consultation job %s (input=%s customer_id=%s source=%s mode=%s)",
         job["id"], "audio" if audio_key else f"paste {len(transcript)} chars",
-        customer_id or "—", source,
+        customer_id or "—", source, mode or "normal",
     )
     return jsonify({
         "job_id": job["id"],
@@ -823,6 +838,9 @@ def consultation_job_status(job_id):
         "status": job["status"],
         "created_at": job["created_at"],
         "updated_at": job["updated_at"],
+        "transcript_only": job.get("mode") == TRANSCRIPT_ONLY,
+        # Quick record name (AI suggestion or the user's rename); None = "Quick record".
+        "title": job.get("title") if job.get("mode") == TRANSCRIPT_ONLY else None,
     }
     if job["status"] == "done" and job.get("result") is not None:
         response["result"] = job["result"]
@@ -905,7 +923,23 @@ def admin_consultation_send(job_id):
 def admin_consultation_reprocess(job_id):
     """F-206 "Process again" for a FAILED consultation: re-queue only (409 unless
     failed; 202). The worker reuses a saved transcript, else re-runs the recording."""
+    if admin_panel.reprocess_makes_summary(job_id):
+        # A Quick record: Process again / Make summary again costs a summary call.
+        limited = ratelimit.check_ai_summary()
+        if limited is not None:
+            return limited
     code, out = admin_panel.request_reprocess(job_id)
+    return jsonify(out), code
+
+
+@app.post("/admin/consultations/<job_id>/title")
+@ratelimit.limit(ratelimit.RENAME)
+def admin_consultation_title(job_id):
+    """Rename a Quick record: {title} (trimmed, control characters removed, 1-80
+    characters). Any signed-in user; quick records only (else 409)."""
+    body = request.get_json(silent=True)
+    raw = body.get("title") if isinstance(body, dict) else None
+    code, out = admin_panel.rename_consultation(job_id, raw)
     return jsonify(out), code
 
 
@@ -1226,6 +1260,7 @@ if __name__ == "__main__":
     print(f"    GET  /me                        (Clerk-protected — {{is_admin}})")
     print(f"    GET  /admin/consultations[/<id>[/audio-url]]  (Clerk-protected)")
     print(f"    POST /admin/consultations/<id>/send|reprocess, DELETE /admin/consultations/<id>  (admin only)")
+    print(f"    POST /admin/consultations/<id>/title  (rename a Quick record)")
     print(f"    POST /documents/upload-url, POST /documents/submit, GET /documents[/<id>]  (Clerk-protected — vendor PDFs)")
     print(f"    DELETE /documents/<id>, POST /documents/customers/<customer_id>/send  (admin only)")
     print(f"    GET  /documents/customers[/<customer_id>]  (Clerk-protected — vendor lists)")

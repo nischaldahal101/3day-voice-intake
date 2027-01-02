@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowLeft, Trash2 } from 'lucide-react'
-import { ACTION_WIDTH, dragOffset, settleOpen, swipeLock } from '../lib/swipe.js'
+import { ArrowLeft, Pencil, Trash2 } from 'lucide-react'
+import { ACTION_WIDTH, dragOffset, inEdgeZone, settleOpen, swipeLock, swipeSide } from '../lib/swipe.js'
 import { groupByDate } from '../lib/infiniteList.js'
 import { cleanMeta } from '../lib/format.js'
 
@@ -133,50 +133,64 @@ export function RoundLink({ icon, label, caption, href, external = false }) {
   )
 }
 
-// ---- SwipeRow: iOS-style swipe left to delete ------------------------------------------------
-// <SwipeRow onDelete={fn} deleteLabel="Delete <row name>" canDelete={bool}>{the row}</SwipeRow>
-// Drag the row LEFT (touch, pen or mouse) to reveal a red Delete action on the right
-// (lib/swipe.js: direction lock after 8 px, released past 40% of 88 px = stays open). A vertical
-// move is left to the browser (touch-action: pan-y), a horizontal drag never clicks the row, a tap
-// on an open row only closes it, and one row is open in the whole app at a time; scrolling,
-// tapping elsewhere or Escape closes it. The action is hidden (not focusable, not read) while the
-// row is closed. onDelete owns the confirm dialog and the error message; it may return a promise:
-// while it runs the action shows "Deleting…" and is disabled, then the row closes (if it is still
-// there). canDelete false = the plain row, no gesture. Keyboard users keep the screens' own Delete.
+// ---- SwipeRow: iOS-style swipe actions on list rows ------------------------------------------
+// <SwipeRow onDelete={fn} deleteLabel="Delete <row name>" canDelete={bool}
+//   leading={{ label: 'Rename quick record: <name>, <date>', text: 'Rename', icon: Pencil, onPress }}>
+//   {the row}</SwipeRow>
+// Two optional actions, each enabled on its own: drag the row LEFT to reveal the red Delete on the
+// right (canDelete + onDelete), drag it RIGHT to reveal the leading action on the left (`leading`,
+// e.g. Rename on quick records; null = the row never moves right). lib/swipe.js: direction lock
+// after 8 px, released past 40% of 88 px = stays open, a full swipe only opens (nothing fires),
+// one drag stays on the side it started (never crosses into the other action), a right swipe that
+// starts < 24 px from the left screen edge on a closed row is left alone (iOS back gesture).
+// A vertical move is left to the browser (touch-action: pan-y), a horizontal drag never clicks the
+// row, a tap on an open row only closes it, and one row is open in the whole app at a time;
+// scrolling, tapping elsewhere or Escape closes it. Each action is hidden (not focusable, not read)
+// unless its side is showing. onDelete owns the confirm dialog and the error message; it may
+// return a promise: while it runs the action shows "Deleting…" and is disabled, then the row
+// closes (if it is still there). leading.onPress runs synchronously inside the tap (so it can
+// focus a field and the iOS keyboard opens), then the row closes. No action enabled = the plain
+// row, no gesture. Keyboard / VoiceOver users keep the screens' own Delete / Rename buttons.
 let openRowClose = null // close() of the one open row
 
-export function SwipeRow({ onDelete, deleteLabel = 'Delete', canDelete = true, className = '', children }) {
-  const [isOpen, setIsOpen] = useState(false)
+export function SwipeRow({ onDelete, deleteLabel = 'Delete', canDelete = true, leading = null, className = '', children }) {
+  const [openSide, setOpenSide] = useState(null) // null | 'leading' | 'trailing'
   const [drag, setDrag] = useState(null)      // offset while a horizontal drag is under way
   const [busy, setBusy] = useState(false)
-  const [closing, setClosing] = useState(false) // keeps the action visible while the row slides shut
+  const [closing, setClosing] = useState(null) // the side kept visible while the row slides shut
   const closingTimer = useRef(null)
   const rootRef = useRef(null)
-  const gesture = useRef(null)                // { id, x, y, start, lock }
-  const openRef = useRef(false)
+  const gesture = useRef(null)                // { id, x, y, start, lock, side, edge }
+  const openRef = useRef(null)                // the open side
+  const dragSide = useRef(null)               // the side of the drag under way
   const busyRef = useRef(false)
   const swallow = useRef({ drag: false, wasOpen: false, timer: null })
   const mounted = useRef(true)
-  const enabled = !!canDelete && typeof onDelete === 'function'
+  const trailingOn = !!canDelete && typeof onDelete === 'function'
+  const leadingOn = !!leading && typeof leading.onPress === 'function'
+  const enabled = trailingOn || leadingOn
 
   const close = useCallback(() => {
     if (busyRef.current) return
-    openRef.current = false
+    const side = openRef.current || dragSide.current
+    openRef.current = null
+    dragSide.current = null
     gesture.current = null
     setDrag(null)
-    setIsOpen(false)
-    setClosing(true)
+    setOpenSide(null)
+    setClosing(side)
     clearTimeout(closingTimer.current)
-    closingTimer.current = setTimeout(() => { if (mounted.current) setClosing(false) }, 250)
+    closingTimer.current = setTimeout(() => { if (mounted.current) setClosing(null) }, 250)
     if (openRowClose === close) openRowClose = null
   }, [])
 
-  const open = useCallback(() => {
+  const open = useCallback((side) => {
     if (openRowClose && openRowClose !== close) openRowClose()
     openRowClose = close
-    openRef.current = true
+    openRef.current = side
+    dragSide.current = null
     setDrag(null)
-    setIsOpen(true)
+    setOpenSide(side)
   }, [close])
 
   useEffect(() => {
@@ -190,12 +204,17 @@ export function SwipeRow({ onDelete, deleteLabel = 'Delete', canDelete = true, c
     }
   }, [close])
 
-  // A refresh that makes the row not deletable any more closes it.
-  useEffect(() => { if (!enabled) { busyRef.current = false; close() } }, [enabled, close])
+  // A refresh that turns off the side that is open, or the side being dragged (e.g. the row is no
+  // longer deletable), snaps the row closed (F-239).
+  useEffect(() => {
+    if (!trailingOn) busyRef.current = false
+    const s = openRef.current || dragSide.current
+    if ((s === 'trailing' && !trailingOn) || (s === 'leading' && !leadingOn)) close()
+  }, [trailingOn, leadingOn, close])
 
   // While open: scrolling, a press outside this row, or Escape closes it.
   useEffect(() => {
-    if (!isOpen) return undefined
+    if (!openSide) return undefined
     const onDown = (e) => { if (rootRef.current && !rootRef.current.contains(e.target)) close() }
     const onScroll = () => close()
     const onKey = (e) => { if (e.key === 'Escape') close() }
@@ -207,7 +226,7 @@ export function SwipeRow({ onDelete, deleteLabel = 'Delete', canDelete = true, c
       document.removeEventListener('scroll', onScroll, { capture: true })
       document.removeEventListener('keydown', onKey)
     }
-  }, [isOpen, close])
+  }, [openSide, close])
 
   // The click that follows a drag (or a tap on an open row) is swallowed. Armed per press and
   // disarmed shortly after release, so a later keyboard click is never eaten.
@@ -223,9 +242,10 @@ export function SwipeRow({ onDelete, deleteLabel = 'Delete', canDelete = true, c
     const sw = swallow.current
     clearTimeout(sw.timer)
     sw.drag = false
-    sw.wasOpen = openRef.current
-    gesture.current = { id: e.pointerId, x: e.clientX, y: e.clientY,
-      start: openRef.current ? -ACTION_WIDTH : 0, lock: null }
+    sw.wasOpen = !!openRef.current
+    const start = openRef.current === 'leading' ? ACTION_WIDTH : openRef.current === 'trailing' ? -ACTION_WIDTH : 0
+    gesture.current = { id: e.pointerId, x: e.clientX, y: e.clientY, start, lock: null, side: null,
+      edge: inEdgeZone(e.clientX, start) }
   }
 
   const onPointerMove = (e) => {
@@ -243,10 +263,15 @@ export function SwipeRow({ onDelete, deleteLabel = 'Delete', canDelete = true, c
         return
       }
       swallow.current.drag = true
+      // Decided once: this drag stays on this side until release (null = moves nothing).
+      g.side = swipeSide(g.start, dx, { leading: leadingOn, trailing: trailingOn, edge: g.edge })
+      if (!g.side) return
+      dragSide.current = g.side
       if (openRowClose && openRowClose !== close) openRowClose()
       try { e.currentTarget.setPointerCapture(e.pointerId) } catch (_) { /* not supported */ }
     }
-    setDrag(dragOffset(g.start, dx))
+    if (!g.side) return
+    setDrag(dragOffset(g.start, dx, g.side))
   }
 
   const onPointerUp = (e) => {
@@ -255,7 +280,8 @@ export function SwipeRow({ onDelete, deleteLabel = 'Delete', canDelete = true, c
     gesture.current = null
     disarmSoon()
     if (g.lock !== 'x') return // a tap: the click handler decides
-    if (settleOpen(dragOffset(g.start, e.clientX - g.x))) open()
+    if (!g.side) return       // a sideways move towards no action: nothing moved
+    if (settleOpen(dragOffset(g.start, e.clientX - g.x, g.side))) open(g.side)
     else close()
   }
 
@@ -263,6 +289,7 @@ export function SwipeRow({ onDelete, deleteLabel = 'Delete', canDelete = true, c
     const g = gesture.current
     if (!g || g.id !== e.pointerId) return
     gesture.current = null
+    dragSide.current = null
     disarmSoon()
     setDrag(null) // back to where it was
   }
@@ -278,7 +305,7 @@ export function SwipeRow({ onDelete, deleteLabel = 'Delete', canDelete = true, c
   }
 
   const runDelete = async () => {
-    if (busyRef.current || !enabled) return
+    if (busyRef.current || !trailingOn) return
     busyRef.current = true
     setBusy(true)
     try { await onDelete() } catch (_) { /* the caller shows its own error */ }
@@ -288,14 +315,31 @@ export function SwipeRow({ onDelete, deleteLabel = 'Delete', canDelete = true, c
     close()
   }
 
-  const offset = drag !== null ? drag : (isOpen ? -ACTION_WIDTH : 0)
-  const shown = enabled && (offset !== 0 || busy || closing)
+  // Synchronous on purpose: the caller focuses its field inside this tap (iOS keyboard).
+  const runLeading = () => {
+    if (busyRef.current || !leadingOn) return
+    try { leading.onPress() } catch (_) { /* the caller shows its own error */ }
+    close()
+  }
+
+  const offset = drag !== null ? drag
+    : (openSide === 'leading' ? ACTION_WIDTH : openSide === 'trailing' ? -ACTION_WIDTH : 0)
+  const trailingShown = trailingOn && (offset < 0 || busy || closing === 'trailing')
+  const leadingShown = leadingOn && (offset > 0 || closing === 'leading')
   const contentClass = `swipe-row-content${drag !== null ? ' is-dragging' : ''}`
   return (
     <div ref={rootRef} className={className ? `swipe-row ${className}` : 'swipe-row'}>
-      {enabled && (
-        <button type="button" className={`swipe-action${shown ? '' : ' is-hidden'}`}
-          aria-label={deleteLabel} aria-hidden={shown ? undefined : 'true'} tabIndex={shown ? 0 : -1}
+      {leadingOn && (
+        <button type="button" className={`swipe-action swipe-action-leading${leadingShown ? '' : ' is-hidden'}`}
+          aria-label={leading.label || leading.text || 'Rename'} aria-hidden={leadingShown ? undefined : 'true'}
+          tabIndex={leadingShown ? 0 : -1} onClick={runLeading}>
+          <span className="swipe-action-circle"><Icon icon={leading.icon || Pencil} /></span>
+          <span className="swipe-action-text">{leading.text || 'Rename'}</span>
+        </button>
+      )}
+      {trailingOn && (
+        <button type="button" className={`swipe-action${trailingShown ? '' : ' is-hidden'}`}
+          aria-label={deleteLabel} aria-hidden={trailingShown ? undefined : 'true'} tabIndex={trailingShown ? 0 : -1}
           disabled={busy} aria-busy={busy || undefined} onClick={runDelete}>
           <span className="swipe-action-circle"><Icon icon={Trash2} /></span>
           <span className="swipe-action-text">{busy ? 'Deleting…' : 'Delete'}</span>
@@ -360,5 +404,34 @@ export function ListEnd({ list, one, many }) {
       {list.hasMore && !list.moreError && <div ref={list.sentinelRef} className="list-sentinel" aria-hidden="true" />}
       {body}
     </>
+  )
+}
+
+// Quick record plain summary text (2026-12-30): `view` = lib/quickRecord.js quickSummaryView(...)
+// (kind 'ok' | 'note' | 'failed'); per section (long recordings: "Key points", "Decisions", "Next
+// steps") a real heading (`headingLevel`, default h4 under the caller's h3 "Summary"), its paragraphs,
+// then its bullets as a list. Copy buttons stay with the caller (only for 'ok'). `extra` = one more
+// muted sentence after a failure (Confirmation's next step).
+export function PlainSummary({ view, extra = null, headingLevel = 4 }) {
+  if (!view) return null
+  if (view.kind === 'note') return <p className="plain-summary-p">{view.text}</p>
+  if (view.kind !== 'ok') return <p className="plain-summary-failed">{view.text}{extra ? <> {extra}</> : null}</p>
+  const H = `h${Math.min(6, Math.max(2, headingLevel))}`
+  const sections = Array.isArray(view.sections) ? view.sections
+    : [{ heading: null, paragraphs: view.paragraphs || [], bullets: view.bullets || [] }]
+  return (
+    <div className="plain-summary">
+      {sections.map((sec, si) => (
+        <div key={`s${si}`} className="plain-summary-section">
+          {sec.heading && <H className="plain-summary-h">{sec.heading}</H>}
+          {sec.paragraphs.map((p, i) => <p key={`p${i}`} className="plain-summary-p">{p}</p>)}
+          {sec.bullets.length > 0 && (
+            <ul className="plain-summary-list">
+              {sec.bullets.map((b, i) => <li key={`b${i}`}>{b}</li>)}
+            </ul>
+          )}
+        </div>
+      ))}
+    </div>
   )
 }

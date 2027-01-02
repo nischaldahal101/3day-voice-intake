@@ -65,6 +65,7 @@ if "jobs" not in sys.modules:
     _jobs.save_manual_send = lambda *a, **k: True
     _jobs.JobError = Exception
     _jobs.CartFillBusy = type("CartFillBusy", (Exception,), {})
+    _jobs.TRANSCRIPT_ONLY = "transcript_only"   # Quick record mode (jobs.py)
     sys.modules["jobs"] = _jobs
 if "queue_setup" not in sys.modules:
     _q = types.ModuleType("queue_setup")
@@ -95,6 +96,9 @@ for _m, _names in (("jobs", ("create_vendor_document", "get_vendor_document",
     for _n in _names:
         if not hasattr(sys.modules[_m], _n):
             setattr(sys.modules[_m], _n, lambda *a, **k: None)
+# Quick record: the mode constant worker / orchestrator / admin_panel import from jobs.
+if not hasattr(sys.modules["jobs"], "TRANSCRIPT_ONLY"):
+    sys.modules["jobs"].TRANSCRIPT_ONLY = "transcript_only"
 # S4: consultation/document submit call storage.check_upload -> (problem, size).
 if not hasattr(sys.modules["storage"], "check_upload"):
     sys.modules["storage"].check_upload = lambda key, types, max_bytes: (None, 1)

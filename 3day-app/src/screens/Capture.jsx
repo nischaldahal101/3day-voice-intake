@@ -4,6 +4,7 @@ import { CheckCircle2, Mic, Upload } from 'lucide-react'
 import { BackButton, Icon } from './ui.jsx'
 import nativeRecorder from '../lib/nativeRecorder.js'
 import { NativeRecordZone, UnsentRecordings } from './NativeRecord.jsx'
+import { TRANSCRIPT_ONLY, recordingTarget, sameKind } from '../lib/quickRecord.js'
 
 function pickMimeType() {
   if (typeof MediaRecorder === 'undefined') return ''
@@ -35,7 +36,13 @@ function fmtBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-export default function Capture({ customer, onBack, onSubmit }) {
+// `quick` (Quick record): no customer, transcript only. Record + Upload only (no Paste: a pasted
+// text is already a transcript); every submit carries mode transcript_only; Back goes to Home (App).
+// Quick opens on Record (web too: it is a short in-hand capture) and shows its "Get transcript" bar
+// only once something is ready (UI-38/39). F-235: a native recording of the OTHER kind (quick vs a
+// customer's consultation) is never submitted here: NativeRecord shows a line + `onOpenKind(target)`.
+export default function Capture({ customer, quick = false, onBack, onSubmit, onOpenKind }) {
+  const quickMode = quick ? TRANSCRIPT_ONLY : null
   // iOS chunk C: in the iPhone app with the VoiceRecorder plugin, Record is native (keeps
   // recording when locked / in the background) and is the default. Everywhere else (Safari,
   // desktop, an older app build) nothing below changes: Upload is the default mode, because
@@ -44,7 +51,7 @@ export default function Capture({ customer, onBack, onSubmit }) {
   const [native] = useState(() => nativeRecorder.available())
   const [nativeReady, setNativeReady] = useState(null) // {id, size, durationSec, customer}
   const [unsentKey, setUnsentKey] = useState(0)
-  const [mode, setMode] = useState(native ? 'record' : 'upload')
+  const [mode, setMode] = useState(native || quick ? 'record' : 'upload')
   const [isRecording, setIsRecording] = useState(false)
   const [audioBlob, setAudioBlob] = useState(null)
   const [transcript, setTranscript] = useState('')
@@ -126,7 +133,7 @@ export default function Capture({ customer, onBack, onSubmit }) {
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setRecordError(
-        "This browser doesn't support recording. Try the Paste tab.",
+        `This browser doesn't support recording. Try the ${quick ? 'Upload' : 'Paste'} tab.`,
       )
       return
     }
@@ -171,11 +178,11 @@ export default function Capture({ customer, onBack, onSubmit }) {
       const name = (err && err.name) || ''
       let msg = 'Microphone access was denied or unavailable.'
       if (name === 'NotAllowedError') {
-        msg = 'Microphone access was denied. You can use the Paste tab instead.'
+        msg = `Microphone access was denied. You can use the ${quick ? 'Upload' : 'Paste'} tab instead.`
       } else if (name === 'NotFoundError') {
         msg = 'No microphone found on this device.'
       } else if (name === 'NotSupportedError') {
-        msg = "This browser doesn't support recording. Try Paste."
+        msg = `This browser doesn't support recording. Try ${quick ? 'Upload' : 'Paste'}.`
       } else if (
         typeof location !== 'undefined' &&
         location.protocol === 'http:' &&
@@ -183,7 +190,7 @@ export default function Capture({ customer, onBack, onSubmit }) {
         location.hostname !== '127.0.0.1'
       ) {
         msg =
-          'Phones require HTTPS for the microphone. On your phone, use the Paste tab — or run the dev server over HTTPS.'
+          `Phones require HTTPS for the microphone. On your phone, use the ${quick ? 'Upload' : 'Paste'} tab — or run the dev server over HTTPS.`
       }
       setRecordError(msg)
       setIsRecording(false)
@@ -223,26 +230,38 @@ export default function Capture({ customer, onBack, onSubmit }) {
 
   function submit() {
     if (native && mode === 'record') {
-      if (nativeReady) {
+      if (nativeReady && sameKind(nativeReady, quickMode)) {
+        // The recording's own target (a Quick record stays transcript only; see quickRecord.js).
         onSubmit({
           nativeRecording: { id: nativeReady.id, size: nativeReady.size },
-          customer: nativeReady.customer || customer,
+          ...recordingTarget(nativeReady, customer),
         })
       }
     } else if (mode === 'record' && audioBlob) {
-      onSubmit({ audioBlob })
-    } else if (mode === 'paste' && transcript.trim()) {
+      onSubmit({ audioBlob, ...(quickMode ? { mode: quickMode } : {}) })
+    } else if (mode === 'paste' && transcript.trim() && !quick) {
       onSubmit({ transcript: transcript.trim() })
     } else if (mode === 'upload' && uploadedFile) {
-      onSubmit({ audioBlob: uploadedFile, source: '3day-app-upload' })
+      onSubmit({ audioBlob: uploadedFile, source: '3day-app-upload', ...(quickMode ? { mode: quickMode } : {}) })
     }
   }
 
   const canSubmit =
-    (native && mode === 'record' && !!nativeReady) ||
+    (native && mode === 'record' && !!nativeReady && sameKind(nativeReady, quickMode)) ||
     (!native && mode === 'record' && !!audioBlob && !isRecording) ||
-    (mode === 'paste' && transcript.trim().length > 0) ||
+    (mode === 'paste' && !quick && transcript.trim().length > 0) ||
     (mode === 'upload' && !!uploadedFile)
+
+  // Tab order: native = Record, Upload, Paste; web = Upload (long consults), Record, Paste;
+  // web Quick record = Record, Upload (no Paste: a pasted text is already a transcript).
+  const tabs = native
+    ? [{ id: 'record', label: 'Record', sub: 'Recommended' }, { id: 'upload', label: 'Upload', sub: 'Audio file' }]
+    : quick
+      ? [{ id: 'record', label: 'Record', sub: 'Screen on' }, { id: 'upload', label: 'Upload', sub: 'Audio file' }]
+      : [{ id: 'upload', label: 'Upload', sub: 'Recommended' }, { id: 'record', label: 'Record', sub: 'Quick capture' }]
+  if (!quick) tabs.push({ id: 'paste', label: 'Paste', sub: 'Transcript' })
+  // Quick: the bar only once a recording / file is ready, so it never covers the record button.
+  const showFooter = !quick || canSubmit
 
   const customerName =
     (customer && customer.display_name) ||
@@ -254,65 +273,35 @@ export default function Capture({ customer, onBack, onSubmit }) {
       <header className="topbar">
         <BackButton onClick={onBack} />
         <div className="topbar-text">
-          <span className="topbar-eyebrow">Consultation for</span>
-          <h2 className="topbar-title">{customerName}</h2>
+          <span className="topbar-eyebrow">{quick ? 'Quick record' : 'Consultation for'}</span>
+          <h2 className="topbar-title">{quick ? 'Transcript + summary' : customerName}</h2>
         </div>
       </header>
 
-      <CustomerProfileCard customer={customer} />
+      {quick ? (
+        <p className="quick-intro">
+          You get the transcript and a short plain summary. Nothing is sent to FieldPulse.
+        </p>
+      ) : (
+        <CustomerProfileCard customer={customer} />
+      )}
 
       <div className="mode-tabs" role="tablist">
-        {native && (
+        {tabs.map((t) => (
           <button
+            key={t.id}
             role="tab"
-            aria-selected={mode === 'record'}
-            className={`mode-tab ${mode === 'record' ? 'is-active' : ''}`}
-            onClick={() => setMode('record')}
+            aria-selected={mode === t.id}
+            className={`mode-tab ${mode === t.id ? 'is-active' : ''}`}
+            onClick={() => setMode(t.id)}
           >
-            Record
-            <span className="mode-tab-sub">Recommended</span>
+            {t.label}
+            <span className="mode-tab-sub">{t.sub}</span>
           </button>
-        )}
-        <button
-          role="tab"
-          aria-selected={mode === 'upload'}
-          className={`mode-tab ${mode === 'upload' ? 'is-active' : ''}`}
-          onClick={() => setMode('upload')}
-        >
-          Upload
-          <span className="mode-tab-sub">{native ? 'Audio file' : 'Recommended'}</span>
-        </button>
-        {!native && (
-          <button
-            role="tab"
-            aria-selected={mode === 'record'}
-            className={`mode-tab ${mode === 'record' ? 'is-active' : ''}`}
-            onClick={() => setMode('record')}
-          >
-            Record
-            <span className="mode-tab-sub">Quick capture</span>
-          </button>
-        )}
-        <button
-          role="tab"
-          aria-selected={mode === 'paste'}
-          className={`mode-tab ${mode === 'paste' ? 'is-active' : ''}`}
-          onClick={() => setMode('paste')}
-        >
-          Paste
-          <span className="mode-tab-sub">Transcript</span>
-        </button>
+        ))}
       </div>
 
-      <div className="capture-body">
-        {native && (
-          <UnsentRecordings
-            excludeId={nativeReady && nativeReady.id}
-            refreshKey={unsentKey}
-            currentCustomer={customer}
-            onSubmit={onSubmit}
-          />
-        )}
+      <div className={showFooter ? 'capture-body' : 'capture-body capture-body-end'}>
         {mode === 'upload' && (
           <div className="upload-zone">
             <input
@@ -324,7 +313,7 @@ export default function Capture({ customer, onBack, onSubmit }) {
             />
             {!uploadedFile && (
               <>
-                {native ? (
+                {quick ? null : native ? (
                 <div className="upload-lead">
                   <p className="upload-lead-body">
                     Already recorded the consult with another app, such as Voice
@@ -377,7 +366,9 @@ export default function Capture({ customer, onBack, onSubmit }) {
         {native && mode === 'record' && (
           <NativeRecordZone
             customer={customer}
+            mode={quickMode}
             ready={nativeReady}
+            onOpenKind={onOpenKind}
             onReadyChange={setNativeReady}
             onStopped={() => setUnsentKey((k) => k + 1)}
           />
@@ -387,12 +378,18 @@ export default function Capture({ customer, onBack, onSubmit }) {
           <div className="record-zone">
             {!audioBlob && !isRecording && (
               <>
+                {quick ? (
+                  <p className="record-hint">
+                    Keep the screen on. Locking the phone stops the recording.
+                  </p>
+                ) : (
                 <p className="record-hint">
                   Good for a quick capture with the phone in your hand.{' '}
                   <strong>Screen must stay on</strong> &mdash; if you lock the
                   phone or switch apps, browser recording stops. For a full
                   consult, use the Upload tab.
                 </p>
+                )}
                 <button
                   className="record-btn"
                   onClick={startRecording}
@@ -441,7 +438,19 @@ export default function Capture({ customer, onBack, onSubmit }) {
           </div>
         )}
 
-        {mode === 'paste' && (
+        {/* UI-38: below the record / upload zone, so the record button is always on screen. */}
+        {native && (
+          <UnsentRecordings
+            excludeId={nativeReady && nativeReady.id}
+            refreshKey={unsentKey}
+            currentCustomer={customer}
+            mode={quickMode}
+            onSubmit={onSubmit}
+            onOpenKind={onOpenKind}
+          />
+        )}
+
+        {mode === 'paste' && !quick && (
           <div className="paste-zone">
             <label htmlFor="transcript" className="paste-label">
               Paste or type the consultation transcript
@@ -461,19 +470,21 @@ export default function Capture({ customer, onBack, onSubmit }) {
         )}
       </div>
 
+      {showFooter && (
       <div className="footer-actions footer-actions-stick">
         <button
           className="btn btn-primary btn-lg"
           disabled={!canSubmit}
           onClick={submit}
         >
-          Submit Consultation
+          {quick ? 'Get transcript' : 'Submit Consultation'}
         </button>
         <p className="capture-async-note">
-          Long recording? Processing continues on our servers after upload —
+          Long recording? {quick ? 'Transcribing' : 'Processing'} continues on our servers after upload —
           you can close the app once it&rsquo;s sent.
         </p>
       </div>
+      )}
     </section>
   )
 }

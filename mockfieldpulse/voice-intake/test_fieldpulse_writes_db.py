@@ -53,6 +53,48 @@ class TestWritesDB(unittest.TestCase):
         with self.assertRaises(self.jobs.JobError):
             self.jobs.create_job()
 
+    def test_quick_summary_retry_requeue_and_restore_to_done(self):
+        """Quick record plain summary (2026-12-30): a DONE quick job is re-queued for a new
+        summary and, when the queue is down, put back to done (result untouched)."""
+        J = self.jobs
+        j = J.create_job(audio_key="consultations/q.m4a", mode=J.TRANSCRIPT_ONLY)
+        res = {"transcript": "quick words", "transcript_only": True, "extraction": None,
+               "summary_failure": {"message": "The summary couldn't be made.", "at": "t"}}
+        J.update_job_status(j["id"], "done", result=res)
+        out = J.requeue_job(j["id"], guard=lambda job: None)
+        self.assertTrue(out["requeued"])
+        self.assertEqual(out["job"]["status"], "done")
+        self.assertEqual(J.get_job(j["id"])["status"], "queued")
+        self.assertTrue(J.restore_failed_job(j["id"], None, status="done"))
+        got = J.get_job(j["id"])
+        self.assertEqual((got["status"], got["error"], got["result"]), ("done", None, res))
+        self.assertFalse(J.restore_failed_job(j["id"], None, status="done"))   # not queued any more
+        with self.assertRaises(J.JobError):
+            J.restore_failed_job(j["id"], None, status="processing")
+
+    def test_quick_title_column_suggest_rename_and_list(self):
+        """Quick record name (2026-12-30): the AI suggestion fills an empty title only, a
+        rename always wins and only for quick records; the admin list carries it."""
+        J = self.jobs
+        q = J.create_job(audio_key="consultations/t.m4a", mode=J.TRANSCRIPT_ONLY)
+        n = self.new_job()
+        self.assertIsNone(J.get_job(q["id"])["title"])
+        J.update_job_status(q["id"], "done", result={"summary": "s"}, suggest_title="Deck plans")
+        self.assertEqual(J.get_job(q["id"])["title"], "Deck plans")
+        J.update_job_status(q["id"], "done", result={"summary": "s"}, suggest_title="Other")
+        self.assertEqual(J.get_job(q["id"])["title"], "Deck plans")          # not replaced
+        before = J.get_job(q["id"])["updated_at"]
+        self.assertIs(J.rename_quick_job(q["id"], "Mine"), True)
+        got = J.get_job(q["id"])
+        self.assertEqual((got["title"], got["updated_at"]), ("Mine", before))
+        J.update_job_status(q["id"], "done", result={"summary": "s"}, suggest_title="AI again")
+        self.assertEqual(J.get_job(q["id"])["title"], "Mine")                # the rename wins
+        self.assertIs(J.rename_quick_job(n["id"], "Nope"), False)
+        self.assertIsNone(J.get_job(n["id"])["title"])
+        self.assertIsNone(J.rename_quick_job("job_missing000", "x"))
+        rows = {r["id"]: r for r in J.list_jobs_for_admin(50)}
+        self.assertEqual((rows[q["id"]]["title"], rows[n["id"]]["title"]), ("Mine", None))
+
     def test_record_claim_finish_rules(self):
         J = self.jobs
         jid = self.new_job()["id"]

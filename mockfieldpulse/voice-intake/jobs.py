@@ -350,6 +350,14 @@ CREATE TABLE IF NOT EXISTS customer_links (
 -- Additive: a pasted transcript (paste path: no audio_key, the worker skips
 -- transcription and reads this). NULL for recorded/uploaded jobs.
 ALTER TABLE consultation_jobs ADD COLUMN IF NOT EXISTS transcript TEXT;
+-- Additive (Quick record, 2026-12-29): NULL = a normal consultation (transcribe ->
+-- extract -> FieldPulse sync); 'transcript_only' = transcribe only, no AI extraction,
+-- no FieldPulse (recorded/uploaded audio, never a customer). See jobs.TRANSCRIPT_ONLY.
+ALTER TABLE consultation_jobs ADD COLUMN IF NOT EXISTS mode TEXT;
+-- Additive (2026-12-30): a Quick record's name. The worker sets the AI's suggestion only
+-- while it is NULL (a user's rename always wins); a user renames it from the admin detail.
+-- NULL = shown as "Quick record". Always NULL for normal consultations.
+ALTER TABLE consultation_jobs ADD COLUMN IF NOT EXISTS title TEXT;
 -- One row per (job, FieldPulse write step), owned by fieldpulse_sync.py.
 -- UNIQUE(job_id, step) is the idempotency guard: a 'succeeded' or 'sent'
 -- step is never sent again. `request` is {method, path, body} only (never
@@ -709,6 +717,8 @@ def _serialize_job(row):
         "customer": row.get("customer"),
         "audio_key": row["audio_key"],
         "transcript": row.get("transcript"),
+        "mode": row.get("mode"),
+        "title": row.get("title"),
         "source": row["source"],
         "result": row["result"],
         "error": row["error"],
@@ -719,36 +729,46 @@ def _serialize_job(row):
 
 # --- Public API ------------------------------------------------------------
 
+# consultation_jobs.mode. None (NULL) = a normal consultation. TRANSCRIPT_ONLY = "Quick
+# record": the worker only transcribes (no Claude, no catalog match, no FieldPulse).
+# Only for audio and never with a customer (create_job enforces both).
+TRANSCRIPT_ONLY = "transcript_only"
+
+
 def create_job(
     audio_key: str = None, customer_id: str = None, source: str = None,
-    customer: dict = None, transcript: str = None,
+    customer: dict = None, transcript: str = None, mode: str = None,
 ) -> dict:
     """Insert a new job with status='queued'. Exactly one input: `audio_key`
     (recorded/uploaded audio in R2) or `transcript` (pasted text). `customer`
-    is the selected customer's identity snapshot (or None). Returns the
-    serialized record."""
+    is the selected customer's identity snapshot (or None). `mode` is None or
+    TRANSCRIPT_ONLY (audio only, no customer). Returns the serialized record."""
     if bool(audio_key) == bool(transcript):
         raise JobError("create_job needs exactly one of audio_key or transcript")
+    if mode not in (None, TRANSCRIPT_ONLY):
+        raise JobError("create_job: unknown mode")
+    if mode == TRANSCRIPT_ONLY and (not audio_key or customer_id or customer):
+        raise JobError("create_job: transcript_only needs audio and no customer")
     new_id = f"job_{uuid.uuid4().hex[:12]}"
     with pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
                 INSERT INTO consultation_jobs
-                    (id, status, customer_id, customer, audio_key, transcript, source)
-                VALUES (%s, 'queued', %s, %s, %s, %s, %s)
+                    (id, status, customer_id, customer, audio_key, transcript, source, mode)
+                VALUES (%s, 'queued', %s, %s, %s, %s, %s, %s)
                 RETURNING *
                 """,
                 [new_id, customer_id, Jsonb(customer) if customer is not None else None,
-                 audio_key, transcript, source],
+                 audio_key, transcript, source, mode],
             )
             row = cur.fetchone()
         conn.commit()
     job = _serialize_job(row)
     logger.info(
-        "Created job %s (audio_key=%s transcript=%s customer_id=%s source=%s)",
+        "Created job %s (audio_key=%s transcript=%s customer_id=%s source=%s mode=%s)",
         job["id"], audio_key or "—", f"{len(transcript)} chars" if transcript else "—",
-        customer_id or "—", source or "—",
+        customer_id or "—", source or "—", mode or "normal",
     )
     return job
 
@@ -824,9 +844,12 @@ def list_recent_jobs(limit: int = 20) -> list:
 
 
 def update_job_status(
-    job_id: str, status: str, result: dict = None, error: str = None
+    job_id: str, status: str, result: dict = None, error: str = None,
+    suggest_title: str = None,
 ) -> dict:
     """Update a job's status and optionally its result / error payloads.
+    `suggest_title` (a Quick record's AI title) is stored only while the job has
+    no title yet, in the same write (a user's rename always wins).
     Returns the updated record. Raises JobError if the job doesn't exist."""
     sets = ["status = %s", "updated_at = now()"]
     params = [status]
@@ -836,6 +859,9 @@ def update_job_status(
     if error is not None:
         sets.append("error = %s")
         params.append(error)
+    if isinstance(suggest_title, str) and suggest_title.strip():
+        sets.append("title = COALESCE(title, %s)")
+        params.append(suggest_title.strip())
     params.append(job_id)
     with pool.connection() as conn:
         with conn.cursor() as cur:
@@ -1063,7 +1089,7 @@ def release_held_fieldpulse_writes(job_id: str, mode: str) -> int:
 def list_jobs_for_admin(scan_limit: int = 2000) -> list:
     """Light rows for the admin list, newest first: no transcript, no comment
     text, no full extraction. Each row: id, status, customer_id, customer,
-    source, has_audio, has_paste, error (first 300 chars), created_at,
+    source, mode, title, has_audio, has_paste, error (first 300 chars), created_at,
     updated_at, input, project_type, client_name, close_score, sync
     ({status, mode, steps:[{step,status}]} or None), legacy_mock (bool),
     writes ([{step, status, mode}]), last_manual_send (dict or None).
@@ -1074,7 +1100,7 @@ def list_jobs_for_admin(scan_limit: int = 2000) -> list:
             """
             SELECT j.id, j.status, j.customer_id,
                    CASE WHEN jsonb_typeof(j.customer) = 'object' THEN j.customer END AS customer,
-                   j.source, (j.audio_key IS NOT NULL) AS has_audio,
+                   j.source, j.mode, j.title, (j.audio_key IS NOT NULL) AS has_audio,
                    (j.transcript IS NOT NULL) AS has_paste, left(j.error, 300) AS error,
                    j.created_at, j.updated_at,
                    CASE WHEN jsonb_typeof(j.result) = 'object' THEN j.result->>'input' END AS input,
@@ -1204,15 +1230,38 @@ def requeue_job(job_id: str, guard) -> dict | None:
     return {"requeued": True, "job": job}
 
 
-def restore_failed_job(job_id: str, error: str) -> bool:
-    """Undo requeue_job when the queue couldn't take the job: back to 'failed'
-    with `error`, only while it is still 'queued' (a worker that somehow picked
-    it up wins). True when the row was changed."""
+def rename_quick_job(job_id: str, title: str):
+    """Set a Quick record's title (already cleaned + length-checked by the caller).
+    One conditional UPDATE. Returns None (no such job), False (not a Quick record,
+    nothing changed) or True. updated_at is left alone (a name isn't processing)."""
     with pool.connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "UPDATE consultation_jobs SET status = 'failed', error = %s, updated_at = now() "
-                "WHERE id = %s AND status = 'queued'", [error, job_id])
+                "UPDATE consultation_jobs SET title = %s WHERE id = %s AND mode = %s "
+                "RETURNING id", [title, job_id, TRANSCRIPT_ONLY])
+            changed = cur.fetchone() is not None
+            exists = changed
+            if not changed:
+                cur.execute("SELECT 1 FROM consultation_jobs WHERE id = %s", [job_id])
+                exists = cur.fetchone() is not None
+        conn.commit()
+    if not exists:
+        return None
+    return changed
+
+
+def restore_failed_job(job_id: str, error: str, status: str = "failed") -> bool:
+    """Undo requeue_job when the queue couldn't take the job: back to `status`
+    ('failed', or 'done' for a Quick record's summary retry) with `error`, only
+    while it is still 'queued' (a worker that somehow picked it up wins). True
+    when the row was changed."""
+    if status not in ("failed", "done"):
+        raise JobError("restore_failed_job: status must be failed or done")
+    with pool.connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE consultation_jobs SET status = %s, error = %s, updated_at = now() "
+                "WHERE id = %s AND status = 'queued'", [status, error, job_id])
             changed = cur.rowcount == 1
         conn.commit()
     return changed
